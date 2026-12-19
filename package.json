@@ -1,0 +1,53 @@
+{
+  "name": "pkr",
+  "productName": "PKR",
+  "version": "1.0.0",
+  "description": "PKR \u2014 3D online poker (from-scratch rebuild of PKR.com)",
+  "main": "main.cjs",
+  "author": "patatties",
+  "license": "UNLICENSED",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test tests/",
+    "dist": "electron-builder --win portable"
+  },
+  "devDependencies": {
+    "electron": "45.8.2",
+    "electron-builder": "26.18.0",
+    "three": "0.187.0"
+  },
+  "build": {
+    "appId": "com.patatties.pkr",
+    "productName": "PKR",
+    "artifactName": "PKR.exe",
+    "directories": {
+      "output": "../repack/dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "VERSION",
+      "net/**/*",
+      "app/**/*"
+    ],
+    "asar": true,
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico"
+    },
+    "portable": {
+      "artifactName": "PKR.exe",
+      "requestExecutionLevel": "user"
+    }
+  },
+  "type": "module"
+}

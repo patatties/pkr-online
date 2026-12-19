@@ -1,0 +1,11 @@
+Velvet Table - character voices
+================================
+
+The voice clips in this folder (*.vox, Ogg Vorbis) were generated for Velvet Table with ElevenLabs text-to-speech
+(model eleven_v4), under the game author's paid ElevenLabs subscription, which includes a commercial-use license
+for generated audio. The 17 voices (16 characters and the dealer) are original synthetic voices made for this game
+with ElevenLabs Voice Design from text descriptions only (see tools/voices/cast.json). No recordings of real people
+were cloned, and no voice is an imitation of any person, game or product.
+
+Processing: each voice read all its lines in one take; tools/voices/build_voices.py cut the takes into one clip per
+line, trimmed and level-normalized them, and encoded them as Ogg Vorbis (mono, 44.1 kHz).

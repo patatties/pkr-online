@@ -1,0 +1,632 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>POKER</title>
+  <link rel="icon" href="assets/icon.png">
+  <link rel="stylesheet" href="css/app.css">
+</head>
+<body data-screen="boot">
+
+  <!-- 3D world canvas (behind every screen) -->
+  <canvas id="gl"></canvas>
+  <!-- static fallback backdrop shown on the table screen while the 3D world is unavailable -->
+  <div id="table-fallback" aria-hidden="true">
+    <div class="tf-room">
+      <div class="tf-table"><div class="tf-felt"><div class="tf-logo logo-emblem"></div></div></div>
+    </div>
+  </div>
+
+  <!-- ══════════════ TITLE BAR ══════════════ -->
+  <header id="titlebar">
+    <div class="tb-brand">
+      <span class="logo-emblem tb-emblem"></span>
+      <img class="tb-word" src="assets/poker-word-white.png" alt="POKER" draggable="false">
+      <span class="tb-sub">3D Poker</span>
+    </div>
+    <div class="tb-drag"></div>
+    <div class="tb-btns">
+      <button class="tb-btn" data-win="minimize" title="Minimise" aria-label="Minimise">
+        <svg viewBox="0 0 12 12"><path d="M2 6h8" stroke="currentColor" stroke-width="1.4" fill="none"/></svg>
+      </button>
+      <button class="tb-btn" data-win="maximize" title="Maximise" aria-label="Maximise">
+        <svg viewBox="0 0 12 12"><rect x="2.2" y="2.2" width="7.6" height="7.6" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>
+      </button>
+      <button class="tb-btn close" data-win="close" title="Close" aria-label="Close">
+        <svg viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.5" fill="none"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- ══════════════ APP SHELL (lobby family) ══════════════ -->
+  <div id="app">
+    <nav id="topnav">
+      <div class="nav-logo">
+        <span class="logo-emblem"></span>
+        <img class="nav-word" src="assets/poker-word-white.png" alt="POKER" draggable="false">
+      </div>
+      <div class="nav-tabs" role="tablist">
+        <button class="ntab" data-nav="lobby"><span>Play</span></button>
+        <button class="ntab" data-nav="mypkr"><span>My PKR</span></button>
+        <button class="ntab" data-nav="avatar"><span>Avatar</span></button>
+        <button class="ntab" data-nav="options"><span>Options</span></button>
+      </div>
+      <div class="nav-right">
+        <div class="chip points" title="PKR Points">
+          <span class="chip-ico">◈</span><span class="chip-lbl">PKR Points</span><b id="nav-points">0</b>
+        </div>
+        <div class="chip bank" title="Play-chip bankroll">
+          <span class="chip-lbl">Bankroll</span><b id="nav-bankroll">$10,000.00</b>
+        </div>
+        <button class="btn ghost small" id="btn-help">Help</button>
+        <button class="btn gold small" id="btn-cashier">Cashier</button>
+      </div>
+    </nav>
+
+    <main id="screens">
+
+      <!-- ───── WELCOME / PROFILE ───── -->
+      <section id="scr-welcome" class="screen screen-welcome">
+        <div class="welcome-bg"><span class="logo-emblem wm-watermark"></span></div>
+        <div class="welcome-wrap">
+          <div class="welcome-brand">
+            <img class="welcome-lockup" src="assets/poker-logo-white.png" alt="POKER" draggable="false">
+            <div class="welcome-tag">THE WORLD'S ONLY 3D POKER ROOM</div>
+          </div>
+          <div class="welcome-card glass">
+            <h1>Welcome to POKER</h1>
+            <p class="lead">Create your player, dress your avatar and take a seat at the tables.</p>
+            <label class="fld">
+              <span>Nickname</span>
+              <input id="welcome-name" type="text" maxlength="16" placeholder="Choose a nickname" autocomplete="off" spellcheck="false">
+            </label>
+            <label class="fld">
+              <span>Country</span>
+              <select id="welcome-flag"></select>
+            </label>
+            <div class="welcome-msg" id="welcome-msg"></div>
+            <button class="btn primary big" id="welcome-create">Create player</button>
+            <p class="fine">Play money only &middot; your profile is stored on this PC.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ───── LOBBY ───── -->
+      <section id="scr-lobby" class="screen screen-lobby">
+        <div class="lobby-tabs">
+          <button class="ltab active" data-lobby-tab="cash">Cash Games</button>
+          <button class="ltab" data-lobby-tab="sng">Sit &amp; Go</button>
+          <button class="ltab" data-lobby-tab="mtt">Tournaments</button>
+          <button class="ltab" data-lobby-tab="single">Single Player</button>
+          <button class="ltab" data-lobby-tab="lan">LAN</button>
+          <div class="lobby-tabs-spacer"></div>
+          <div class="lobby-tabs-note"><span class="dot-live"></span>PLAY MONEY &middot; <span id="lobby-tab-note">22 tables open</span></div>
+        </div>
+
+        <div class="lobby-grid">
+          <div class="lobby-main glass">
+            <!-- CASH GAMES -->
+            <div class="lobby-pane" data-pane="cash">
+              <div class="filters">
+                <label class="flt"><span>Game</span>
+                  <select id="flt-game">
+                    <option value="">All games</option>
+                    <option value="NLHE">No Limit Hold'em</option>
+                    <option value="PLHE">Pot Limit Hold'em</option>
+                    <option value="FLHE">Limit Hold'em</option>
+                    <option value="PLO">Pot Limit Omaha</option>
+                    <option value="PLO8">PL Omaha Hi/Lo</option>
+                    <option value="FLO">Limit Omaha</option>
+                  </select>
+                </label>
+                <label class="flt"><span>Limit</span>
+                  <select id="flt-limit">
+                    <option value="">All limits</option>
+                    <option value="no-limit">No Limit</option>
+                    <option value="pot-limit">Pot Limit</option>
+                    <option value="limit">Fixed Limit</option>
+                  </select>
+                </label>
+                <label class="flt"><span>Stakes</span>
+                  <select id="flt-stakes"><option value="">All stakes</option></select>
+                </label>
+                <label class="flt"><span>Seats</span>
+                  <select id="flt-seats">
+                    <option value="">Any</option>
+                    <option value="6">6 seats</option>
+                    <option value="10">10 seats</option>
+                  </select>
+                </label>
+                <button class="btn ghost small" id="flt-reset">Reset</button>
+                <span class="flt-count" id="flt-count"></span>
+              </div>
+              <div class="tlist-head cash-cols">
+                <span data-sort="stakes" class="sortable">Stakes</span>
+                <span data-sort="game" class="sortable">Game</span>
+                <span data-sort="seats" class="sortable">Seats</span>
+                <span data-sort="players" class="sortable">Players</span>
+                <span data-sort="avgPot" class="sortable">Avg Pot</span>
+                <span data-sort="hph" class="sortable">H/Hr</span>
+                <span></span>
+              </div>
+              <div class="tlist" id="cash-list"></div>
+              <div class="tlist-foot">
+                <div class="sel-info" id="cash-sel-info">Select a table to join</div>
+                <button class="btn primary" id="cash-join" disabled>Join table</button>
+              </div>
+            </div>
+
+            <!-- SIT & GO -->
+            <div class="lobby-pane hidden" data-pane="sng">
+              <div class="pane-intro">
+                <h2>Sit &amp; Go</h2>
+                <p>Single-table tournaments. They start the moment the seats fill &mdash; six or ten players, escalating blinds, play to win.</p>
+              </div>
+              <div class="tlist-head sng-cols">
+                <span>Tournament</span><span>Game</span><span>Seats</span><span>Buy-in</span><span>Prize Pool</span><span>Status</span><span></span>
+              </div>
+              <div class="tlist" id="sng-list"></div>
+              <div class="tlist-foot">
+                <div class="sel-info" id="sng-sel-info">Pick a Sit &amp; Go and register</div>
+                <button class="btn primary" id="sng-register" disabled>Register</button>
+              </div>
+            </div>
+
+            <!-- TOURNAMENTS -->
+            <div class="lobby-pane hidden" data-pane="mtt">
+              <div class="pane-intro">
+                <h2>Tournaments</h2>
+                <p>Multi-table events with a growing prize pool. Outlast the field, survive the money bubble and reach the final table.</p>
+              </div>
+              <div class="tlist-head mtt-cols">
+                <span>Tournament</span><span>Game</span><span>Buy-in</span><span>Entrants</span><span>Prize Pool</span><span>Status</span><span></span>
+              </div>
+              <div class="tlist" id="mtt-list"></div>
+              <div class="tlist-foot">
+                <div class="sel-info" id="mtt-sel-info">Pick a tournament and register</div>
+                <button class="btn primary" id="mtt-register" disabled>Register</button>
+              </div>
+            </div>
+
+            <!-- SINGLE PLAYER -->
+            <div class="lobby-pane hidden" data-pane="single">
+              <div class="pane-intro">
+                <h2>Single Player</h2>
+                <p>Your own private table against bots. Pick the game, the stakes and how tough you want the opposition to be &mdash; then take a seat.</p>
+              </div>
+              <div class="sp-wrap">
+                <div class="sp-form">
+                  <div class="sp-grid">
+                    <label class="flt"><span>Game</span>
+                      <select id="sp-variant">
+                        <option value="NLHE">No Limit Hold'em</option>
+                        <option value="PLHE">Pot Limit Hold'em</option>
+                        <option value="FLHE">Fixed Limit Hold'em</option>
+                        <option value="PLO">Pot Limit Omaha</option>
+                        <option value="PLO8">Pot Limit Omaha Hi/Lo</option>
+                        <option value="FLO">Fixed Limit Omaha</option>
+                      </select>
+                    </label>
+                    <label class="flt"><span>Stakes</span><select id="sp-stakes"></select></label>
+                    <label class="flt"><span>Seats</span>
+                      <div class="segmented" id="sp-seats">
+                        <button data-seats="6" class="seg on">6 seats</button>
+                        <button data-seats="10" class="seg">10 seats</button>
+                      </div>
+                    </label>
+                  </div>
+                  <div class="sp-skill-block">
+                    <div class="sp-lbl">Bot difficulty</div>
+                    <div class="sp-skills" id="sp-skill">
+                      <button class="sp-skill" data-skill="casual"><b>Casual</b><small>Loose &amp; random &mdash; calls too much, rare bluffs, small bets</small></button>
+                      <button class="sp-skill on" data-skill="standard"><b>Standard</b><small>Balanced poker &mdash; the default table mix</small></button>
+                      <button class="sp-skill" data-skill="pro"><b>Pro</b><small>Tight &amp; consistent &mdash; better sizing, fewer mistakes, occasional bluffs</small></button>
+                    </div>
+                  </div>
+                  <div class="sp-start-row">
+                    <div class="sp-preview" id="sp-preview"></div>
+                    <button class="btn primary big sp-start" id="sp-start">Start</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- LAN -->
+            <div class="lobby-pane hidden" data-pane="lan">
+              <div class="pane-intro">
+                <h2>LAN Play</h2>
+                <p>Host a private table on your local network, or join one someone else is hosting. Play chips only &mdash; up to 10 human players, with bots filling any empty seats.</p>
+              </div>
+              <div class="lan-grid">
+                <div class="lan-card" id="lan-host-card">
+                  <h3><span class="card-ico">⌂</span>Host a game</h3>
+                  <div class="lan-unavailable hidden" id="lan-unavailable">LAN transport unavailable in this build &mdash; hosting and joining are disabled.</div>
+                  <div id="lan-host-form">
+                    <div class="sp-grid lan-form-grid">
+                      <label class="flt"><span>Table name</span><input id="lan-name" type="text" maxlength="24" value="POKER Private Table" autocomplete="off" spellcheck="false"></label>
+                      <label class="flt"><span>Game</span>
+                        <select id="lan-variant">
+                          <option value="NLHE">No Limit Hold'em</option>
+                          <option value="PLHE">Pot Limit Hold'em</option>
+                          <option value="FLHE">Fixed Limit Hold'em</option>
+                          <option value="PLO">Pot Limit Omaha</option>
+                          <option value="PLO8">Pot Limit Omaha Hi/Lo</option>
+                          <option value="FLO">Fixed Limit Omaha</option>
+                        </select>
+                      </label>
+                      <label class="flt"><span>Blinds</span><select id="lan-stakes"></select></label>
+                      <label class="flt"><span>Seats</span>
+                        <div class="segmented" id="lan-seats">
+                          <button data-seats="6" class="seg on">6 seats</button>
+                          <button data-seats="10" class="seg">10 seats</button>
+                        </div>
+                      </label>
+                    </div>
+                    <div class="lan-toggle-row">
+                      <button class="toggle on" id="lan-fillbots" role="switch" aria-checked="true"><span></span></button>
+                      <div><b>Fill empty seats with bots</b><small>Empty seats are played by bots when you start</small></div>
+                    </div>
+                    <button class="btn primary wide" id="lan-host-btn">Host game</button>
+                  </div>
+                  <div id="lan-room" class="lan-room hidden">
+                    <div class="lan-room-head">
+                      <div>
+                        <span class="lan-room-lbl">Your table</span>
+                        <b id="lan-room-name">&mdash;</b>
+                        <span class="lan-room-meta" id="lan-room-meta"></span>
+                      </div>
+                      <span class="lan-live"><i class="dot-live"></i>HOSTING</span>
+                    </div>
+                    <div class="lan-ips">
+                      <span class="lan-room-lbl">Join address</span>
+                      <div id="lan-ips" class="lan-ip-list"></div>
+                    </div>
+                    <div class="lan-seats">
+                      <span class="lan-room-lbl">Seats <em id="lan-seat-count">1 / 6</em></span>
+                      <div id="lan-seat-list" class="lan-seat-list"></div>
+                    </div>
+                    <div class="lan-room-actions">
+                      <button class="btn primary" id="lan-start-btn" disabled>Start game</button>
+                      <span class="lan-hint" id="lan-start-hint">Waiting for at least one player to join&hellip;</span>
+                      <button class="btn ghost" id="lan-close-btn">Close</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="lan-right">
+                <div class="lan-card">
+                  <h3><span class="card-ico">⌕</span>Games on your network</h3>
+                  <div class="lan-unavailable hidden" id="lan-unavailable2">LAN transport unavailable in this build.</div>
+                  <div class="lan-games" id="lan-games"><div class="lan-empty">Looking for games on your network&hellip;</div></div>
+                </div>
+                <div class="lan-card lan-join-card">
+                  <h3><span class="card-ico">→</span>Join by IP</h3>
+                  <div class="lan-manual">
+                    <input id="lan-join-ip" type="text" placeholder="192.168.1.20 or 192.168.1.20:41999" autocomplete="off" spellcheck="false">
+                    <button class="btn primary" id="lan-join-btn">Join</button>
+                  </div>
+                  <div class="lan-msg" id="lan-msg"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <aside class="lobby-side">
+            <div class="card glass quickseat">
+              <h3><span class="card-ico">⚡</span>Quick Seat</h3>
+              <p class="card-sub">Can't decide? We'll find you a seat.</p>
+              <label class="flt"><span>Game</span>
+                <select id="qs-game">
+                  <option value="any">Any game</option>
+                  <option value="NLHE">No Limit Hold'em</option>
+                  <option value="PLHE">Pot Limit Hold'em</option>
+                  <option value="FLHE">Limit Hold'em</option>
+                  <option value="PLO">Pot Limit Omaha</option>
+                  <option value="PLO8">PL Omaha Hi/Lo</option>
+                  <option value="FLO">Limit Omaha</option>
+                </select>
+              </label>
+              <label class="flt"><span>Limit</span>
+                <select id="qs-limit">
+                  <option value="">Any limit</option>
+                  <option value="no-limit">No Limit</option>
+                  <option value="pot-limit">Pot Limit</option>
+                  <option value="limit">Fixed Limit</option>
+                </select>
+              </label>
+              <label class="flt"><span>Stakes</span>
+                <select id="qs-stakes"><option value="">Any stakes</option></select>
+              </label>
+              <button class="btn primary wide" id="qs-go">Seat me</button>
+            </div>
+
+            <div class="card glass createtable">
+              <h3><span class="card-ico">＋</span>Create Table</h3>
+              <div class="ct-grid">
+                <label class="flt"><span>Game</span>
+                  <select id="ct-variant">
+                    <option value="NLHE">NL Hold'em</option>
+                    <option value="PLHE">PL Hold'em</option>
+                    <option value="FLHE">Limit Hold'em</option>
+                    <option value="PLO">PL Omaha</option>
+                    <option value="PLO8">PL Omaha Hi/Lo</option>
+                    <option value="FLO">Limit Omaha</option>
+                  </select>
+                </label>
+                <label class="flt"><span>Stakes</span>
+                  <select id="ct-stakes"></select>
+                </label>
+                <label class="flt"><span>Seats</span>
+                  <select id="ct-seats">
+                    <option value="6">6 seats</option>
+                    <option value="10" selected>10 seats</option>
+                  </select>
+                </label>
+                <label class="flt"><span>Buy-in</span>
+                  <select id="ct-buyin">
+                    <option value="50">50 BB</option>
+                    <option value="100" selected>100 BB</option>
+                  </select>
+                </label>
+              </div>
+              <button class="btn ghost wide" id="ct-go">Create &amp; sit down</button>
+            </div>
+
+            <div class="card glass bankcard">
+              <div class="bc-row">
+                <div>
+                  <div class="bc-lbl">Play-chip bankroll</div>
+                  <div class="bc-amount" id="bc-bankroll">$10,000.00</div>
+                </div>
+                <div class="bc-points"><span>◈</span> <b id="bc-points">0</b><small>PKR Points</small></div>
+              </div>
+              <div class="bc-note">Play money only &mdash; no real-money gambling. Winnings are saved to your profile.</div>
+              <button class="btn ghost small wide" id="bc-cashier">Open Cashier</button>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- ───── MY PKR ───── -->
+      <section id="scr-mypkr" class="screen screen-mypkr">
+        <div class="mypkr-wrap">
+          <div class="mypkr-head">
+            <h1>My PKR</h1>
+            <span class="mypkr-sub">Your player card, stats and recent hands</span>
+          </div>
+          <div class="mypkr-grid">
+            <div class="card glass profile-card">
+              <div class="pc-top">
+                <div class="pc-avatar" id="mp-avatar"></div>
+                <div class="pc-id">
+                  <div class="pc-name"><span class="pc-flag" id="mp-flag"></span><span id="mp-name">Player</span></div>
+                  <div class="pc-since" id="mp-since">Member since &mdash;</div>
+                  <div class="pc-chips">
+                    <div class="pc-chip"><small>Bankroll</small><b id="mp-bankroll">$10,000.00</b></div>
+                    <div class="pc-chip gold"><small>PKR Points</small><b id="mp-points">0</b></div>
+                  </div>
+                </div>
+              </div>
+              <div class="pc-actions">
+                <button class="btn primary" id="mp-edit-avatar">Edit avatar</button>
+                <button class="btn ghost" id="mp-to-lobby">Go to lobby</button>
+              </div>
+              <div class="pc-best">
+                <small>Best hand</small>
+                <b id="mp-besthand">No showdown won yet</b>
+              </div>
+            </div>
+            <div class="card glass stats-card">
+              <h3>Statistics</h3>
+              <div class="stats-grid" id="mp-stats"></div>
+            </div>
+          </div>
+          <div class="card glass hands-card">
+            <div class="hands-head">
+              <h3>Last hands</h3>
+              <span class="muted" id="mp-hands-count">0 recorded</span>
+            </div>
+            <div class="hands-table">
+              <div class="hh-row hh-head">
+                <span>Time</span><span>Table</span><span>Game</span><span>Stakes</span><span>Result</span><span>Cards</span><span>Board</span>
+              </div>
+              <div class="hh-body" id="mp-hands"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ───── AVATAR EDITOR ───── -->
+      <section id="scr-avatar" class="screen screen-avatar">
+        <div class="av-fallback" id="av-fallback" aria-hidden="true"></div>
+        <div class="av-top">
+          <div class="av-title"><span class="logo-emblem sm"></span><span>Avatar</span><em>Wardrobe</em></div>
+          <div class="av-wallet">
+            <span class="chip bank"><span class="chip-lbl">Bankroll</span><b id="av-bankroll">$10,000.00</b></span>
+          </div>
+        </div>
+        <div class="av-panel glass" id="av-panel">
+          <div class="av-tabs" id="av-tabs">
+            <button class="av-tab on" data-avtab="look">Look</button>
+            <button class="av-tab" data-avtab="voices">Voices</button>
+            <button class="av-tab" data-avtab="tricks">Tricks</button>
+            <button class="av-tab" data-avtab="rooms">Rooms</button>
+            <span class="av-unsaved" id="av-unsaved">Unsaved changes</span>
+          </div>
+          <div class="av-sub" data-avpane="look">
+            <div class="av-gender" id="av-gender">
+              <button data-gender="m" class="seg on">Male</button>
+              <button data-gender="f" class="seg">Female</button>
+            </div>
+            <div class="av-cats" id="av-cats"></div>
+            <div class="av-items-head">
+              <span id="av-cat-title">Hair</span>
+              <span class="muted" id="av-cat-hint"></span>
+            </div>
+            <div class="av-items" id="av-items"></div>
+          </div>
+          <div class="av-sub hidden" data-avpane="voices">
+            <div class="av-items-head">
+              <span>Voice</span>
+              <span class="muted">The voice your avatar speaks with at the table &mdash; press Preview to hear it</span>
+            </div>
+            <div class="av-voices" id="av-voices"></div>
+          </div>
+          <div class="av-sub hidden" data-avpane="tricks">
+            <div class="av-items-head">
+              <span>Chip trick</span>
+              <span class="muted">What your avatar does with its chips while waiting</span>
+            </div>
+            <div class="av-tricks" id="av-tricks"></div>
+          </div>
+          <div class="av-sub hidden" data-avpane="rooms">
+            <div class="av-items-head">
+              <span>Preferred room</span>
+              <span class="muted">Where you like to play &mdash; Auto follows the table</span>
+            </div>
+            <div class="av-rooms" id="av-rooms"></div>
+          </div>
+        </div>
+        <div class="av-bottom">
+          <button class="btn dark" id="av-reset">Reset</button>
+          <button class="btn dark" id="av-undo">Undo</button>
+          <button class="btn primary" id="av-save">Save</button>
+          <span class="av-saved" id="av-saved-msg"></span>
+        </div>
+      </section>
+
+      <!-- ───── OPTIONS ───── -->
+      <section id="scr-options" class="screen screen-options">
+        <div class="options-wrap">
+          <div class="options-head">
+            <h1>Options</h1>
+            <span class="mypkr-sub">Display, gameplay, audio &amp; profile &mdash; saved automatically</span>
+          </div>
+          <div class="options-grid">
+            <div class="card glass opt-card">
+              <h3>Display</h3>
+              <div class="opt-row">
+                <label>Window mode</label>
+                <div class="segmented" id="opt-mode">
+                  <button data-mode="windowed" class="seg on">Windowed</button>
+                  <button data-mode="borderless" class="seg">Borderless</button>
+                  <button data-mode="fullscreen" class="seg">Fullscreen</button>
+                </div>
+              </div>
+              <div class="opt-row">
+                <label>Resolution</label>
+                <select id="opt-resolution"></select>
+              </div>
+              <div class="opt-row">
+                <label>Render quality</label>
+                <div class="segmented" id="opt-quality">
+                  <button data-q="low" class="seg">Low</button>
+                  <button data-q="medium" class="seg">Medium</button>
+                  <button data-q="high" class="seg on">High</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card glass opt-card">
+              <h3>Gameplay</h3>
+              <div class="opt-row">
+                <label>Dynamic camera<small>Cinematic camera cuts at the table</small></label>
+                <button class="toggle" id="opt-dynamic" role="switch"><span></span></button>
+              </div>
+              <div class="opt-row">
+                <label>4-colour deck<small>Clubs black, diamonds blue, hearts red, spades green</small></label>
+                <button class="toggle" id="opt-fourcolor" role="switch"><span></span></button>
+              </div>
+              <div class="opt-row">
+                <label>Show hand strength<small>Hand name and win % on the table</small></label>
+                <button class="toggle" id="opt-odds" role="switch"><span></span></button>
+              </div>
+              <div class="opt-row">
+                <label>Tutorial hints<small>Tips and hints while you learn the tables</small></label>
+                <button class="toggle" id="opt-hints" role="switch"><span></span></button>
+              </div>
+              <div class="opt-row">
+                <label>Table speed</label>
+                <div class="segmented" id="opt-speed">
+                  <button data-speed="normal" class="seg on">Normal</button>
+                  <button data-speed="fast" class="seg">Fast</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card glass opt-card">
+              <h3>Audio</h3>
+              <div class="opt-row slider-row">
+                <label>Master volume</label>
+                <input type="range" id="opt-vol-master" min="0" max="100" step="1">
+                <b class="slider-val" id="opt-vol-master-val">70%</b>
+              </div>
+              <div class="opt-row slider-row">
+                <label>Sound effects</label>
+                <input type="range" id="opt-vol-sfx" min="0" max="100" step="1">
+                <b class="slider-val" id="opt-vol-sfx-val">80%</b>
+              </div>
+              <div class="opt-row slider-row">
+                <label>Music</label>
+                <input type="range" id="opt-vol-music" min="0" max="100" step="1">
+                <b class="slider-val" id="opt-vol-music-val">50%</b>
+              </div>
+              <button class="btn ghost small" id="opt-test-sound">Test sound</button>
+            </div>
+
+            <div class="card glass opt-card">
+              <h3>Profile</h3>
+              <div class="opt-row">
+                <label>Player<small id="opt-player-line">—</small></label>
+                <button class="btn ghost small" id="opt-reset-profile">Reset profile</button>
+              </div>
+              <div class="opt-row">
+                <label>Version<small>The POKER rebuild &mdash; offline, play money only</small></label>
+                <b class="opt-ver" id="opt-version">v1.0.0</b>
+              </div>
+              <div class="opt-row">
+                <label>State folder<small id="opt-statedir">—</small></label>
+              </div>
+              <div class="opt-note" id="opt-saved-note">Settings are saved automatically.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+    </main>
+
+    <!-- bottom status strip -->
+    <footer id="statusbar">
+      <span class="st-ver" id="st-version">v1.0.0</span>
+      <span class="st-sep"></span>
+      <span class="st-item"><i class="dot-live"></i>Players online: <b id="st-players">9,863</b></span>
+      <span class="st-item">Active tables: <b id="st-tables">1,346</b></span>
+      <span class="st-spacer"></span>
+      <span class="st-item st-user" id="st-user"></span>
+      <span class="st-item" id="st-clock">—</span>
+    </footer>
+  </div>
+
+  <!-- ══════════════ TABLE HUD (built by js/ui/tableHud.js) ══════════════ -->
+  <div id="table-root" aria-hidden="false"></div>
+
+  <!-- ══════════════ SPLASH ══════════════ -->
+  <div id="splash">
+    <div class="splash-inner">
+      <div class="splash-logo">
+        <img class="splash-lockup" src="assets/poker-logo-white.png" alt="POKER" draggable="false">
+      </div>
+      <div class="splash-tag"><b>Strategy:</b> Listen to your instincts when faced with a difficult decision.</div>
+      <div class="splash-load"><span class="spinner"></span><span id="splash-text">Loading&hellip;</span></div>
+    </div>
+    <div class="splash-foot">POKER &middot; 3D Poker &middot; <span id="splash-ver">v1.0.0</span></div>
+  </div>
+
+  <div id="modal-layer"></div>
+  <div id="popover-layer"></div>
+  <div id="toast-layer"></div>
+
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>
