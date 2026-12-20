@@ -10,6 +10,7 @@ const ROOT = __dirname;
 const APP_DIR = path.join(ROOT, 'app');
 const VERSION = fs.readFileSync(path.join(ROOT, 'VERSION'), 'utf8').trim();
 const { LanRelay } = require(path.join(ROOT, 'net', 'lan_relay.cjs'));
+const updater = require(path.join(ROOT, 'updater.cjs'));
 
 // ---- CLI flags (test harness) -------------------------------------------------
 function argValue(name, def = null) {
@@ -30,6 +31,14 @@ const FLAGS = {
   height: parseInt(argValue('--height', '0'), 10),
   lanPort: parseInt(argValue('--lan-port', '0'), 10) || 0,
   lanHost: argValue('--lan-host', null),
+  // ---- self-update (updater.cjs) ----
+  noUpdate: process.argv.includes('--no-update'),
+  updateOnly: process.argv.includes('--update-only'),
+  updateFeed: argValue('--update-feed', null),
+  updatedFrom: (() => {
+    const a = process.argv.find((x) => x.startsWith('--updated='));
+    return a ? a.slice('--updated='.length) : null;
+  })(),
 };
 
 // ---- State dir: Documents\My Games\PKR ----------------------------------------
@@ -43,6 +52,54 @@ function logLine(msg) {
   try { fs.appendFileSync(LOG_FILE, `[${new Date().toISOString()}] ${msg}\n`); } catch (_) {}
 }
 process.on('uncaughtException', (e) => logLine('uncaughtException: ' + (e && e.stack || e)));
+
+// ---- self-update state (AGENTS.md §6) ------------------------------------------
+const UPDATE_LOG = path.join(STATE_DIR, 'logs', 'update.log');
+const UPDATE_DIR = path.join(STATE_DIR, 'cache', 'updates');
+const FEED_URL = FLAGS.updateFeed || process.env.PKR_UPDATE_FEED || updater.DEFAULT_FEED_URL;
+const IS_DEV = !app.isPackaged;
+// With --test the update check is off (unless --update-only): tests must never hit the network.
+const AUTO_UPDATE_ALLOWED = !FLAGS.test && !FLAGS.updateOnly && !IS_DEV;
+
+function updateLog(msg) {
+  const line = `[${new Date().toISOString()}] ${msg}`;
+  try { fs.appendFileSync(UPDATE_LOG, line + '\n'); } catch (_) {}
+  logLine('updater: ' + msg);
+}
+
+function launchedExePath() {
+  return process.env.PORTABLE_EXECUTABLE_FILE || process.execPath;
+}
+
+function isDeferred() {
+  if (FLAGS.noUpdate) return true;
+  try {
+    const s = JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'config', 'settings.json'), 'utf8'));
+    return !!(s && s.deferUpdates === true);
+  } catch (_) { return false; }
+}
+
+let updateStatus = { state: 'idle', version: null, error: null };
+function publicUpdateStatus() {
+  const st = {
+    state: updateStatus.state,
+    version: updateStatus.version || null,
+    error: updateStatus.error || null,
+    deferred: isDeferred(),
+    text: updater.statusText(updateStatus.state, updateStatus.version),
+  };
+  return st;
+}
+function setUpdateStatus(state, extra = {}) {
+  updateStatus = { state, version: extra.version || null, error: extra.error ? String(extra.error) : null };
+  const pub = publicUpdateStatus();
+  if (win && !win.isDestroyed()) {
+    try { win.webContents.send('update:status', pub); } catch (_) {}
+  }
+  return pub;
+}
+
+function failMessage(e) { return String((e && e.message) || e); }
 
 // ---- pkr:// protocol ----------------------------------------------------------
 protocol.registerSchemesAsPrivileged([{
@@ -111,6 +168,202 @@ function createWindow() {
   win.on('closed', () => { win = null; });
 }
 
+// ---- self-update flow (updater.cjs) --------------------------------------------
+let updateInFlight = null;
+
+function scheduleAutoUpdate() {
+  if (FLAGS.test) {
+    updateLog('auto-update off in test mode (tests never hit the network)');
+    setUpdateStatus('disabled');
+    return;
+  }
+  if (IS_DEV) {
+    updateLog('auto-update off in dev mode (electron . never updates itself)');
+    setUpdateStatus('disabled');
+    return;
+  }
+  if (isDeferred()) {
+    updateLog('updates deferred');
+    setUpdateStatus('deferred');
+    return;
+  }
+  setTimeout(() => { runUpdate('auto'); }, 1500);
+}
+
+function runUpdate(mode) {
+  if (updateInFlight) return updateInFlight;
+  updateInFlight = performUpdate(mode)
+    .catch((e) => {
+      updateLog('update crashed: ' + ((e && e.stack) || e));
+      setUpdateStatus('error', { error: failMessage(e) });
+      return { status: 'error', error: failMessage(e) };
+    })
+    .finally(() => { updateInFlight = null; });
+  return updateInFlight;
+}
+
+async function performUpdate(mode) {
+  const exePath = launchedExePath();
+  const deferred = isDeferred();
+
+  if ((mode === 'auto' || mode === 'update-only') && deferred) {
+    updateLog('updates deferred');
+    setUpdateStatus('deferred');
+    return { status: 'deferred' };
+  }
+  if (mode === 'update-only' && IS_DEV) {
+    updateLog('updates disabled (dev mode)');
+    setUpdateStatus('disabled');
+    return { status: 'disabled' };
+  }
+
+  setUpdateStatus('checking');
+  updateLog(`checking ${FEED_URL} (current v${VERSION}, exe ${exePath}${IS_DEV ? ', dev' : ''})`);
+  const feed = await updater.fetchRelease({ feedUrl: FEED_URL, timeoutMs: updater.API_TIMEOUT_MS, log: updateLog });
+  if (!feed.ok) {
+    if (feed.offline) {
+      updateLog('offline: ' + feed.error);
+      setUpdateStatus('offline', { error: feed.error });
+      return { status: 'offline', error: feed.error };
+    }
+    if (feed.ignored) {
+      updateLog(`release ignored (${feed.release && feed.release.reason}): ${feed.error}`);
+      setUpdateStatus('up-to-date');
+      return { status: 'up-to-date', ignored: true };
+    }
+    updateLog('feed error: ' + feed.error);
+    setUpdateStatus('error', { error: feed.error });
+    return { status: 'error', error: feed.error };
+  }
+
+  const version = feed.release.version;
+  if (!updater.isNewerVersion(VERSION, version)) {
+    updateLog(`up to date (v${VERSION}; latest v${version})`);
+    setUpdateStatus('up-to-date');
+    return { status: 'up-to-date', version };
+  }
+  if (deferred) {
+    // manual check while updates are deferred: report, never install
+    updateLog(`update v${version} available but updates are deferred`);
+    setUpdateStatus('deferred', { version });
+    return { status: 'deferred', version };
+  }
+
+  updateLog(`update v${version} found (current v${VERSION}); fetching assets`);
+  setUpdateStatus('available', { version });
+  const staged = await updater.stageUpdate({
+    release: feed.release,
+    cacheUpdatesDir: UPDATE_DIR,
+    feedUrl: FEED_URL,
+    timeoutMs: updater.DOWNLOAD_TIMEOUT_MS,
+    log: updateLog,
+  });
+  if (!staged.ok) {
+    updateLog(`update v${version} not installed: ${staged.error}`);
+    setUpdateStatus('error', { version, error: staged.error });
+    return { status: 'error', version, error: staged.error };
+  }
+  setUpdateStatus('installing', { version });
+
+  const args = updater.relaunchArgs(process.argv.slice(1), version);
+  const runningFromCache = updater.isPathInside(exePath, UPDATE_DIR);
+
+  if (mode === 'update-only') {
+    if (runningFromCache) {
+      updateLog(`update v${version} verified in cache; already running from cache dir`);
+      return { status: 'staged', version };
+    }
+    const inst = await updater.installInPlace({
+      exePath,
+      cacheExePath: staged.exePath,
+      version,
+      expectedSize: staged.size,
+      simulateRO: process.env.PKR_UPDATE_SIMULATE_RO === '1',
+      log: updateLog,
+    });
+    if (inst.ok) {
+      updateLog(`updated to v${version} in place (update-only, no restart)`);
+      return { status: 'updated', version };
+    }
+    updateLog(`verified v${version} kept in cache (${staged.exePath}); in-place replace not possible: ${inst.error}`);
+    return { status: 'staged', version };
+  }
+
+  // auto / manual: apply and restart into the new version
+  let launchPath;
+  let fromCache = false;
+  if (runningFromCache) {
+    launchPath = staged.exePath;
+    fromCache = true;
+  } else {
+    const inst = await updater.installInPlace({
+      exePath,
+      cacheExePath: staged.exePath,
+      version,
+      expectedSize: staged.size,
+      simulateRO: process.env.PKR_UPDATE_SIMULATE_RO === '1',
+      log: updateLog,
+    });
+    if (inst.ok) {
+      launchPath = exePath;
+    } else {
+      updateLog(`installed exe folder is not writable (${inst.error}); keeping verified v${version} in cache and running from cache`);
+      launchPath = staged.exePath;
+      fromCache = true;
+    }
+  }
+  updateLog(`restarting into v${version} via ${launchPath}`);
+  const sp = await updater.spawnNewExe(launchPath, args, { env: process.env, log: updateLog });
+  if (!sp.ok) {
+    updateLog(`ERROR: spawn of updated exe failed after replacement (${launchPath}): ${sp.error}`);
+    setUpdateStatus('error', { version, error: 'restart failed: ' + sp.error });
+    return { status: 'error', version, error: 'spawn failed: ' + sp.error };
+  }
+  if (fromCache) updateLog(`running from cache (${launchPath})`);
+  updateLog(`spawned v${version} pid=${sp.pid} with --updated=${version}; quitting current instance`);
+  setTimeout(() => { try { app.quit(0); } catch (_) { app.exit(0); } }, 60);
+  return { status: 'updated', version };
+}
+
+/**
+ * Normal start with a verified newer exe already cached (e.g. the installed folder was
+ * read-only last time): upgrade in place when possible, otherwise run the cached exe.
+ */
+async function startupCacheFallback() {
+  if (!AUTO_UPDATE_ALLOWED || isDeferred()) return false;
+  const exePath = launchedExePath();
+  const cached = await updater.findVerifiedCached({ cacheUpdatesDir: UPDATE_DIR, currentVersion: VERSION, log: updateLog });
+  if (!cached) return false;
+  updateLog(`verified cached update v${cached.version} found (current v${VERSION})`);
+  const runningFromCache = updater.isPathInside(exePath, UPDATE_DIR);
+  let launchPath = cached.exePath;
+  if (!runningFromCache) {
+    const inst = await updater.installInPlace({
+      exePath,
+      cacheExePath: cached.exePath,
+      version: cached.version,
+      expectedSize: (cached.meta && cached.meta.size) || 0,
+      simulateRO: process.env.PKR_UPDATE_SIMULATE_RO === '1',
+      log: updateLog,
+    });
+    if (inst.ok) launchPath = exePath;
+    else {
+      updateLog(`installed exe not replaceable (${inst.error}); running from cache`);
+      launchPath = cached.exePath;
+    }
+  }
+  const args = updater.relaunchArgs(process.argv.slice(1), cached.version);
+  const sp = await updater.spawnNewExe(launchPath, args, { env: process.env, log: updateLog });
+  if (!sp.ok) {
+    updateLog(`ERROR: spawn of cached update failed (${launchPath}): ${sp.error}`);
+    return false;
+  }
+  if (launchPath === cached.exePath) updateLog(`running from cache (${launchPath})`);
+  updateLog(`switching to cached v${cached.version} pid=${sp.pid}; quitting`);
+  setTimeout(() => { try { app.quit(0); } catch (_) { app.exit(0); } }, 60);
+  return true;
+}
+
 // ---- IPC ----------------------------------------------------------------------
 ipcMain.handle('pkr:info', () => ({
   version: VERSION,
@@ -125,6 +378,7 @@ ipcMain.handle('pkr:info', () => ({
   electron: process.versions.electron,
   lanPort: FLAGS.lanPort,
   lanHost: FLAGS.lanHost,
+  update: publicUpdateStatus(),
 }));
 
 ipcMain.handle('pkr:read', (_e, rel) => {
@@ -217,6 +471,18 @@ ipcMain.handle('pkr:win', (_e, action, data = {}) => {
 
 ipcMain.handle('pkr:quit', () => { app.quit(); return true; });
 
+// ---- self-update IPC ----------------------------------------------------------
+ipcMain.handle('update:status', () => publicUpdateStatus());
+ipcMain.handle('update:check', async () => {
+  if (FLAGS.test || FLAGS.updateOnly || IS_DEV) {
+    updateLog(`manual update check skipped (${FLAGS.test ? 'test mode' : FLAGS.updateOnly ? 'update-only' : 'dev mode'})`);
+    return publicUpdateStatus();
+  }
+  updateLog('manual update check requested from Options');
+  await runUpdate('manual');
+  return publicUpdateStatus();
+});
+
 // ---- LAN transport (lan_relay.cjs, design.md §13) -----------------------------
 // Sockets are created lazily by the renderer (hostStart / discoverStart / join);
 // nothing is opened unless the player uses LAN play.
@@ -244,7 +510,7 @@ ipcMain.handle('lan:join', async (_e, opts) => {
 ipcMain.handle('lan:send', (_e, obj) => lan.send(obj));
 ipcMain.handle('lan:leave', () => lan.leave());
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   protocol.handle('pkr', (req) => {
     try {
       const u = new URL(req.url);
@@ -258,8 +524,35 @@ app.whenReady().then(() => {
       return new Response('error ' + e.message, { status: 500 });
     }
   });
+
+  const exePath = launchedExePath();
+  updateLog(`startup v${VERSION} exe=${exePath} packaged=${app.isPackaged}${FLAGS.test ? ' test' : ''}${FLAGS.updateOnly ? ' update-only' : ''}${FLAGS.updatedFrom ? ' updatedFrom=' + FLAGS.updatedFrom : ''}`);
+  if (FLAGS.updatedFrom) updateLog(`started after update to v${FLAGS.updatedFrom} (running v${VERSION})`);
+
+  // next start: remove stale <exe>.old and older cache/updates/<ver> dirs (best effort)
+  if (app.isPackaged) {
+    const cl = updater.cleanup({ exePath, cacheUpdatesDir: UPDATE_DIR, log: updateLog });
+    if (cl.oldError) setTimeout(() => updater.cleanup({ exePath, cacheUpdatesDir: UPDATE_DIR, log: updateLog }), 3000);
+  }
+
+  if (FLAGS.updateOnly) {
+    const res = await runUpdate('update-only');
+    const code = updater.exitCodeFor(res);
+    updateLog(`update-only result: ${res.status}${res.version ? ' v' + res.version : ''}${res.error ? ' (' + res.error + ')' : ''} exit=${code}`);
+    app.exit(code);
+    return;
+  }
+
+  // verified cached newer exe (read-only fallback / interrupted past update): switch before the window
+  if (app.isPackaged && AUTO_UPDATE_ALLOWED) {
+    let switched = false;
+    try { switched = await startupCacheFallback(); } catch (e) { updateLog('cached fallback check failed: ' + failMessage(e)); }
+    if (switched) return;
+  }
+
   createWindow();
   if (FLAGS.test) logLine('test flags ' + JSON.stringify(FLAGS));
+  scheduleAutoUpdate();
 });
 
 app.on('window-all-closed', () => { app.quit(); });

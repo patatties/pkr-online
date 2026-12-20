@@ -10,6 +10,14 @@ ipcRenderer.on('lan:event', (_e, ev) => {
   }
 });
 
+// Update status events from the main process (self-update state changes).
+const updateCallbacks = new Set();
+ipcRenderer.on('update:status', (_e, st) => {
+  for (const cb of Array.from(updateCallbacks)) {
+    try { cb(st); } catch (_) { /* UI callback errors must not break the bridge */ }
+  }
+});
+
 const api = {
   info: () => ipcRenderer.invoke('pkr:info'),
   read: (rel) => ipcRenderer.invoke('pkr:read', rel),
@@ -21,6 +29,16 @@ const api = {
   capture: (name, opts) => ipcRenderer.invoke('pkr:capture', name, opts || {}),
   win: (action, data) => ipcRenderer.invoke('pkr:win', action || 'getMode', data || {}),
   quit: () => ipcRenderer.invoke('pkr:quit'),
+  // ---- self-update (updater.cjs) ----
+  update: {
+    status: () => ipcRenderer.invoke('update:status'),
+    checkNow: () => ipcRenderer.invoke('update:check'),
+    onStatus: (cb) => {
+      if (typeof cb !== 'function') return () => {};
+      updateCallbacks.add(cb);
+      return () => updateCallbacks.delete(cb);
+    },
+  },
   // ---- LAN play (design.md §13) ----
   // events: {type:'client'|'clientGone'|'message'|'found'|'lost'|'open'|'closed'|'error', ...}
   lan: {
