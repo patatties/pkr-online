@@ -22,6 +22,8 @@ export const EMOTES = [
   { id: 'shipit', emoji: '🚢', label: 'Ship it' },
 ];
 
+export const SOCIAL_EMOTES = new Set(['applaud', 'thanks', 'goodcall', 'goodfold', 'goodluck', 'badluck']);
+
 export const CAMERA_PRESETS = [
   { id: 'hero', label: 'Default' },
   { id: 'top', label: 'Overhead' },
@@ -46,6 +48,7 @@ export class TableHud {
     this.destroyed = false;
     this.prevActive = -1;
     this.players = [];
+    this.emoteTarget = '';
     this.root.innerHTML = '';
     this.build();
     this.bindGlobal();
@@ -97,7 +100,10 @@ export class TableHud {
         </div>
         <div class="chat-log" id="chat-log"></div>
         <div class="hh-log hidden" id="hh-log"></div>
-        <div class="emote-grid hidden" id="emote-grid"></div>
+        <div class="emote-pop hidden" id="emote-grid">
+          <div class="emote-to" id="emote-to"></div>
+          <div class="emote-cells" id="emote-cells"></div>
+        </div>
         <div class="chat-row">
           <input id="chat-input" type="text" maxlength="120" placeholder="Say something…" autocomplete="off" spellcheck="false">
           <button id="chat-emote" class="emote-btn" title="Emotes">☺</button>
@@ -138,18 +144,20 @@ export class TableHud {
     });
     $('#chat-emote', r).addEventListener('click', (e) => { e.stopPropagation(); this.toggleEmotes(); });
 
-    // emote grid
-    const grid = $('#emote-grid', r);
+    // emote grid (REVIEW Astra #6: social emotes can be aimed at a seat — compact recipient row on top)
+    const cells = $('#emote-cells', r);
     for (const em of EMOTES) {
       const b = h('button', { class: 'emote', title: em.label, dataset: { id: em.id } });
       b.append(h('b', { text: em.emoji }), h('span', { text: em.label }));
       b.addEventListener('click', (e) => {
         e.stopPropagation();
         this.closeEmotes();
-        if (this.onEmote) this.onEmote(em.id);
+        const target = (SOCIAL_EMOTES.has(em.id) && this.emoteTarget != null && this.emoteTarget !== '') ? Number(this.emoteTarget) : null;
+        if (this.onEmote) this.onEmote(em.id, target);
       });
-      grid.append(b);
+      cells.append(b);
     }
+    this.refreshEmoteTo();
 
     const ver = $('#hud-ver', r);
     ver.textContent = 'v' + ((store.info && store.info.version) || '1.0.0');
@@ -355,12 +363,13 @@ export class TableHud {
   halfPotRaise() {
     const a = this.actionState; if (!a) return a ? a.minTo : 0;
     const call = a.canCall ? a.canCallAmt : 0;
-    return a.curBet + call + 0.5 * (a.pot + call);
+    // raise-to = current bet + fraction × (pot after calling); the call amount must not be counted twice
+    return a.curBet + 0.5 * (a.pot + call);
   }
   potRaise() {
     const a = this.actionState; if (!a) return 0;
     const call = a.canCall ? a.canCallAmt : 0;
-    return a.curBet + call + (a.pot + call);
+    return a.curBet + (a.pot + call);
   }
 
   updateRaise() {
@@ -376,7 +385,9 @@ export class TableHud {
     if (valEl) valEl.textContent = fmtMoney2(v);
     if (raiseBtn) {
       raiseBtn.innerHTML = '';
-      raiseBtn.append(document.createTextNode(allIn ? `All in ${fmtMoney2(v)}` : `Raise to ${fmtMoney2(v)}`), h('small', { text: 'R' }));
+      const isBet = !(Number(a.curBet) > 0);          // no outstanding bet on this street → "Bet", otherwise "Raise to"
+      const lbl = allIn ? `All in ${fmtMoney2(v)}` : (isBet ? `Bet ${fmtMoney2(v)}` : `Raise to ${fmtMoney2(v)}`);
+      raiseBtn.append(document.createTextNode(lbl), h('small', { text: 'R' }));
     }
   }
 
@@ -504,11 +515,47 @@ export class TableHud {
 
   toggleEmotes() {
     const g = $('#emote-grid', this.root);
-    if (g) g.classList.toggle('hidden');
+    if (!g) return;
+    g.classList.toggle('hidden');
+    if (!g.classList.contains('hidden')) this.refreshEmoteTo();
+    else this.emoteTarget = '';
   }
   closeEmotes() {
     const g = $('#emote-grid', this.root);
     if (g) g.classList.add('hidden');
+    this.emoteTarget = '';
+  }
+
+  /**
+   * Recipient row for the social emotes: "Auto" (the winner for Applaud/Thanks) plus every other occupied seat.
+   * Only social emotes (Applaud, Thanks, Good call/fold/luck, Bad luck) carry the target to the table.
+   */
+  refreshEmoteTo() {
+    const row = $('#emote-to', this.root);
+    if (!row) return;
+    row.innerHTML = '';
+    row.append(h('span', { class: 'eto-lbl', text: 'To' }));
+    const mk = (val, label, title) => {
+      const b = h('button', { class: 'eto-chip' + ((this.emoteTarget == null ? '' : String(this.emoteTarget)) === String(val) ? ' on' : ''), title: title || label, text: label });
+      b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.emoteTarget = val === '' ? '' : String(val);
+        this.refreshEmoteTo();
+      });
+      return b;
+    };
+    row.append(mk('', 'Auto (winner)', 'Applaud / Thanks go to the winner; other emotes to the whole table'));
+    for (const p of (this.players || [])) {
+      if (p.isHero || p.out || p.seat === 0) continue;
+      const nm = String(p.name || ('Seat ' + (p.seat + 1)));
+      row.append(mk(p.seat, (p.seat + 1) + ' · ' + nm, nm));
+    }
+  }
+
+  /** Programmatic target selection (harness / keyboard): seat number or ''. */
+  setEmoteTarget(seat) {
+    this.emoteTarget = (seat === '' || seat == null) ? '' : String(seat);
+    this.refreshEmoteTo();
   }
 
   // ── popovers ──────────────────────────────────────────────────────────────

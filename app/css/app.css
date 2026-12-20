@@ -174,6 +174,11 @@ body[data-screen="welcome"] #statusbar{ display:none; }
   display:inline-block; width:.45rem; height:.45rem; border-radius:50%; margin-right:.35rem;
   background:var(--green); box-shadow:0 0 .4rem var(--green); animation:pulse 2.4s ease-in-out infinite;
 }
+/* offline / simulated marker: grey, no glow, no pulse (REVIEW Claude 1.4: no live-green suggestion in an offline client) */
+.dot-sim{
+  display:inline-block; width:.45rem; height:.45rem; border-radius:50%; margin-right:.35rem;
+  background:var(--muted); box-shadow:0 0 0 1px var(--line-bright) inset; opacity:.75; vertical-align:middle;
+}
 @keyframes pulse{ 0%,100%{opacity:1} 50%{opacity:.35} }
 
 /* ═══════════════════════════ GENERIC WIDGETS ═══════════════════════════ */
@@ -343,6 +348,14 @@ select option{ background:#062028; color:var(--text); }
 .lobby-tabs-spacer{ flex:1; }
 .lobby-tabs-note{ align-self:center; font-size:.7rem; color:var(--muted); letter-spacing:.12em; text-transform:uppercase; padding-bottom:.35rem; }
 .lobby-tabs-note b{ color:var(--text); }
+/* QA issue 3c — offline practice room note (simulated activity, kept subtle) */
+.lobby-sim-note{
+  flex:0 0 auto; display:flex; align-items:center; gap:.45rem; margin-top:.5rem; padding-top:.5rem;
+  border-top:1px solid var(--line-soft); font-size:.66rem; line-height:1.3; color:var(--muted); letter-spacing:.015em;
+}
+.lobby-sim-note b{ color:#cfe2e6; font-weight:700; }
+.lobby-sim-note.hidden{ display:none; }
+.sim-dot{ width:.46rem; height:.46rem; border-radius:50%; flex:0 0 auto; background:#8a98a0; box-shadow:0 0 0 2px rgba(138,152,160,.18); }
 
 .lobby-grid{ flex:1 1 auto; min-height:0; display:grid; grid-template-columns:minmax(0,1fr) 20.5rem; gap:.8rem; }
 .lobby-main{
@@ -891,15 +904,25 @@ body[data-screen="table"] #table-root{ display:block; }
 .chat-row button{ height:1.9rem; padding:0 .55rem; border-radius:.4rem; border:1px solid var(--line-bright); background:linear-gradient(180deg, rgba(30,86,99,.85), rgba(11,40,49,.92)); color:var(--text); font-size:.64rem; font-weight:700; letter-spacing:.08em; text-transform:uppercase; }
 .chat-row button.emote-btn{ font-size:1rem; padding:0 .45rem; line-height:1; }
 .chat-row button:hover{ border-color:var(--teal); color:#fff; }
-.emote-grid{
-  position:absolute; right:.5rem; bottom:3rem; width:17.6rem; padding:.5rem;
-  display:grid; grid-template-columns:repeat(4, 1fr); gap:.3rem;
+.emote-pop{
+  position:absolute; right:.5rem; bottom:3rem; width:19.8rem; padding:.5rem;
+  display:flex; flex-direction:column; gap:.42rem;
   background:linear-gradient(180deg, rgba(12,46,56,.98), rgba(4,22,29,.98)); border:1px solid var(--line-bright);
   border-radius:.65rem; box-shadow:0 1rem 2.2rem rgba(0,0,0,.6); z-index:5;
 }
-.emote{ display:flex; flex-direction:column; align-items:center; gap:.1rem; padding:.32rem .15rem; border-radius:.45rem; border:1px solid transparent; background:rgba(3,20,26,.6); color:var(--text); }
-.emote b{ font-size:1.2rem; line-height:1; font-weight:400; }
-.emote span{ font-size:.54rem; color:var(--muted); white-space:nowrap; letter-spacing:.02em; }
+.emote-to{ display:flex; flex-wrap:wrap; align-items:center; gap:.25rem; padding-bottom:.36rem; border-bottom:1px solid var(--line); }
+.emote-to .eto-lbl{ font-size:.52rem; font-weight:700; letter-spacing:.14em; text-transform:uppercase; color:var(--muted); margin-right:.12rem; }
+.eto-chip{
+  border:1px solid var(--line); background:rgba(3,20,26,.6); color:var(--muted); border-radius:999px;
+  padding:.16rem .5rem; font-size:.6rem; line-height:1.1; cursor:pointer; font-family:inherit;
+  max-width:7.4rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+}
+.eto-chip:hover{ color:var(--text); border-color:var(--line-bright); }
+.eto-chip.on{ background:rgba(57,201,216,.24); border-color:var(--line-bright); color:#fff; }
+.emote-cells{ display:grid; grid-template-columns:repeat(4, 1fr); gap:.32rem; }
+.emote{ display:flex; flex-direction:column; align-items:center; justify-content:center; gap:.12rem; padding:.42rem .2rem; min-height:2.9rem; border-radius:.45rem; border:1px solid transparent; background:rgba(3,20,26,.6); color:var(--text); cursor:pointer; font-family:inherit; }
+.emote b{ font-size:1.4rem; line-height:1; font-weight:400; }
+.emote span{ font-size:.62rem; color:var(--muted); white-space:normal; text-align:center; line-height:1.12; letter-spacing:.02em; overflow-wrap:break-word; min-width:0; }
 .emote:hover{ background:rgba(57,201,216,.18); border-color:var(--line-bright); }
 .emote:hover span{ color:var(--text); }
 

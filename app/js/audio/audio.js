@@ -33,7 +33,7 @@
 import { scheduleChipMove, chipCountGain } from './chipsynth.js';
 
 const SFX_NAMES = [
-  'click', 'hover', 'deal', 'flip', 'chip', 'chips_push', 'chips_win', 'fold', 'check', 'knock',
+  'click', 'hover', 'deal', 'flip', 'chip', 'chips_push', 'chips_win', 'fold', 'check', 'knock', 'clap',
   'call', 'raise', 'turn', 'win', 'lose', 'emote', 'join', 'leave', 'buy', 'error', 'levelup',
 ];
 const AMBIENT_ROOMS = ['apartment', 'lounge', 'casino'];
@@ -141,6 +141,14 @@ const SFX = {
   chip(au) { return au.playChips(2, { tag: 'sfx' }); },
   chips_push(au) { return au.playChips(10, { tag: 'sfx' }); },
   chips_win(au) { return au.playChips(100, { tag: 'sfx' }); },
+  // single hand clap: a tight noise burst (palms) with a small body thump and a little high sparkle; slight random variation per clap
+  clap(au, t) {
+    const v = 0.88 + Math.random() * 0.24;
+    au._noise(t, { dur: 0.052, gain: 0.30 * v, type: 'bandpass', freq: 1350 + Math.random() * 260, f1: 760, q: 0.9, attack: 0.0012 });
+    au._noise(t, { dur: 0.024, gain: 0.14 * v, type: 'highpass', freq: 2900, q: 0.7, attack: 0.0008 });
+    au._tone(t, { type: 'sine', f: 260 + Math.random() * 40, f1: 140, dur: 0.055, gain: 0.075 * v, attack: 0.0018 });
+    au._noise(t + 0.012, { dur: 0.03, gain: 0.05 * v, type: 'bandpass', freq: 2100, q: 1.2, attack: 0.004 });
+  },
   fold(au, t) {
     au._noise(t, { dur: 0.22, gain: 0.12, type: 'lowpass', freq: 1300, f1: 480, q: 0.6, attack: 0.02 });
     au._noise(t + 0.13, { dur: 0.11, gain: 0.05, type: 'bandpass', freq: 900, f1: 600, q: 0.8, attack: 0.012 });

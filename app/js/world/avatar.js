@@ -11,7 +11,9 @@ import * as THREE from '../../vendor/three/three.module.js';
 import { validateAvatarConfig, catalogItem, catalogItemsFor, EMOTE_BY_ID } from './avatarData.js';
 import { avatarAssets } from './seat/avatarAssets.js';
 import { fitGlasses } from './seat/Glasses.mjs';
-import { drawBubble } from './textures.js';
+import { drawBubble, contactShadowTexture } from './textures.js';
+import { GestureEngine } from './anim/engine.js';
+import { StandController, STAND } from './anim/stand.js';
 
 // Placement of the seated GLB relative to the seat anchor (floor point under the chair).
 // Reference table of the package (INTEGRATIE.md): felt y=0.750, rail top y=0.769 at z=-0.22, feet on floor.
@@ -114,16 +116,28 @@ export class Avatar {
     this.head = this.actor.head;
     this.bones = this.actor.bones;
 
+    // procedural gesture engine (additive over the Idle mixer result; replaces the old micro-motion code)
+    { const _v = new THREE.Vector3(); const root = this.root, act0 = this.actor;
+      this._ikMap = {
+        sync: () => { root.updateMatrixWorld(true); },
+        toActor: (x, y, z, out) => { out.set(x, y, z); root.localToWorld(out); act0.root.worldToLocal(out); return out; },
+        toRoot: (v, out) => { out.copy(v); act0.root.localToWorld(out); root.worldToLocal(out); out.y = out.y; return [out.x, out.y, out.z]; },
+      }; }
+    this.engine = new GestureEngine(this, this._ikMap);
+    try { this.engine.ik.rest('R'); this.engine.ik.rest('L'); } catch (e) { this._warnOnce && this._warnOnce('ikInit', e); }   // calibrate the IK in the neutral pose at load (not lazily mid-gesture)
+    this.standing = this.opts.pose === 'stand' || !!this.opts.standing;
+    this.stand = null; this._standEvents = null;
+    this.onCue = null;
+    this.engine.onCue = (name, cue) => { if (typeof this.onCue === 'function') { try { this.onCue(name, cue); } catch (e) { this._warnOnce('cue', e); } } };
+    if (this.standing) this._enableStanding();
     this.slots = {};             // slot -> active item id (or null)
     this._hair = null; this._hairState = null;
     this._glasses = null; this._glassesMesh = { lens: null, frame: null }; this._glassesKey = ''; this._glassesItem = null;
     this._exprName = 'neutral'; this.autoExpr = 'neutral'; this._smile = 0; this._targetSmile = 0;
-    this._microAct = null;
-    this._bubbleT = 0; this._bubbleCanvas = null; this._bubbleTex = null; this._bubble = null;
+    this._bubbleT = 0; this._bubbleCanvas = null; this._bubbleTex = null; this._bubble = null; this._bubbleParent = this.opts.bubbleRoot || null;
     this._tmpV = new THREE.Vector3(); this._headEuler = new THREE.Euler(); this._headQuat = new THREE.Quaternion();
     this._applySlots(cfg.slots, true);
     this.setExpression('neutral');
-    this._frame(0);
   }
 
   // -------------------------------------------------------------- slots -----
@@ -237,7 +251,38 @@ export class Avatar {
   get hairDetail() { return this._detail; }
 
   // ------------------------------------------------------------- pose/API ----
-  setPose(name) { this.poseName = String(name || 'sit'); }   // GLB rigs are seated; wardrobe puts a stool under the avatar
+  // Standing mode (store/wardrobe): freeze the seated Idle clip, own the skeleton with the stand layer + autopilot.
+  _enableStanding() {
+    this.standing = true;
+    this._fit.forward = 0; this._fit.raise = 0;
+    if (this.actor.setIdleWeight) this.actor.setIdleWeight(0);
+    if (!this.stand) {
+      this.stand = new StandController(this, { log: this.opts.log || null });
+      this._standLayer = this.engine.addLayer((dt, P) => this.stand.layer(dt, P));
+    }
+    // contact shadows under both feet (root space: they stay on the floor while the body sways)
+    if (!this._footShadow) {
+      this._footShadow = [];
+      const tex = new THREE.CanvasTexture(contactShadowTexture()); tex.colorSpace = THREE.SRGBColorSpace;
+      for (const sx of [-0.125, 0.125]) {
+        const m = new THREE.Mesh(new THREE.PlaneGeometry(0.36, 0.56), new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: 0.5, depthWrite: false, color: '#000000' }));
+        m.rotation.x = -Math.PI / 2; m.position.set(sx, 0.012, -0.035); m.renderOrder = 1; this.root.add(m); this._footShadow.push(m);
+      }
+    }
+  }
+  setStanding(on) {
+    on = !!on;
+    if (on === this.standing) return;
+    if (on) { this.engine.stop(true); this._enableStanding(); this.engine.rig.snapshot(); }
+    else { if (this._standLayer) { this._standLayer(); this._standLayer = null; } if (this.actor.setIdleWeight) this.actor.setIdleWeight(1); this.standing = false; }
+  }
+  /** store hooks: world.presentLook() routes here */
+  presentLook(kind, detail) { if (!(this.standing && this.stand)) return false; if (!['hair', 'top', 'lower', 'face', 'voice', 'trick', 'model'].includes(String(kind))) return false; try { this.stand.request(kind, detail); return true; } catch (e) { this._warnOnce('present', e); return false; } }
+  _warnOnce(tag, e) { if (!this._warned) this._warned = new Set(); if (this._warned.has(tag)) return; this._warned.add(tag); try { console.warn('[world avatar ' + this.modelId + '] ' + tag + ':', e && e.message ? e.message : e); } catch (_) {} }
+  get gestureName() { return this.engine.active; }
+  get standInfo() { return this.stand ? { shift: +this.stand.shift.toFixed(2), move: this.stand.move ? this.stand.move.name : null, present: this.stand.present ? this.stand.present.kind : null, last: this.stand.history.slice(-3) } : null; }
+
+  setPose(name) { this.poseName = String(name || 'sit'); }   // GLB rigs are seated; the store switches to the standing layer
 
   setVisible(v) { this.root.visible = !!v; }
 
@@ -252,33 +297,58 @@ export class Avatar {
   get action() {
     const clip = this.actor.action;
     if (clip && clip !== 'Idle') return { name: clip.toLowerCase(), dur: clip === 'Glance' ? 2.4 : 1.0, t: 0 };
-    if (this._microAct) return { name: this._microAct.kind, dur: this._microAct.dur, t: this._microAct.t };
+    const g = this.engine.g;
+    if (g) return { name: g.name, dur: g.dur, t: g.t };
     return null;
   }
 
-  _micro(kind, dur = 1.0) { this._microAct = { kind, dur: Math.max(0.3, dur), t: 0 }; }
-
-  playAction(name) {
+  playAction(name, opts = {}) {
     const n = String(name || '').toLowerCase();
+    const E = this.engine;
+    if (opts) {
+      const patch = {};
+      if (opts.chipYaw != null) patch.chipYaw = opts.chipYaw || 0;
+      if (opts.betYaw != null) patch.betYaw = opts.betYaw || 0;
+      if (opts.pickT) patch.pickT = opts.pickT;
+      if (opts.pushT) patch.pushT = opts.pushT;
+      if (opts.mode) patch.pushMode = opts.mode;
+      if (opts.pickT === null) patch.pickT = null;
+      if (Object.keys(patch).length) E.setCtx(patch);
+    }
     switch (n) {
-      case 'check': { const ok = this.actor.play('Check'); if (!ok) this._micro('nod', 0.6); return 1000; }
-      case 'peek': { const ok = this.actor.play('Glance'); if (!ok) this._micro('lookdown', 1.8); return 2000; }
-      case 'call': case 'bet': { this.actor.play('Check'); this._micro('push', 1.0); return 1000; }
-      case 'raise': { this.actor.play('Check'); this._micro('push', 1.1); return 1100; }
-      case 'allin': { this.actor.play('Check'); this._micro('shove', 1.2); return 1200; }
-      case 'fold': { this._micro('foldback', 1.0); return 1000; }
-      case 'win': { this.setSmile(1); this._micro('bounce', 1.35); return 1350; }
-      case 'lose': { this._micro('slump', 1.25); this._targetSmile = 0; return 1250; }
-      case 'show': { const ok = this.actor.play('Glance'); if (!ok) this._micro('lookdown', 1.2); return 1200; }
-      case 'think': { this._micro('think', 1.15); return 1150; }
-      // dealer beats (world.dealerSpeak): subtle, non-blocking
-      case 'deal': { this._micro('deal', 0.55); return 550; }
-      case 'collect': { this._micro('pull', 0.85); return 850; }
-      case 'push': { this._micro('push', 0.9); return 900; }
-      case 'trick': case 'shuffle': { const ok = this.actor.play('Check'); if (!ok) this._micro('wave', 1.3); return 1000; }
+      case 'check': E.play('check'); return 1000;
+      case 'peek': E.interrupt(); { const ok = this.actor.play('Glance'); if (!ok) E.play('show'); } return 2000;
+      case 'call': case 'bet': case 'raise': E.play(n, opts && opts.pickT ? { pickT: opts.pickT } : {}); return E.g ? Math.round(E.g.dur * 1000) : 560;
+      case 'allin': E.play('allin', opts && opts.pickT ? { pickT: opts.pickT } : {}); return E.g ? Math.round(E.g.dur * 1000) : 700;
+      case 'post': E.setCtx({ pickT: null }); E.play('betPush', { from: 0.10, ...(opts && opts.pushT ? { pushT: opts.pushT } : {}) }); return 900;
+      case 'fold': E.play('fold'); return 1050;
+      case 'win': this.setSmile(1); E.play('win'); return 1650;
+      case 'lose': this._targetSmile = 0; E.play('lose'); return 1450;
+      case 'show': E.interrupt(); { const ok = this.actor.play('Glance'); if (!ok) E.play('show'); } return 1200;
+      case 'think': E.play('think'); return 1200;
+      case 'deal': E.play('deal'); return 550;
+      case 'collect': E.play('pull'); return 850;
+      case 'push': E.play('push'); return 900;
+      case 'trick': case 'shuffle': E.setCtx({ trickKind: n }); E.play('trick'); return 1150;
+      case 'betpush': case 'betpush2': E.play('betPush', opts && opts.pushT ? { pushT: opts.pushT, pickT: opts.pickT || undefined } : {}); return 950;
       default: return 0;
     }
   }
+
+  /** emote(id, opts): opts.yaw / opts.pitch = direction to the recipient in the avatar's frame (+yaw = to its left); opts.targetSeat */
+  emote(id, opts = {}) {
+    const def = EMOTE_BY_ID[id] ? id : 'goodhand';
+    const ms = this.engine.play(def, { yaw: opts.yaw != null ? opts.yaw : 0, pitch: opts.pitch != null ? opts.pitch : 0.10 });
+    const smile = { laugh: 1, applaud: 0.95, thanks: 0.9, goodhand: 0.85, goodcall: 0.9, goodfold: 0.6, goodluck: 0.85, badluck: 0.1, party: 1, shipit: 0.9, tilt: 0.05, grr: 0.05, cry: 0.05, oops: 0.3, cool: 0.75, zzz: 0.15 }[def] || 0.6;
+    this.setSmile(smile);
+    const e = EMOTE_BY_ID[def] || EMOTE_BY_ID.goodhand;
+    this._showBubble(e.label, def === 'applaud' ? 2.7 : 2.4, e.emoji);
+    this.engine.interrupted = false;
+    return ms || 2000;
+  }
+
+  /** break the running gesture gracefully (used on new input / hide) */
+  interruptGesture() { this.engine.interrupt(); }
 
   // ------------------------------------------------------------- bubbles -----
   _ensureBubble() {
@@ -287,7 +357,7 @@ export class Avatar {
     const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 4;
     const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false, depthTest: true, toneMapped: false });
     const sp = new THREE.Sprite(mat); sp.center.set(0.5, 0); sp.scale.set(AVATAR_FIT.bubbleW, AVATAR_FIT.bubbleH, 1); sp.visible = false; sp.renderOrder = 30;
-    this.root.add(sp);
+    (this._bubbleParent || this.root).add(sp);
     this._bubble = sp; this._bubbleCanvas = c; this._bubbleTex = tex;
   }
   _showBubble(text, secs = 4, emojiFront = '') {
@@ -301,19 +371,8 @@ export class Avatar {
   say(text, secs = 4) { this._showBubble(text, secs); }
   hideBubble() { this._bubbleT = 0; if (this._bubble) this._bubble.visible = false; }
   get bubbleVisible() { return !!(this._bubble && this._bubble.visible); }
-
-  emote(id) {
-    const e = EMOTE_BY_ID[id] || EMOTE_BY_ID.goodhand;
-    const M = {
-      applaud: ['clap', 0.95], goodhand: ['nod', 0.75], goodcall: ['nod2', 0.6], goodfold: ['nod2', 0.5], goodluck: ['wave', 0.8],
-      badluck: ['shake', 0.9], laugh: ['bounce', 1], cry: ['slump', 1], cool: ['leanback', 0.55], tilt: ['tilt', 0.2], zzz: ['sleep', 0.9],
-      thanks: ['nod2', 0.85], oops: ['shake', 0.4], grr: ['shake', 0.85], party: ['cheer', 1], shipit: ['shove', 0.9],
-    };
-    const [kind, smile] = M[e.id] || ['nod', 0.6];
-    this.setSmile(smile); this._micro(kind, 1.7);
-    this._showBubble(e.label, 2.4, e.emoji);
-    return 1800;
-  }
+  // sprite handle for the world's viewport clamp (bubble lives in a world-space layer when bubbleRoot is given)
+  get bubble() { return this._bubble; }
 
   getHeadWorldPos(out = new THREE.Vector3()) {
     if (!this.head) return this.root.getWorldPosition(out);
@@ -321,72 +380,43 @@ export class Avatar {
   }
 
   // ------------------------------------------------------------- update ------
-  _frame(dt) {
-    // micro motion (root sway + head offsets) and persistent expression pose, applied after the mixer ran
-    let dy = 0, dz = 0, rx = 0, rz = 0, hx = 0, hy = 0, hz = 0;
-    const expr = this._exprName;
-    if (expr === 'sleepy') { hx += 0.20; hz += 0.07; rz += 0.025; dy -= 0.012; }
-    else if (expr === 'sad') { hx += 0.12; dy -= 0.006; }
-    else if (expr === 'cool') { hx -= 0.05; hy += 0.08; }
-    else if (expr === 'angry' || expr === 'grr') { hx += 0.05; }
-    const m = this._microAct;
-    if (m) {
-      const p = Math.max(0, Math.min(1, m.t / m.dur));
-      const e = Math.sin(Math.PI * p);           // 0 -> 1 -> 0
-      const e2 = Math.max(0, 1 - p);
-      switch (m.kind) {
-        case 'nod': { const s = Math.sin(Math.PI * Math.min(1, p * 2)); hx += 0.24 * s; break; }
-        case 'nod2': { hx += 0.26 * e; break; }
-        case 'lookdown': { hx += 0.34 * e; hz += 0.03 * e; break; }
-        case 'push': { dz += 0.045 * e; rx += 0.055 * e; hx += 0.05 * e; break; }
-        case 'shove': { dz += 0.075 * e * (1 - 0.2 * p); rx += 0.09 * e; hx += 0.03 * e; break; }
-        case 'foldback': { dz -= 0.05 * e; rx -= 0.10 * e; hy += 0.22 * e; hx += 0.10 * e; break; }
-        case 'bounce': { dy += 0.05 * Math.abs(Math.sin(Math.PI * p * 2)) * (1 - 0.4 * p); rx -= 0.025 * e; hx -= 0.06 * e; break; }
-        case 'cheer': { dy += 0.06 * Math.abs(Math.sin(Math.PI * p * 3)) * e2; rz += 0.05 * Math.sin(Math.PI * p * 4) * e2; hx -= 0.05 * e; break; }
-        case 'clap': { dy += 0.022 * Math.abs(Math.sin(Math.PI * p * 4)) * e2; hx += 0.06 * e; break; }
-        case 'slump': { dy -= 0.035 * e; rx += 0.07 * e; hx += 0.32 * e; break; }
-        case 'think': { hy += 0.16 * e; hz += 0.15 * e; hx += 0.10 * e; break; }
-        case 'shake': { hy += 0.30 * Math.sin(Math.PI * p * 2) * e2; break; }
-        case 'tilt': { hz += 0.34 * e; hy += 0.05 * e; break; }
-        case 'leanback': { rx -= 0.085 * e; dz -= 0.02 * e; hx -= 0.04 * e; hy += 0.10 * e; break; }
-        case 'wave': { hz += 0.20 * e; hx += 0.08 * e; break; }
-        case 'sleep': { hx += 0.36 * e; hz += 0.10 * e; dy -= 0.02 * e; break; }
-        case 'deal': { dz += 0.025 * e; hx += 0.10 * e; hy += 0.06 * e; break; }
-        case 'pull': { dz -= 0.04 * e; rx -= 0.04 * e; hx += 0.10 * e; break; }
-        default: break;
-      }
-    }
-    if (dt > 0 && m) { m.t += dt; if (m.t >= m.dur) this._microAct = null; }
-    this.sway.position.set(0, this._fit.raise + dy, this._fit.forward + dz);
-    this.sway.rotation.set(rx, 0, rz);
-    this._headEuler.set(HEAD.pitchSign * hx, HEAD.yawSign * hy, HEAD.tiltSign * hz, 'XYZ');
-    this._headQuat.setFromEuler(this._headEuler);
-  }
-
   update(dt, dtReal) {
     const d = Number.isFinite(dt) && dt > 0 ? Math.min(dt, 0.1) : 0;
     const dr = Number.isFinite(dtReal) && dtReal > 0 ? Math.min(dtReal, 0.1) : d;
     this.actor.update(d);
-    // smile easing is done inside the actor (targetSmile); mirror our target
     this.actor.setSmile(this._targetSmile);
-    this._frame(d);
-    if (this.head) this.head.quaternion.multiply(this._headQuat);
+    // persistent expression pose (head offsets are applied by the engine through its base-tracked writer,
+    // so the additive rotation never accumulates when a Check/Glance clip fades the Idle clip out — QA head-turn bug)
+    const expr = this._exprName; const H = this.engine.head;
+    H[0] = 0; H[1] = 0; H[2] = 0;
+    if (expr === 'sleepy') { H[0] = -0.20; H[2] = -0.07; this.sway.rotation.z = 0.03; this.sway.position.y = this._fit.raise + (this.standing ? STAND.dy : 0) - 0.012; }
+    else if (expr === 'sad') { H[0] = -0.12; }
+    else if (expr === 'cool') { H[0] = 0.05; H[1] = 0.08; }
+    else if (expr === 'angry' || expr === 'grr') { H[0] = -0.05; }
+    this.engine.update(d);
+    const r = this.engine.rootOut();
+    const sdy = this.standing ? (this.modelId === 'fp02' ? 0.015 : -0.006) : 0;
+    this.sway.position.set(r[0], this._fit.raise + r[1] + sdy, this._fit.forward + r[2]);
+    this.sway.rotation.set(r[3] + (expr === 'sleepy' ? 0.025 : 0), r[4], r[5]);
     if (this._bubble && this._bubble.visible) {
       this._bubbleT -= dr;
       if (this._bubbleT <= 0) this._bubble.visible = false;
       else {
         const hp = this.head ? this.head.getWorldPosition(this._tmpV) : this.root.getWorldPosition(this._tmpV);
-        this.root.worldToLocal(hp);
-        this._bubble.position.set(hp.x, hp.y + 0.30, hp.z);
+        // bubble sits above and to the side of the head (never over the face)
+        const ry = this.root.rotation.y, sxd = Math.cos(ry), szd = -Math.sin(ry), SIDE = 0.17, UP = 0.34;
+        if (this._bubbleParent) this._bubble.position.set(hp.x + sxd * SIDE, hp.y + UP, hp.z + szd * SIDE);
+        else { this.root.worldToLocal(hp); this._bubble.position.set(hp.x + SIDE, hp.y + UP, hp.z); }
       }
     }
   }
 
   dispose() {
+    try { this.onCue = null; this.engine.stop(true); if (this._standLayer) { this._standLayer(); this._standLayer = null; } } catch (_) {}
     // order: hair -> glasses -> actor (external package requirement)
     try { if (this._hair) { this._hair.dispose(); this._hair = null; } } catch (_) {}
     try { if (this._glasses) { this._glasses.dispose(); this._glasses = null; this._glassesMesh = { lens: null, frame: null }; } } catch (_) {}
-    try { if (this._bubble) { this.root.remove(this._bubble); this._bubble.material?.dispose(); this._bubbleTex?.dispose(); this._bubble = null; } } catch (_) {}
+    try { if (this._bubble) { this._bubble.removeFromParent(); this._bubble.material?.dispose(); this._bubbleTex?.dispose(); this._bubble = null; } } catch (_) {}
     try { this.actor.dispose(); } catch (_) {}
     this.root.removeFromParent();
   }

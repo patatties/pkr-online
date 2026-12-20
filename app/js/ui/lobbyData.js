@@ -325,6 +325,13 @@ export function refreshLobbyCounts(seedAdd = 0) {
   }
 }
 
+/** Totals for the status bar, derived from the very same lobby data the table list shows (never a separate number). */
+export function lobbyTotals() {
+  let bots = 0, seats = 0;
+  for (const t of lobby.cash) { bots += Number(t.playerCount) || 0; seats += Number(t.seats) || 0; }
+  return { tables: lobby.cash.length, bots, seats, sngs: lobby.sngs.length, mtts: lobby.mtts.length };
+}
+
 export function findCashTable(id) { return lobby.cash.find((t) => t.id === id) || null; }
 export function findSnG(id) { return lobby.sngs.find((t) => t.id === id) || null; }
 export function findMtt(id) { return lobby.mtts.find((t) => t.id === id) || null; }

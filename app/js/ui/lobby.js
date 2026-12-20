@@ -236,9 +236,11 @@ export function setLobbyTab(tab) {
   $$('.lobby-pane').forEach((p) => p.classList.toggle('hidden', p.dataset.pane !== state.tab));
   if (state.tab !== 'lan') hideLanTab();
   const note = $('#lobby-tab-note');
-  if (state.tab === 'cash') { renderCash(); if (note) note.textContent = lobby.cash.length + ' tables open'; }
-  else if (state.tab === 'sng') { renderSng(); if (note) note.textContent = lobby.sngs.length + ' tournaments open'; }
-  else if (state.tab === 'mtt') { renderMtt(); if (note) note.textContent = lobby.mtts.length + ' tournaments open'; }
+  const sim = $('#lobby-sim-note');
+  if (sim) sim.classList.toggle('hidden', state.tab === 'lan');
+  if (state.tab === 'cash') { renderCash(); if (note) note.textContent = lobby.cash.length + ' practice tables'; }
+  else if (state.tab === 'sng') { renderSng(); if (note) note.textContent = lobby.sngs.length + ' sit & go lobbies'; }
+  else if (state.tab === 'mtt') { renderMtt(); if (note) note.textContent = lobby.mtts.length + ' scheduled tournaments'; }
   else if (state.tab === 'single') { renderSingle(); if (note) note.textContent = 'Single player vs bots'; }
   else if (state.tab === 'lan') { showLanTab(); if (note) note.textContent = 'Local network play'; }
 }

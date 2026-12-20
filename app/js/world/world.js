@@ -3,7 +3,7 @@
 import * as THREE from '../../vendor/three/three.module.js';
 import { buildRoom } from './rooms.js';
 import { preloadLogos } from './textures.js';
-import { Table3D, TABLE, seatPos, seatFacing, seatAngle, formatChips } from './table3d.js';
+import { Table3D, TABLE, seatPos, seatFacing, seatAngle, feltSpotFor, formatChips } from './table3d.js';
 import { Cards3D, CARD_T } from './cards3d.js';
 import { Chips3D, chipBreakdown, CHIP_H } from './chips3d.js';
 import { Avatar } from './avatar.js';
@@ -45,7 +45,7 @@ function presetFor(name, seatCount) {
   if (!p) return null;
   return p[seatCount > 6 ? 10 : 6] || p[6];
 }
-const WARDROBE_CAM = { tx: 0.608, ty: 0.944, tz: 0.0, yaw: 0.0, pitch: 0.045, dist: 2.964, fov: 39.2 };
+const WARDROBE_CAM = { tx: 0.66, ty: 1.048, tz: 0.0, yaw: 0.0, pitch: 0.03, dist: 3.0, fov: 42 };
 
 // Dealer sits at the top-centre of the table on the far long side, directly opposite the hero
 // camera (the seat layout keeps the top-centre slot free for him). Verified inside the HUD-safe framing.
@@ -139,7 +139,7 @@ export class PKRWorld {
     this.avatars = []; this.seats = []; this.stacks = [];
     this.holeCards = []; this.holeFaceUp = []; this.holeCount = [];
     this.board = []; this.boardMeshes = [];
-    this.bets = []; this.potStack = null; this.potAmount = 0;
+    this.bets = []; this.reserves = []; this.potStack = null; this.potAmount = 0;
     this.dealer = -1; this.activeSeat = -1;
     this.dynamic = false; this.dynTimer = 0; this.dynLastKind = ''; this.dynLastSeat = -1;
     this.wardrobe = null; this.wardrobeYaw = 0.16;
@@ -150,6 +150,8 @@ export class PKRWorld {
 
     this._applyQualitySettings();
     this._kickPost();
+    // world-space layer for speech bubbles (avatars draw their bubbles here so world can clamp them into the viewport)
+    this.bubbleLayer = new THREE.Group(); this.bubbleLayer.name = 'bubbles'; this.scene.add(this.bubbleLayer);
     // soft portrait fill that rides with the camera (keeps faces readable in close-ups without flattening the rooms)
     this.camFill = new THREE.PointLight('#ffeede', 0, 7, 1.45); this.camFill.castShadow = false; this.scene.add(this.camFill);
     // preload the seat-avatar package (GLB rigs + hair library) in the background
@@ -241,8 +243,61 @@ export class PKRWorld {
   }
 
   _render() {
+    this._clampBubbles();
     if (this._postActive()) { this._resizeComposer(); this.composer.render(); }
     else this.renderer.render(this.scene, this.camera);
+  }
+
+  // Speech bubbles live in this.bubbleLayer (world space) so they can be clamped into the viewport:
+  // whatever the camera does (close-up, oblique, returning), the whole bubble quad stays in frame with a margin,
+  // shrinks if it would be too large in a tight close-up, stays billboarded above the head when there is room
+  // (QA issue 3b: an emote bubble was clipped at the top edge during a director close-up).
+  _clampBubbles() {
+    const list = [];
+    if (this.mode === 'table') {
+      if (this.avatars) for (const av of this.avatars) if (av && av.bubbleVisible) list.push(av);
+      if (this._dealerAvatar && this._dealerAvatar.bubbleVisible) list.push(this._dealerAvatar);
+    } else if (this.mode === 'wardrobe' && this.wardrobe && this.wardrobe.avatar && this.wardrobe.avatar.bubbleVisible) list.push(this.wardrobe.avatar);
+    if (!list.length) return;
+    const cam = this.camera;
+    cam.updateMatrixWorld(true);
+    const inv = this._bubInv || (this._bubInv = new THREE.Matrix4());
+    inv.copy(cam.matrixWorld).invert();
+    const v = this._bubV || (this._bubV = new THREE.Vector3());
+    const tanH = Math.tan((cam.fov * Math.PI / 180) / 2), asp = cam.aspect || 1.6;
+    // the table camera uses a HUD view offset (setViewOffset): the projected image is shifted by this much in NDC
+    const vw = cam.view;
+    // (a lens shift like ours moves the image content left/up: projected ndc = raw ndc + off)
+    const offX = (vw && vw.enabled) ? (-2 * vw.offsetX / vw.fullWidth) : 0;
+    const offY = (vw && vw.enabled) ? (2 * vw.offsetY / vw.fullHeight) : 0;
+    const M = 0.035;                          // NDC margin to the viewport edge
+    const MAX_HALF_W = 0.30, MAX_FULL_H = 0.40;   // cap bubble size in NDC (tight close-ups)
+    for (const av of list) {
+      const sp = av.bubble; if (!sp) continue;
+      if (!sp.userData.base) sp.userData.base = { w: sp.scale.x, h: sp.scale.y };
+      const base = sp.userData.base;
+      const p = sp.position;
+      v.copy(p).applyMatrix4(inv);
+      const depth = -v.z;
+      if (!(depth > 0.12) || !sp.material) { if (sp.material) sp.material.opacity = 0; continue; }
+      if (sp.material.opacity !== 1) sp.material.opacity = 1;
+      const rawHalfW = (base.w / 2) / (depth * tanH * asp), rawFullH = base.h / (depth * tanH);
+      const f = Math.min(1, MAX_HALF_W / Math.max(1e-4, rawHalfW), MAX_FULL_H / Math.max(1e-4, rawFullH));
+      if (f < 1) sp.scale.set(base.w * f, base.h * f, 1); else if (sp.scale.x !== base.w) sp.scale.set(base.w, base.h, 1);
+      const halfW = rawHalfW * f, fullH = rawFullH * f;
+      const nx = v.x / (depth * tanH * asp) + offX, ny = v.y / (depth * tanH) + offY;
+      const cx = Math.max(-1 + M + halfW, Math.min(1 - M - halfW, nx));
+      const cy = Math.max(-1 + M, Math.min(1 - M - fullH, ny));
+      if (Math.abs(cx - nx) > 1e-4 || Math.abs(cy - ny) > 1e-4) {
+        v.set((cx - offX) * depth * tanH * asp, (cy - offY) * depth * tanH, -depth);
+        cam.localToWorld(v);
+        sp.userData.clamped = true;
+        sp.position.copy(v);
+      } else sp.userData.clamped = false;
+      // a clamped bubble is pulled off the head into open screen space: draw it over the scene (no depth fight with the body)
+      if (sp.material.depthTest === sp.userData.clamped) sp.material.depthTest = !sp.userData.clamped;
+      sp.userData.dbg = { nx: +nx.toFixed(3), ny: +ny.toFixed(3), cx: +cx.toFixed(3), cy: +cy.toFixed(3), halfW: +halfW.toFixed(3), fullH: +fullH.toFixed(3), offX: +offX.toFixed(3), offY: +offY.toFixed(3), depth: +depth.toFixed(2) };
+    }
   }
 
   _shadowSize() { return this.quality === 'high' ? 2048 : 1024; }
@@ -370,7 +425,8 @@ export class PKRWorld {
     this.dynamic = !!on && this.mode === 'table';
     if (this.dynamic) {
       // when the director is switched on mid-hand it starts gently; before a hand it waits for the deal
-      this.dynTimer = this._handActive ? 0.9 : 4.0; this.camK = 2.2;
+      this.dynTimer = this._handActive ? (this._heroTurn ? 6.0 : 0.9) : 4.0; this.camK = 2.2;
+      if (this._heroTurn) this._returnHero(8.0);
     } else {
       this.camK = 4.0; this._dynPlate(null);
       if (!this._eventCam) { this._presetHair(this.preset || 'hero'); if (this._handActive) this._returnHero(4.0); }
@@ -392,6 +448,7 @@ export class PKRWorld {
   _rand() { return Math.abs(Math.sin(this._dynSeed = (this._dynSeed || 1) * 1.6180339 + 0.37) * 43758.5453) % 1; }
 
   _nextDynShot() {
+    if (this._heroTurn) return;   // the hero is deciding: keep the overview pinned (QA issue 2)
     const n = this.seatCount || 6;
     const avSeats = [];
     for (let i = 1; i < n; i++) if (this.avatars[i]) avSeats.push(i); // never the hero (seat 0) in random close-ups
@@ -445,7 +502,7 @@ export class PKRWorld {
     this.camK = 1.9 + this._rand() * 0.5;
     this.lastDynShot = { kind, seat: this.dynLastSeat, goal, hand: !!this._handActive, t: Math.round(performance.now()) };
     try {
-      if (typeof window !== 'undefined' && window.pkrAPI && window.pkrAPI.log) window.pkrAPI.log(`[world] dyn ${kind} seat=${this.dynLastSeat} hand=${this._handActive}`);
+      if (typeof window !== 'undefined' && window.pkrAPI && window.pkrAPI.log) window.pkrAPI.log(`[world] dyn ${kind} seat=${this.dynLastSeat} hand=${this._handActive} active=${this.activeSeat} heroTurn=${this._heroTurn}`);
     } catch (_) {}
   }
 
@@ -493,7 +550,29 @@ export class PKRWorld {
     const p = seatPos(i, this.seatCount); const r = Math.hypot(p.x, p.z) || 1;
     return { x: p.x, z: p.z, dx: -p.x / r, dz: -p.z / r, rx: -p.z / r, rz: p.x / r };   // dx,dz = toward table centre; rx,rz = seat's right
   }
-  _safeAction(av, name) { try { return av.playAction(name) || 0; } catch (_) { return 0; } }
+  _safeAction(av, name, opts) { try { return av.playAction(name, opts) || 0; } catch (_) { return 0; } }
+
+  // yaw (+ = to the avatar's left) / pitch (down) toward a world point from seat i
+  _lookTo(i, tx, tz, ty = 0.9) {
+    const av = this.avatars[i]; if (!av) return { yaw: 0, pitch: 0.1 };
+    const p = av.root.position, rot = av.root.rotation.y;
+    const dx = tx - p.x, dz = tz - p.z;
+    const c = Math.cos(rot), s2 = Math.sin(rot);
+    const lx = dx * c - dz * s2, lz = dx * s2 + dz * c;
+    const yaw = Math.atan2(lx, lz);
+    const headY = 1.26;
+    const pitch = Math.atan2(headY - ty, Math.max(0.3, Math.hypot(dx, dz)));
+    return { yaw, pitch };
+  }
+  // default emote receiver: the last hand winner (if public and not the emoter), else the table centre
+  _emoteTarget(seat, targetSeat) {
+    let t = Number.isFinite(+targetSeat) ? +targetSeat : -1;
+    if (!(t >= 0 && t < this.seatCount && this.avatars[t]) || t === seat) {
+      t = (this.winInfo && this.winInfo.winners && this.winInfo.winners.length && this.winInfo.winners[0] !== seat && this.seats[this.winInfo.winners[0]]) ? this.winInfo.winners[0] : -1;
+    }
+    if (t >= 0 && this.avatars[t] && t !== seat) { const p = this.avatars[t].root.position; return { seat: t, ...this._lookTo(seat, p.x, p.z, 1.1) }; }
+    return { seat: -1, ...this._lookTo(seat, 0, 0, 0.8) };
+  }
 
   // Event close-ups hide the floating UI labels (plates, bet + pot labels) so nothing blocks the shot.
   _hideLabels() {
@@ -539,15 +618,19 @@ export class PKRWorld {
     const i = +seatIndex;
     const av = this.avatars[i];
     if (!this.table || !av) return;
+    const token = this._handToken || 0;
     const actMs = Math.max(650, this._safeAction(av, 'peek') || 0) || 900;
     if (!this.dynamic || this.mode !== 'table') { this._sfx('flip'); await this.tw.wait(actMs); return; }
     if (this._eventCam) { await this.tw.wait(actMs); return; }
     this._eventCam = true; this._dynPlate(null); this._hideLabels(); this._setHair('wide', i, 'close');
     const goal = this._peekGoal(i);
     await this._camGo(goal, 7.5, 620);
+    if (this._stale(token)) { this._restoreView(); return; }
     this._sfx('flip');
     await this.tw.wait(Math.max(1200, actMs));
+    if (this._stale(token)) { this._restoreView(); return; }
     await this._camGo(this._heroGoal(), 5.2, 950);
+    if (this._stale(token)) { this._restoreView(); return; }
     this._showLabels(); this._dynPlate(null); this._presetHair('hero');
     this._eventCam = false; this.dynTimer = Math.max(this.dynTimer, 3.4);
   }
@@ -568,7 +651,8 @@ export class PKRWorld {
     if (!this._dealerAvatar || this._dealerSeatCount !== n) {
       if (this._dealerAvatar) { this.scene.remove(this._dealerAvatar.root); this._dealerAvatar.dispose(); }
       const cfg = dealerConfig(n);
-      const av = new Avatar(cfg, { pose: 'sit', dealer: true, seatIndex: -1, phase: 0.29 });
+      const av = new Avatar(cfg, { pose: 'sit', dealer: true, seatIndex: -1, phase: 0.29, bubbleRoot: this.bubbleLayer });
+      av.onCue = (name) => this._sfx(name);
       av.root.position.set(sp.x, 0, sp.z); av.root.rotation.y = facing;
       try { av.setExpression('smile'); } catch (_) {}
       this.scene.add(av.root);
@@ -661,8 +745,11 @@ export class PKRWorld {
     this.room = null; this.roomGroup = null; this.table = null; this.cards = null; this.chips = null;
     this.avatars = []; this.seats = []; this.stacks = [];
     this.holeCards = []; this.holeFaceUp = []; this.holeCount = [];
-    this.board = []; this.boardMeshes = []; this.bets = []; this.potStack = null; this.potAmount = 0;
+    this.board = []; this.boardMeshes = []; this.bets = []; this.reserves = []; this.potStack = null; this.potAmount = 0;
     this._winStacks = []; this.winInfo = null;
+    this._heroTurn = false; this._handToken = 0; this._lastHandToken = 0;
+    // feature flags for the UI (replace source-regex detection)
+    this.capabilities = { seatAvatars: 'seat-v2', animation: 'procedural-tracks', emotes: 16, emoteTarget: true, presentLook: ['hair', 'top', 'lower', 'face', 'voice', 'trick', 'model'], standingWardrobe: true, reserveStacks: true, chipFlow: 'single-push', betAct: true, awardAmounts: true, resetHand: 'clearHand', delayedAnimGuard: true, testGate: true, hairDetail: true, holdEnd: true, revealHole: true, anonymousBacks: true };
     this.dealer = -1; this.activeSeat = -1; this.dynamic = false; this._dynPlateSeat = null;
     this.tw.items.length = 0;
   }
@@ -699,11 +786,11 @@ export class PKRWorld {
     this.holeCards = Array.from({ length: n }, () => []);
     this.holeFaceUp = new Array(n).fill(false);
     this.holeCount = new Array(n).fill(0);
-    this.bets = new Array(n).fill(null);
+    this.bets = new Array(n).fill(null); this.reserves = new Array(n).fill(null);
     this.board = []; this.boardMeshes = [];
     this.potStack = null; this.potAmount = 0;
     this.dealer = -1; this.activeSeat = -1;
-    this.dynamic = false; this._dynPlateSeat = null; this._handActive = false;
+    this.dynamic = false; this._dynPlateSeat = null; this._handActive = false; this._heroTurn = false;
     this.preset = 'hero';
     this.camK = 4.2;
     this._setCamGoal('hero', true);
@@ -767,10 +854,11 @@ export class PKRWorld {
   // wardrobe avatar: the seated GLB rig sitting on the stool prop (no standing primitive figure);
   // full hair detail ('close') since this is the portrait/edit view.
   _makeWardrobeAvatar(cfg) {
-    const av = new Avatar(cfg, { pose: 'sit', detail: 'close', forward: 0, phase: 0.21 });
+    const av = new Avatar(cfg, { pose: 'stand', detail: 'close', forward: 0, phase: 0.21, bubbleRoot: this.bubbleLayer, log: this._standLog ? this._standLog.bind(this) : null });
+    av.onCue = (name) => this._sfx(name);
     av.root.position.set(0, 0, 0);
     av.root.rotation.y = this.wardrobeYaw;
-    av.setExpression('smile');
+    av.setExpression('neutral');
     this.scene.add(av.root);
     this.wardrobe.avatar = av;
     this.wardrobe.cfg = av.cfg;
@@ -806,6 +894,7 @@ export class PKRWorld {
         this.seats[i] = null;
         this._clearSeatCards(i);
         if (this.bets[i]) { this.chips.group.remove(this.bets[i].stack); this.bets[i] = null; this.table.setBetLabel(i, null); }
+        if (this.reserves && this.reserves[i]) { const rg = this.reserves[i].group; if (rg && rg.parent) rg.parent.remove(rg); this.reserves[i] = null; }
         continue;
       }
       const cfg = validateAvatarConfig(info.avatarConfig || info.avatar || (prev && prev._cfg) || defaultAvatarConfig());
@@ -815,7 +904,8 @@ export class PKRWorld {
       this.seats[i] = info;
       if (!this.avatars[i] || key !== prevKey) {
         if (this.avatars[i]) this._removeAvatar(i);
-        const av = new Avatar(cfg, { pose: 'sit', seatIndex: i });
+        const av = new Avatar(cfg, { pose: 'sit', seatIndex: i, bubbleRoot: this.bubbleLayer });
+        av.onCue = (name) => this._sfx(name);
         const p = seatPos(i, n);
         av.root.position.set(p.x, 0, p.z);
         av.root.rotation.y = seatFacing(i, n);
@@ -825,6 +915,7 @@ export class PKRWorld {
       this.table.setSeatInfo(i, info);
     }
     this._refreshHair();
+    if (this.reserves) this._syncReserves();
     return Promise.resolve(true);
   }
 
@@ -837,6 +928,7 @@ export class PKRWorld {
       list.push(v === null || v === undefined ? '' : formatChips(v));
     }
     this.table.setStacksFormatted(list);
+    if (this.reserves) this._syncReserves();
   }
 
   setDealer(seatIndex) {
@@ -853,9 +945,25 @@ export class PKRWorld {
       if (i === this.activeSeat) av.setExpression('neutral');
       else if (av.autoExpr === 'neutral' && !av.action) av.setExpression('neutral');
     }
-    // the hero's turn: the director always shows the hero (table) view
-    if (this.dynamic && this.activeSeat === 0 && !this._eventCam && this.mode === 'table') {
-      this._returnHero(4.6); this.dynTimer = Math.max(this.dynTimer, 4.6); this._presetHair('hero');
+    // the hero's turn (from showAction until confirm): the director is PINNED to the hero table view,
+    // so the hole cards, board, pot and bet labels stay readable the whole time (QA issue 2).
+    const ht = this.activeSeat === 0;
+    const was = !!this._heroTurn;
+    this._heroTurn = ht;
+    if (ht) {
+      if (this.mode === 'table') {
+        // an event cam / hidden labels that were still active when the hero's turn starts are cancelled here
+        if (this._eventCam || this._labelsHidden) this._restoreView(true);
+        if (this.dynamic) {
+          if (this._dynPlateSeat != null) this._dynPlate(null);
+          this._returnHero(13.0);                     // settle within ~300-350 ms even from a close-up
+          this.dynTimer = Math.max(this.dynTimer, 6.0);
+          this._presetHair('hero');
+        }
+      }
+    } else if (was) {
+      // the hero has acted: the director may resume shortly (bot turns / hand end)
+      this.dynTimer = Math.max(1.2, Math.min(this.dynTimer, 2.0));
     }
   }
 
@@ -898,11 +1006,46 @@ export class PKRWorld {
   _setCardTilt(mesh, xTilt, yaw, x, y, z, roll = 0) {
     mesh.rotation.set(xTilt, yaw, roll);
     mesh.position.set(x, y, z);
+    mesh.userData.yaw = yaw;
+  }
+
+  // ---- hand token: every async world method captures it at its start. clearHand() bumps it, so a late
+  // continuation (the session races a timeout) becomes a no-op: no old meshes come back, labels/camera are restored.
+  _stale(token) { return (this._handToken || 0) !== token; }
+  async _gate(tag) { if (typeof this._testGate === 'function') { try { await this._testGate(tag); } catch (_) {} } }
+
+  /** undo event-cam state (labels visible again, dyn plate restored, hero camera, hair presets) — idempotent */
+  _restoreView(forceHero = false) {
+    if (!this.table) return;
+    if (this._labelsHidden) this._showLabels();
+    if (this._dynPlateSeat != null) this._dynPlate(null);
+    if (this._eventCam || forceHero) {
+      const was = this._eventCam; this._eventCam = false;
+      this._presetHair('hero');
+      if (was || forceHero) { if (this.dynamic && this.mode === 'table') { this._returnHero(7.0); this.dynTimer = Math.max(this.dynTimer || 0, 4.5); } }
+    }
+  }
+
+  /** hole card meshes for seat i at rest positions. Real faces only when `reveal` is true; otherwise anonymous backs. */
+  _spawnHoleCards(i, cards, reveal) {
+    const count = cards.length, meshes = [];
+    const fy = TABLE.feltY;
+    for (let k = 0; k < count; k++) {
+      // PRIVACY: a face-down deal never receives a card texture — the mesh is an anonymous back with no card value.
+      const mesh = reveal ? this.cards.createCard(cards[k]) : this.cards.createBack();
+      this.cards.group.add(mesh);
+      const dst = this.table.holeCardPos(i, k, count, i === 0);
+      const dy = fy + CARD_T * 0.5 + 0.0035 + k * 0.0006;
+      this._setCardTilt(mesh, Math.PI / 2, dst.yaw, dst.x, dy, dst.z);
+      meshes.push(mesh);
+    }
+    return meshes;
   }
 
   async dealHole(seatIndex, cards, faceUp = false) {
     const i = +seatIndex;
     if (!this.table || !this.cards || i < 0 || i >= this.seatCount || !this.seats[i] || !cards || !cards.length) return;
+    const token = this._handToken || 0;
     this._clearSeatCards(i);
     if (!this._handActive) {
       // a new hand is being dealt: the view starts (and stays for the deal) at the hero preset
@@ -915,13 +1058,14 @@ export class PKRWorld {
       this.dynTimer = Math.max(this.dynTimer, i === 0 ? 4.2 : 2.8);
     }
     const n = this.seatCount, count = cards.length;
+    const reveal = !!faceUp || i === 0;          // only the hero's own cards are dealt with a face in the mesh
     const meshes = [];
     const deck = this._dealOrigin();
     const fy = TABLE.feltY;
     const jobs = [];
     if (this.dealerOn) this.dealerSpeak('deal');
     for (let k = 0; k < count; k++) {
-      const mesh = this.cards.createCard(cards[k]);
+      const mesh = reveal ? this.cards.createCard(cards[k]) : this.cards.createBack();
       this.cards.group.add(mesh);
       const dst = this.table.holeCardPos(i, k, count, i === 0);
       const dy = fy + CARD_T * 0.5 + 0.0035 + k * 0.0006;
@@ -932,32 +1076,44 @@ export class PKRWorld {
       jobs.push(this.tw.add({
         dur: 330, delay, ease: easeOut,
         onUpdate: (p) => {
+          if (this._stale(token) || !mesh.parent) return;
           const x = lerp(deck.x, dst.x, p), z = lerp(deck.z, dst.z, p);
           const y = lerp(deck.y, dy, p) + Math.sin(Math.PI * p) * 0.2;
           mesh.position.set(x, y, z);
           mesh.rotation.set(Math.PI / 2, dst.yaw + (1 - p) * 0.5, 0);
           mesh.scale.setScalar(0.85 + 0.15 * p);
         },
-        onComplete: () => { mesh.position.set(dst.x, dy, dst.z); mesh.rotation.set(Math.PI / 2, dst.yaw, 0); mesh.scale.setScalar(1); },
+        onComplete: () => {
+          if (this._stale(token) || !mesh.parent) return;
+          mesh.position.set(dst.x, dy, dst.z); mesh.rotation.set(Math.PI / 2, dst.yaw, 0); mesh.scale.setScalar(1); mesh.userData.yaw = dst.yaw;
+        },
       }));
     }
-    // deal sounds for the following cards
-    for (let k = 1; k < count; k++) this.tw.add({ dur: 1, delay: k * 110, onComplete: () => this._sfx('deal') });
+    // register immediately so clearHand() can release these meshes; a stale continuation below is a no-op
+    this.holeCards[i] = meshes; this.holeCount[i] = count; this.holeFaceUp[i] = false;
+    for (let k = 1; k < count; k++) this.tw.add({ dur: 1, delay: k * 110, onComplete: () => { if (!this._stale(token)) this._sfx('deal'); } });
+    await this._gate('dealHole');
     await Promise.all(jobs);
-    this.holeCards[i] = meshes; this.holeCount[i] = count;
+    if (this._stale(token)) return;
     if (faceUp) {
       this.holeFaceUp[i] = false;
-      await this._flipCards(i, 230, 110, true);
+      await this._flipCards(i, 230, 110, true, cards);
     }
   }
 
-  async _flipCards(i, dur = 300, stagger = 110, isInitial = false) {
+  async _flipCards(i, dur = 300, stagger = 110, isInitial = false, cards = null) {
     const meshes = this.holeCards[i];
     if (!meshes || !meshes.length) return;
+    const token = this._handToken || 0;
     const n = this.seatCount;
     const jobs = [];
+    let flipped = 0;
     for (let k = 0; k < meshes.length; k++) {
       const mesh = meshes[k];
+      // PRIVACY: a card is only turned face-up when its real face is authorised and attached
+      if (this.cards.isUnknown(mesh)) { if (cards && cards[k] != null) this.cards.revealCard(mesh, cards[k]); }
+      if (this.cards.isUnknown(mesh)) continue;
+      flipped++;
       const dst = this.table.holeCardPos(i, k, meshes.length, i === 0);
       const fy = TABLE.feltY + CARD_T * 0.5 + 0.0035 + k * 0.0006;
       const yaw = dst.yaw;
@@ -965,42 +1121,66 @@ export class PKRWorld {
       jobs.push(this.tw.add({
         dur, delay, ease: easeInOut,
         onUpdate: (p) => {
+          if (this._stale(token) || !mesh.parent) return;
           const tilt = lerp(Math.PI / 2, -Math.PI / 2, p);
           mesh.rotation.set(tilt, yaw, 0);
           mesh.position.set(dst.x, fy + Math.sin(Math.PI * p) * 0.045, dst.z);
         },
-        onComplete: () => { mesh.rotation.set(-Math.PI / 2, yaw, 0); mesh.position.set(dst.x, fy, dst.z); },
+        onComplete: () => { if (this._stale(token) || !mesh.parent) return; mesh.rotation.set(-Math.PI / 2, yaw, 0); mesh.position.set(dst.x, fy, dst.z); },
       }));
-      this.tw.add({ dur: 1, delay, onComplete: () => this._sfx('flip') });
+      this.tw.add({ dur: 1, delay, onComplete: () => { if (!this._stale(token)) this._sfx('flip'); } });
     }
+    if (!flipped) return;
     await Promise.all(jobs);
-    this.holeFaceUp[i] = true;
+    if (this._stale(token)) return;
+    if (flipped === meshes.length) this.holeFaceUp[i] = true;
   }
 
+  /** Authorised reveal (showdown / all-in). `cards` = the public cards for the seat. Works for 2 or 4 (Omaha) cards,
+   *  and creates the meshes from the public cards when they do not exist yet (LAN guest). Returns true when face-up. */
   async revealHole(seatIndex, cards) {
     const i = +seatIndex;
-    if (!this.table || i < 0 || i >= this.seatCount || !this.holeCards[i] || !this.holeCards[i].length) return;
-    if (this.holeFaceUp[i]) return;
-    await this._flipCards(i, 300, 120);
+    if (!this.table || !this.cards || i < 0 || i >= this.seatCount) return false;
+    const token = this._handToken || 0;
+    if (this.holeFaceUp[i]) return true;
+    if (!cards || !cards.length) {
+      // without the public cards nothing can be shown; flip only if the meshes already own their real faces
+      if (!this.holeCards[i] || !this.holeCards[i].length) return false;
+      await this._flipCards(i, 300, 120); return !!this.holeFaceUp[i];
+    }
+    if (!this.holeCards[i] || !this.holeCards[i].length) {
+      this.holeCards[i] = this._spawnHoleCards(i, cards, true); this.holeCount[i] = cards.length; this.holeFaceUp[i] = false;
+    }
+    for (let k = 0; k < this.holeCards[i].length; k++) if (this.cards.isUnknown(this.holeCards[i][k]) && cards[k] != null) this.cards.revealCard(this.holeCards[i][k], cards[k]);
+    const all = this.holeCards[i].every((m) => !this.cards.isUnknown(m));
+    if (!all) return false;                      // never reveal a card whose face is not authorised
+    await this._flipCards(i, 300, 120, false, cards);
+    if (this._stale(token)) return false;
+    return !!this.holeFaceUp[i];
   }
 
   async muckHole(seatIndex) {
     const i = +seatIndex;
     if (!this.table || i < 0 || i >= this.seatCount) return;
+    const token = this._handToken || 0;
     const meshes = this.holeCards[i];
     if (!meshes || !meshes.length) return;
+    const wasUp = !!this.holeFaceUp[i];
     this.holeCards[i] = []; this.holeFaceUp[i] = false; this.holeCount[i] = 0;
     const jobs = [];
     const tx = 0, tz = 0.15;
+    const x0 = wasUp ? -Math.PI / 2 : Math.PI / 2;      // unrevealed cards stay in the face-DOWN rotation family (never −π/2)
     meshes.forEach((mesh, k) => {
       const sx = mesh.position.x, sz = mesh.position.z, sy = mesh.position.y;
       const yaw0 = mesh.userData.yaw || 0;
       jobs.push(this.tw.add({
         dur: 280, delay: k * 60, ease: easeIn,
         onUpdate: (p) => {
+          if (this._stale(token)) { this.cards.releaseCard(mesh); return; }
+          if (!mesh.parent) return;
           mesh.position.set(lerp(sx, tx, p), sy + Math.sin(Math.PI * p) * 0.05, lerp(sz, tz, p));
           mesh.scale.setScalar(1 - 0.85 * p);
-          mesh.rotation.set(-Math.PI / 2, yaw0 + p * 0.9, 0);
+          mesh.rotation.set(x0, yaw0 + p * 0.9, 0);
         },
         onComplete: () => this.cards.releaseCard(mesh),
       }));
@@ -1015,6 +1195,7 @@ export class PKRWorld {
 
   async dealBoard(boardCards) {
     if (!this.table || !this.cards || !boardCards) return;
+    const token = this._handToken || 0;
     if (boardCards.length < this.board.length) this._clearBoard();
     const newCards = boardCards.slice(this.board.length);
     if (!newCards.length) { this.board = boardCards.slice(); return; }
@@ -1023,6 +1204,7 @@ export class PKRWorld {
     if (useCam) { this._eventCam = true; this._dynPlate(null); this._hideLabels(); this._setHair('wide', this.dealerOn ? 'dealer' : -1, 'close'); }
     if (this.dealerOn) this.dealerSpeak('deal');
     if (useCam) await this._camGo(this._boardCamGoal(), 8.5, 520);
+    if (this._stale(token)) { if (useCam) this._restoreView(); return; }
     const jobs = [];
     const newMeshes = [];
     this._sfx('deal');
@@ -1038,44 +1220,88 @@ export class PKRWorld {
       mesh.scale.setScalar(0.9);
       newMeshes.push(mesh);
       const delay = k * per;
-      // land face-down
       jobs.push(this.tw.add({
         dur: 330, delay, ease: easeOut,
         onUpdate: (p) => {
+          if (this._stale(token) || !mesh.parent) return;
           mesh.position.set(lerp(deck.x, dst.x, p), lerp(deck.y, dy, p) + Math.sin(Math.PI * p) * 0.22, lerp(deck.z, dst.z, p));
           mesh.rotation.set(Math.PI / 2, (1 - p) * 0.3, 0);
           mesh.scale.setScalar(0.9 + 0.1 * p);
         },
-        onComplete: () => { mesh.position.set(dst.x, dy, dst.z); mesh.rotation.set(Math.PI / 2, 0, 0); mesh.scale.setScalar(1); this._sfx('deal'); },
+        onComplete: () => { if (this._stale(token) || !mesh.parent) return; mesh.position.set(dst.x, dy, dst.z); mesh.rotation.set(Math.PI / 2, 0, 0); mesh.scale.setScalar(1); this._sfx('deal'); },
       }));
-      // then the dealer turns it face-up (lifted & upright mid-flip) straight after it lands
       jobs.push(this.tw.add({
         dur: flipDur, delay: delay + 290, ease: easeInOut,
         onUpdate: (p) => {
+          if (this._stale(token) || !mesh.parent) return;
           mesh.rotation.set(lerp(Math.PI / 2, -Math.PI / 2, p), 0, 0);
           const lift = Math.sin(Math.PI * p);
           mesh.position.set(dst.x, dy + lift * 0.11, dst.z + lift * 0.02);
           mesh.scale.setScalar(1 + 0.1 * lift);
         },
-        onComplete: () => { mesh.rotation.set(-Math.PI / 2, 0, 0); mesh.position.set(dst.x, dy, dst.z); mesh.scale.setScalar(1); this._sfx('flip'); },
+        onComplete: () => { if (this._stale(token) || !mesh.parent) return; mesh.rotation.set(-Math.PI / 2, 0, 0); mesh.position.set(dst.x, dy, dst.z); mesh.scale.setScalar(1); this._sfx('flip'); },
       }));
     }
-    this.boardMeshes.push(...newMeshes);
-    this.board = boardCards.slice();
+    this.boardMeshes.push(...newMeshes);          // registered early: clearHand() releases them
+    await this._gate('dealBoard');
     await Promise.all(jobs);
+    if (this._stale(token)) { if (useCam) this._restoreView(); return; }   // clearHand ran: the board stays empty, camera/labels restored
+    this.board = boardCards.slice();
     if (useCam) {
       await this.tw.wait(260);
+      if (this._stale(token)) { this._restoreView(); return; }
       await this._camGo(this._heroGoal(), 5.2, 950);
+      if (this._stale(token)) { this._restoreView(); return; }
       this._showLabels(); this._presetHair('hero');
       this._eventCam = false; this.dynTimer = Math.max(this.dynTimer, 3.2);
     }
   }
 
   // ------------------------------------------------------------- chips -------
+  // persistent visible chip reserve per seat (built from the seat's stack via chips.createStack)
+  _syncReserve(i) {
+    if (!this.table || !this.chips) return;
+    const old = this.reserves[i];
+    const want = Math.max(0, Number(this.stacks && this.stacks[i]) || 0);
+    if (old && Math.abs(old.amount - want) < 0.0005 && old.group && old.group.parent) return;
+    if (old && old.group && old.group.parent) old.group.parent.remove(old.group);
+    this.reserves[i] = null;
+    if (want <= 0.0001) return;
+    const og = this._chipOrigin(i);
+    const g = this.chips.createStack(want, { seed: 40 + i * 7, maxChips: 16 });
+    g.position.set(og.x, TABLE.feltY + 0.002, og.z);
+    g.rotation.y = i * 0.7;
+    this.chips.group.add(g);
+    this.reserves[i] = { group: g, amount: want };
+  }
+  _syncReserves() { for (let i = 0; i < this.seatCount; i++) this._syncReserve(i); }
+  _setReserve(i, amt) {
+    const old = this.reserves[i];
+    if (old && old.group && old.group.parent) old.group.parent.remove(old.group);
+    this.reserves[i] = null;
+    amt = Number(amt) || 0;
+    if (amt <= 0.0001 || !this.chips) return;
+    const og = this._chipOrigin(i);
+    const g = this.chips.createStack(amt, { seed: 40 + i * 7, maxChips: 16 });
+    g.position.set(og.x, TABLE.feltY + 0.002, og.z); g.rotation.y = i * 0.7;
+    this.chips.group.add(g);
+    this.reserves[i] = { group: g, amount: amt };
+  }
+  /** avatar-root-local coordinates (x left, y up, z forward) of a world point */
+  _rootLocal(av, wx, wy, wz) {
+    av.root.updateMatrixWorld(true);
+    const v = new THREE.Vector3(wx, wy, wz);
+    av.root.worldToLocal(v);
+    return [v.x, v.y, v.z];
+  }
+
+  // the player's own (reserve) stack spot: on the felt just inside the rail, slightly to the player's right — within reach
   _chipOrigin(i) {
     const n = this.seatCount, th = seatAngle(i, n);
-    if (i === 0) return { x: 0.64, z: 0.62 };
-    return { x: 0.86 * TABLE.aFelt * Math.sin(th), z: 0.86 * TABLE.bFelt * Math.cos(th) };
+    if (i === 0) return { x: 0.34, z: 0.630 };
+    // on the felt just inside the nearest edge, nudged to the player's right
+    const sp = feltSpotFor(i, this.seatCount, 0.03);
+    return { x: sp.x + Math.cos(th) * 0.09, z: sp.z - Math.sin(th) * 0.09 };
   }
 
   _syncPot() {
@@ -1113,44 +1339,93 @@ export class PKRWorld {
     this._syncPot();
   }
 
+  // Synchronous cleanup of the PREVIOUS hand so a new deal starts clean (public API; UI calls it before dealing).
+  // Bumps _handToken so in-flight bet/collect/award tweens & awaits become no-ops and cannot re-add labels.
+  clearHand() {
+    this._handToken = (this._handToken || 0) + 1;
+    this._clearWinStacks();
+    if (!this.table) { this._handActive = false; this._actedThisHand = 0; this._heroTurn = false; return; }
+    for (let i = 0; i < this.seatCount; i++) {
+      this._clearSeatCards(i);
+      const b = this.bets[i];
+      if (b) { const st = b.stack; if (st && st.parent) st.parent.remove(st); this.bets[i] = null; }
+      this.table.setBetLabel(i, null);
+    }
+    for (const g of (this._collected || [])) { if (g && g.parent) g.parent.remove(g); }
+    this._clearBoard();
+    if (this.potStack) { if (this.potStack.parent) this.potStack.parent.remove(this.potStack); this.potStack = null; }
+    this.potAmount = 0; this.table.setPotLabel(null);
+    for (const g of (this._winStacks || [])) { if (g && g.parent) g.parent.remove(g); }
+    if (this._winStacks) this._winStacks.length = 0;
+    this.activeSeat = -1; if (this.table.setActive) this.table.setActive(-1);
+    this._handActive = false; this._actedThisHand = 0; this._heroTurn = false;
+    if (this._chipAct) this._chipAct.fill(null);
+    this._restoreView();                       // a late event cam / hidden labels from an aborted animation are undone here
+    this._syncReserves();
+    if (this.dynamic && this.mode === 'table') { this._returnHero(5.0); this._presetHair('hero'); this.dynTimer = 5.0; }
+  }
+
+  // ONE continuous chip action: the chips leave the seat's visible reserve stack and fly to the bet spot while the
+  // avatar's hand (which ended at the stack in act('call'|'bet'|'raise'|'allin')) follows through and releases.
   async bet(seatIndex, toAmount) {
     const i = +seatIndex;
     if (!this.table || !this.chips || i < 0 || i >= this.seatCount || !this.seats[i]) return;
+    const token = this._handToken || 0;
     const prev = this.bets[i];
-    if (prev) {
-      // send the old bet back toward the player before pushing the new total
-      const st = prev.stack; const sx = st.position.x, sz = st.position.z;
-      const og = this._chipOrigin(i);
-      await this.tw.add({
-        dur: 160, ease: easeIn,
-        onUpdate: (p) => { st.position.set(lerp(sx, og.x, p), TABLE.feltY + 0.002, lerp(sz, og.z, p)); st.scale.setScalar(1 - 0.6 * p); },
-        onComplete: () => { this.chips.group.remove(st); },
-      });
-      this.bets[i] = null;
-    }
+    const prevAmt = prev ? prev.amount : 0;
     const amt = Number(toAmount) || 0;
-    if (amt <= 0) { this.table.setBetLabel(i, null); return; }
-    const bp = this.table.betPos(i);
-    const og = this._chipOrigin(i);
-    const st = this.chips.createStack(amt, { seed: i * 3 + 2 });
-    st.position.set(og.x, TABLE.feltY + 0.02, og.z);
-    this.chips.group.add(st);
-    this.bets[i] = { stack: st, amount: amt };
+    if (amt <= 0.0001) {
+      if (prev) { if (prev.stack && prev.stack.parent) prev.stack.parent.remove(prev.stack); this.bets[i] = null; this.table.setBetLabel(i, null); }
+      return;
+    }
+    const add = amt - prevAmt;
+    const bp = this.table.betPos(i), og = this._chipOrigin(i), fy = TABLE.feltY;
+    // the avatar follows from the pick pose to the bet spot (exact root-local target) and arcs back
+    const avb = this.avatars[i];
+    const ca = this._chipAct && this._chipAct[i]; const fresh = !!(ca && (performance.now() - ca.at) < 1800);
+    const mode = fresh ? (ca.kind === 'allin' ? 'allin' : ca.kind === 'call' ? 'call' : 'bet') : 'post';
+    if (fresh) this._chipAct[i] = null;
+    if (avb && avb.playAction) { try { const pushT = this._rootLocal(avb, bp.x, fy + 0.035, bp.z); avb.playAction(fresh ? 'betpush' : 'post', Object.assign({ pushT, mode }, fresh ? {} : { pickT: null })); } catch (e) { this._warnOnce('betpush', e); } }
+    if (add <= 0.0001) { if (this.bets[i]) this.table.setBetLabel(i, formatChips(amt)); return; }
+    // chips leave the visible reserve in the same motion
+    const curRes = this.reserves[i] ? this.reserves[i].amount : 0;
+    this._setReserve(i, Math.max(0, curRes - add));
+    const prevH = prev && prev.stack ? (prev.stack.userData.height || 0) : 0;
+    const gAdd = this.chips.createStack(add, { seed: i * 3 + 2 + (token % 5) });
+    gAdd.position.set(og.x, fy + 0.002, og.z);
+    this.chips.group.add(gAdd);
+    this.bets[i] = { stack: gAdd, amount: amt, flying: true };
     this.table.setBetLabel(i, null);
     this._chips(amt);
     await this.tw.add({
-      dur: 360, ease: easeOut,
+      dur: 380, delay: 110, ease: easeOut,           // the hand starts the push first, then the chips leave the reserve
       onUpdate: (p) => {
-        st.position.set(lerp(og.x, bp.x, p), TABLE.feltY + 0.002 + Math.sin(Math.PI * p) * 0.035, lerp(og.z, bp.z, p));
+        if (this._stale(token) || !gAdd.parent) return;
+        gAdd.position.set(lerp(og.x, bp.x, p), fy + 0.002 + Math.sin(Math.PI * p) * 0.045 + prevH * p, lerp(og.z, bp.z, p));
       },
-      onComplete: () => { st.position.set(bp.x, TABLE.feltY + 0.002, bp.z); this._chips(1); },
+      onComplete: () => { if (this._stale(token) || !gAdd.parent) return; gAdd.position.set(bp.x, fy + 0.002 + prevH, bp.z); this._chips(1); },
     });
-    if (this.bets[i] && this.bets[i].stack === st) this.table.setBetLabel(i, formatChips(amt));
+    if (this._stale(token)) return;
+    // merge with an earlier bet at this spot into one stack of the total
+    let finalStack = gAdd;
+    if (prev && prev.stack) {
+      const old = prev.stack; if (old.parent) old.parent.remove(old);
+      const merged = this.chips.createStack(amt, { seed: i * 3 + 5 });
+      merged.position.set(bp.x, fy + 0.002, bp.z);
+      this.chips.group.add(merged);
+      if (gAdd.parent) gAdd.parent.remove(gAdd);
+      finalStack = merged;
+    } else { gAdd.position.set(bp.x, fy + 0.002, bp.z); }
+    if (this.bets[i] && this.bets[i].stack === gAdd) {
+      this.bets[i] = { stack: finalStack, amount: amt };
+      if (finalStack.parent) this.table.setBetLabel(i, formatChips(amt));
+    }
   }
 
   async collectBets() {
     if (!this.table || !this.chips) return;
     const jobs = []; let total = 0, any = false;
+    const token = this._handToken || 0;
     const pp = this.table.potPos();
     for (let i = 0; i < this.seatCount; i++) {
       const b = this.bets[i]; if (!b) continue;
@@ -1160,16 +1435,20 @@ export class PKRWorld {
       jobs.push(this.tw.add({
         dur: 430, delay: i * 22, ease: easeInOut,
         onUpdate: (p) => {
+          if (this._stale(token)) { if (st.parent) st.parent.remove(st); return; }
+          if (!st.parent) return;
           st.position.set(lerp(sx, pp.x, p), TABLE.feltY + 0.002 + Math.sin(Math.PI * p) * 0.02, lerp(sz, pp.z, p));
           st.scale.setScalar(1 - 0.25 * p);
         },
-        onComplete: () => { this.chips.group.remove(st); },
+        onComplete: () => { if (st.parent) st.parent.remove(st); },
       }));
     }
     if (!any) return;
     this._chips(total);
     if (this.dealerOn) this.dealerSpeak('collect');
+    await this._gate('collectBets');
     await Promise.all(jobs);
+    if (this._stale(token)) return;   // clearHand() ran meanwhile: drop the stale pot update
     this.potAmount += total;
     this._syncPot();
     this._chips(2);
@@ -1195,7 +1474,7 @@ export class PKRWorld {
     return { winners, share, parts, piles, chipCount, D };
   }
 
-  async awardPot(winnerSeats) {
+  async awardPot(winnerSeats, winnerAmounts) {
     if (!this.table || !this.chips) return;
     const winners = (Array.isArray(winnerSeats) ? winnerSeats : [winnerSeats]).map(Number).filter((w) => Number.isFinite(w) && w >= 0 && w < this.seatCount && this.seats[w]);
     const amount = this.potAmount;
@@ -1206,10 +1485,35 @@ export class PKRWorld {
       if (this.dynamic && !this._eventCam) { this._returnHero(4.4); this._presetHair('hero'); this.dynTimer = 5; }
       return;
     }
+    const token = this._handToken || 0;
     const pp = this.table.potPos();
-    const T = this._winTiming(amount, winners.length);
+    // Per-winner amounts (optional): the engine may split an uneven pot (side pot / odd chip). Without
+    // amounts the pot is split equally (unchanged path). The chip piles follow each winner's own share.
+    let shares = null;
+    if (Array.isArray(winnerAmounts) && winnerAmounts.length) {
+      const ws = winners.map((w, wi) => { const v = Number(winnerAmounts[wi]); return (Number.isFinite(v) && v > 0) ? v : 0; });
+      const sum = ws.reduce((a, b) => a + b, 0);
+      if (sum > 0.0001) shares = ws.map((v) => amount * v / sum);
+    }
+    let T, partsList;
+    if (!shares) {
+      T = this._winTiming(amount, winners.length);
+      partsList = winners.map(() => T.parts);
+    } else {
+      partsList = shares.map((sh) => {
+        // never leave a winner with zero chips: even a 1-cent share gets one smallest chip
+        const p = chipBreakdown(sh, 14).filter((q) => q.count > 0);
+        return p.length ? p : [{ denom: 0.05, count: 1 }];
+      });
+      const piles = partsList.reduce((s, p) => s + p.length, 0);
+      const visual = partsList.reduce((s, p) => s + p.reduce((x, q) => x + q.count, 0), 0);
+      const chipCount = Math.max(1, Math.min(1000, Math.round(visual + amount / 100)));
+      const D = Math.round(Math.max(0.65, Math.min(2.0, 0.65 + 0.085 * Math.min(piles, 8) + 0.10 * Math.log2(1 + chipCount / 3))) * 100) / 100;
+      T = { piles, chipCount, D };
+    }
     const D = T.D, chipCount = T.chipCount;
-    this.winInfo = { amount: Math.round(amount * 100) / 100, winners: winners.slice(), piles: T.piles, chipCount, D };
+    this.winInfo = { amount: Math.round(amount * 100) / 100, winners: winners.slice(), piles: T.piles, chipCount, D,
+      ...(shares ? { shares: shares.map((s) => Math.round(s * 100) / 100) } : {}) };
     if (this.potStack) { this.chips.group.remove(this.potStack); this.potStack = null; }
     this.table.setPotLabel(null);
     this.potAmount = 0;
@@ -1224,9 +1528,11 @@ export class PKRWorld {
     const step = T.piles > 1 ? Math.max(0.03, Math.min(0.34, (D - flight) / (T.piles - 1))) : 0;   // per-pile stagger (s)
     const landY = new Map();
     const flights = []; let order = 0, lastLand = flight;
-    for (let pi = 0; pi < T.parts.length; pi++) {
+    const maxParts = Math.max(1, ...partsList.map((p) => p.length));
+    for (let pi = 0; pi < maxParts; pi++) {
       for (let wi = 0; wi < winners.length; wi++) {
-        const w = winners[wi], part = T.parts[pi];
+        const w = winners[wi], part = partsList[wi][pi];
+        if (!part || !part.count) continue;
         const og = this._chipOrigin(w);
         const g = this.chips._denomStack(part.denom, part.count, 11 + wi * 5 + pi * 3);
         const yOff = landY.get(w) || 0;
@@ -1243,13 +1549,14 @@ export class PKRWorld {
         flights.push(this.tw.add({
           dur: flight * 1000, delay: delay * 1000, ease: easeInOut,
           onUpdate: (p) => {
+            if (g.parent !== this.chips.group || this._stale(token)) return;
             const a = Math.sin(Math.PI * p);
             g.position.set(sx + (lx - sx) * p, baseY + Math.sin(Math.PI * p) * arc + yOff * p * p, sz + (lz - sz) * p);
             g.rotation.set(a * 0.26, spin * p, a * 0.2 * (spin > 0 ? 1 : -1));
             const sc = 0.82 + 0.18 * Math.min(1, p * 1.25) + 0.06 * a;
             g.scale.set(sc, 0.9 + 0.1 * Math.min(1, p * 1.25), sc);
           },
-          onComplete: () => { g.position.set(lx, baseY + yOff, lz); g.rotation.set(0, 0, 0); g.scale.setScalar(1); },
+          onComplete: () => { if (g.parent !== this.chips.group || this._stale(token)) return; g.position.set(lx, baseY + yOff, lz); g.rotation.set(0, 0, 0); g.scale.setScalar(1); },
         }));
       }
     }
@@ -1267,13 +1574,19 @@ export class PKRWorld {
     if (useCam) { this._eventCam = true; this._hideLabels(); this._dynPlate(winners[0]); this._setHair('wide', winners[0], 'close'); }
     const camP = useCam ? this._camGo(this._bustGoal(winners[0]), 6.2, 600) : null;
 
+    await this._gate('awardPot');
     await Promise.all(flights);
+    if (this._stale(token)) { this._restoreView(); return; }      // clearHand() ran: abandon the presentation, labels/camera back
     const padMs = Math.round((D - lastLand) * 1000);            // make the presentation last exactly D
     if (padMs > 16) await this.tw.wait(padMs);
+    if (this._stale(token)) { this._restoreView(); return; }
     if (camP) {
       await camP;
+      if (this._stale(token)) { this._restoreView(); return; }
       await this.tw.wait(430);                                  // hold the winner close-up ~0.4 s after the last pile lands
+      if (this._stale(token)) { this._restoreView(); return; }
       await this._camGo(this._heroGoal(), 5.0, 950);
+      if (this._stale(token)) { this._restoreView(); return; }
       this._showLabels(); this._dynPlate(null); this._presetHair('hero'); this._eventCam = false;
     } else if (this.dynamic && this.mode === 'table') {
       this._returnHero(4.4); this._presetHair('hero');
@@ -1287,13 +1600,26 @@ export class PKRWorld {
     const i = +seatIndex;
     const av = this.avatars[i];
     if (!this.table || !av) return;
-    const map = { fold: 'fold', check: 'check', call: 'call', raise: 'raise', allin: 'allin', win: 'win', lose: 'lose', show: 'show', think: 'think' };
+    const map = { fold: 'fold', check: 'check', call: 'call', bet: 'bet', raise: 'raise', allin: 'allin', win: 'win', lose: 'lose', show: 'show', think: 'think' };
     let name = map[action] || 'check';
-    const ms = av.playAction(name) || 800;
+    let opts;
+    if (name === 'call' || name === 'bet' || name === 'raise' || name === 'allin') {
+      const co = this._chipOrigin(i), bp = this.table.betPos(i);
+      const a1 = this._lookTo(i, co.x, co.z, TABLE.feltY), a2 = this._lookTo(i, bp.x, bp.z, TABLE.feltY);
+      // exact world-space targets for the IK: the top of this player's real reserve stack, and the bet spot
+      const resH = this.reserves && this.reserves[i] && this.reserves[i].group ? (this.reserves[i].group.userData.height || 0.05) : 0.05;
+      const pickY = TABLE.feltY + 0.02 + Math.max(0.03, Math.min(0.12, resH * 0.6));
+      opts = { chipYaw: a1.yaw, betYaw: a2.yaw, pickT: this._rootLocal(av, co.x, pickY, co.z), pushT: this._rootLocal(av, bp.x, TABLE.feltY + 0.03, bp.z) };
+    }
+    const chipAct = name === 'call' || name === 'bet' || name === 'raise' || name === 'allin';
+    if (chipAct) { if (!this._chipAct) this._chipAct = new Array(this.seatCount).fill(null); this._chipAct[i] = { kind: name, at: performance.now() }; }
+    const hidePlate = chipAct || name === 'fold' || name === 'check';
+    if (hidePlate && i !== 0 && this._dynPlateSeat == null && this.table.plates && this.table.plates[i]) this._dynPlate(i);   // nameplate never covers the acting hands
+    const ms = av.playAction(name, opts) || (chipAct ? 580 : 800);
     const sfxMap = { fold: 'fold', check: 'knock', call: 'call', raise: 'raise', allin: 'raise', win: 'win', lose: 'lose', show: null, think: null };
     if (sfxMap[name]) this._sfx(sfxMap[name]);
     if (this._handActive) this._actedThisHand = (this._actedThisHand || 0) + 1;
-    if (this.dynamic && this._handActive && !this._eventCam && this.mode === 'table' && i !== 0 && this._actedThisHand === 1) {
+    if (this.dynamic && this._handActive && !this._eventCam && !this._heroTurn && this.mode === 'table' && i !== 0 && this._actedThisHand === 1) {
       // PKR-style: after a bot acts (and only while a hand is live) the director may cut to that player
       const s = this.seatCount, p = seatPos(i, s), r = Math.hypot(p.x, p.z) || 1;
       const h = av.getHeadWorldPos(new THREE.Vector3());
@@ -1304,17 +1630,50 @@ export class PKRWorld {
       this.dynTimer = 2.6 + Math.random() * 1.6;
     }
     await this.tw.wait(ms);
+    if (hidePlate && this._dynPlateSeat === i && !this._eventCam && !(this.dynamic && this.dynLastKind === 'avatar' && this.dynLastSeat === i)) this._dynPlate(null);
   }
 
-  async emote(seatIndex, emoteId) {
+  async emote(seatIndex, emoteId, targetSeat) {
     const i = +seatIndex;
     const av = this.avatars[i];
     if (!this.table || !av) return;
     const id = EMOTE_BY_ID[emoteId] ? emoteId : 'goodhand';
-    av.emote(id);
+    const tg = this._emoteTarget(i, targetSeat);
+    const ms = av.emote(id, { yaw: tg.yaw, pitch: tg.pitch, targetSeat: tg.seat });
     this._sfx('emote');
-    await this.tw.wait(2200);
+    // dynamic director: brief close-up on the emoting player so the gesture + bubble are seen
+    // (never during the hero's own decision — the hero-turn pin wins — and never over an event cam)
+    const canCut = this.dynamic && this.mode === 'table' && !this._eventCam && !this._heroTurn && i !== 0;
+    const hold = Math.min(3400, Math.max(1600, ms - 300));
+    if (!canCut) this._dynPlate(i);                 // hide only the emoter's name plate so hands / chest stay readable
+    if (canCut) {
+      const p = seatPos(i, this.seatCount), r = Math.hypot(p.x, p.z) || 1;
+      const dx = -p.x / r, dz = -p.z / r, side = (i % 2 ? -1 : 1);
+      const h = av.getHeadWorldPos(new THREE.Vector3());
+      const yaw = Math.atan2(dx, dz) + side * (0.20 + this._rand() * 0.12);
+      this._dynPlate(i); this._setHair('wide', i, 'close');
+      // frame room for raised arms / a clap above the head: a bit further back and higher than a face close-up
+      const wide = id === 'applaud' || id === 'party' || id === 'thanks' || id === 'laugh';
+      this.camGoal = { tx: h.x + dx * 0.05, ty: h.y - (wide ? 0.10 : 0.02), tz: h.z + dz * 0.05, yaw, pitch: wide ? 0.16 : 0.13, dist: (wide ? 2.55 : 2.25) + this._rand() * 0.25, fov: wide ? 34 : 32 };
+      this.camK = 6.5; this.dynLastKind = 'emote'; this.dynLastSeat = i;
+      this.dynTimer = Math.max(this.dynTimer, 4.2);
+      await this.tw.wait(hold * 0.62);
+      if (!this._eventCam) this._restoreView();
+      if (this._dynPlateSeat === i && !this._eventCam) this._dynPlate(null);
+      const left = hold * 0.38; if (left > 30) await this.tw.wait(left);
+      if (this._dynPlateSeat === i) this._dynPlate(null);
+      return;
+    }
+    await this.tw.wait(hold);
+    if (this._dynPlateSeat === i) this._dynPlate(null);
   }
+
+  /** store hook: tells the standing wardrobe avatar what was just selected (hair/colour, top, lower, face, voice, trick, model) */
+  presentLook(kind, detail) {
+    if (this.mode !== 'wardrobe' || !this.wardrobe || !this.wardrobe.avatar) return false;
+    try { return this.wardrobe.avatar.presentLook(kind, detail) === true; } catch (e) { this._warnOnce('presentLook', e); return false; }
+  }
+  _warnOnce(tag, e) { if (!this._warnSet) this._warnSet = new Set(); if (this._warnSet.has(tag)) return; this._warnSet.add(tag); try { console.warn('[world] ' + tag + ':', e && e.message ? e.message : e); } catch (_) {} }
 
   say(seatIndex, text, secs = 4) {
     const av = this.avatars[+seatIndex];
@@ -1332,13 +1691,14 @@ export class PKRWorld {
     const simDt = dtReal * this.speed;
 
     this.renderer.info.reset();
-    // fps meter
-    this._frames++; this._fpsT += dtReal;
+    // fps meter — use the unclamped frame time (a 100 ms hitch is 10 fps, not 20)
+    this._frames++; this._fpsT += Math.min(dt, 1);
     if (this._fpsT >= 0.5) { this.fps = Math.round(this._frames / this._fpsT); this._frames = 0; this._fpsT = 0; }
 
     if (this.mode === 'none') { this.renderer.render(this.scene, this.camera); return; }
 
     this.tw.update(simDt * 1000);
+    if (this._frameHook) { try { this._frameHook(simDt, dtReal); } catch (e) { this._warnOnce('frameHook', e); } }
 
     if (this.camFill) {
       const fi = this.mode === 'table' ? (this._eventCam || (this.camGoal && this.camGoal.dist < 3.2) ? 1.15 : 0.85) : this.mode === 'wardrobe' ? 0.55 : 0;
@@ -1350,7 +1710,7 @@ export class PKRWorld {
       this.table.update(simDt);
       for (let i = 0; i < this.avatars.length; i++) { const av = this.avatars[i]; if (av) av.update(simDt, dtReal); }
       if (this._dealerAvatar) this._dealerAvatar.update(simDt, dtReal);
-      if (this.dynamic && !this._eventCam && this._handActive) {
+      if (this.dynamic && !this._eventCam && this._handActive && !this._heroTurn) {
         this.dynTimer -= dtReal;
         if (this.dynTimer <= 0) { this._nextDynShot(); this.dynTimer = 4.2 + Math.random() * 3.8; }
       }
@@ -1387,7 +1747,11 @@ export class PKRWorld {
       drawCalls: this.renderer.info.render.calls, triangles: this.renderer.info.render.triangles,
       fourColor: this.fourColor, pot: this.potAmount, potVisible: !!(this.potStack && this.potStack.parent), preset: this.preset || null, win: this.winInfo || null,
       dealer: !!this.dealerOn, dealerReady: !!this._dealerAvatar, post: this.postStatus, postActive: this._postActive(), eventCam: !!this._eventCam,
-      avatar: this._avatarAssetsReady ? 'seat-v2' : 'loading', avatarError: this._avatarError || null, hair: this._hairState ? `${this._hairState.mode}${this._hairState.focus !== -1 ? ':' + this._hairState.focus : ''}` : null, camera: { yaw: +this.camState.yaw.toFixed(2), pitch: +this.camState.pitch.toFixed(2), dist: +this.camState.dist.toFixed(2), fov: +this.camState.fov.toFixed(1) },
+      activeSeat: this.activeSeat, heroTurn: !!this._heroTurn, lastDynShot: this.lastDynShot || null, handToken: this._handToken || 0,
+      reserves: this.reserves ? this.reserves.map((r) => (r ? +r.amount.toFixed(2) : 0)) : [], boardN: this.board ? this.board.length : 0, holeN: this.holeCards ? this.holeCards.map((h) => (h ? h.length : 0)) : [], labelsHidden: !!this._labelsHidden, dynPlate: this._dynPlateSeat != null ? this._dynPlateSeat : -1,
+      gesture: this.avatars && this.avatars[this.activeSeat] && this.avatars[this.activeSeat].gestureName ? this.avatars[this.activeSeat].gestureName : null,
+      standing: !!(this.mode === 'wardrobe' && this.wardrobe && this.wardrobe.avatar && this.wardrobe.avatar.standing), stand: this.mode === 'wardrobe' && this.wardrobe && this.wardrobe.avatar && this.wardrobe.avatar.standInfo ? this.wardrobe.avatar.standInfo : null,
+      avatar: this._avatarAssetsReady ? 'seat-v2' : 'loading', avatarError: this._avatarError || null, hair: this._hairState ? `${this._hairState.mode}${this._hairState.focus !== -1 ? ':' + this._hairState.focus : ''}` : null, camera: { tx: +this.camState.tx.toFixed(3), ty: +this.camState.ty.toFixed(3), tz: +this.camState.tz.toFixed(3), yaw: +this.camState.yaw.toFixed(3), pitch: +this.camState.pitch.toFixed(3), dist: +this.camState.dist.toFixed(3), fov: +this.camState.fov.toFixed(1) }, camGoal: this.camGoal ? { tx: +this.camGoal.tx.toFixed(3), ty: +this.camGoal.ty.toFixed(3), tz: +this.camGoal.tz.toFixed(3), yaw: +this.camGoal.yaw.toFixed(3), pitch: +this.camGoal.pitch.toFixed(3), dist: +this.camGoal.dist.toFixed(3), fov: +this.camGoal.fov.toFixed(1) } : null,
     };
   }
 

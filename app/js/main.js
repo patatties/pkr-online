@@ -5,7 +5,7 @@ import {
   fmtMoney2, fmtNum, flagBadge, esc, delay, sfx,
 } from './ui/widgets.js';
 import { initLobby, setLobbyTab, refreshLobby, tickLobby } from './ui/lobby.js';
-import { initLobbyDataAsync, findCashTable, findSnG, findMtt, lobby as lobbyData } from './ui/lobbyData.js';
+import { initLobbyDataAsync, findCashTable, findSnG, findMtt, lobby as lobbyData, lobbyTotals } from './ui/lobbyData.js';
 import { initWelcome, resetWelcome } from './ui/welcome.js';
 import { initMyPkr, refreshMyPkr } from './ui/mypkr.js';
 import {
@@ -21,8 +21,8 @@ import { joinLanGuest } from './lanGuest.js';
 let currentScreen = 'boot';
 let worldMode = 'none';
 let musicOn = false;
-let playersOnline = 9863;
-let activeTables = 1346;
+let playersOnline = 0;     // bots seated at the practice tables (derived from the lobby data, see updateStatusBar)
+let activeTables = 0;      // practice tables offered in the lobby (same count as the tab note / list)
 let splashVisible = true;
 let startedAt = Date.now();
 
@@ -494,6 +494,11 @@ function updateStatusBar() {
   const bank = $('#nav-bankroll'); if (bank) bank.textContent = fmtMoney2(getBankroll());
   const user = $('#st-user');
   if (user) user.innerHTML = store.profile ? `${flagBadge(store.profile.flag)} <span>${esc(store.profile.name)}</span>` : '';
+  // REVIEW (Claude 1.4): the status bar shows the lobby's own numbers — no separate wobbling figures, no live claim
+  try {
+    const T = lobbyTotals();
+    playersOnline = T.bots; activeTables = T.tables;
+  } catch (e) { /* lobby data not ready */ }
   const sp = $('#st-players'); if (sp) sp.textContent = fmtNum(playersOnline);
   const stb = $('#st-tables'); if (stb) stb.textContent = fmtNum(activeTables);
 }
@@ -516,9 +521,6 @@ function startClock() {
 function ticker() {
   // lobby "players online" fluctuation (stable pseudo-random, alive feeling)
   setInterval(() => {
-    const t = (Date.now() - startedAt) / 1000;
-    playersOnline = 9863 + Math.round(Math.sin(t / 11) * 38 + Math.sin(t / 3.1) * 9);
-    activeTables = 1346 + Math.round(Math.sin(t / 17 + 1) * 14 + Math.cos(t / 5.3) * 4);
     updateStatusBar();
     if (store.session && !store.session.closed && typeof store.session.tick === 'function') {
       try { store.session.tick(); } catch (e) { /* ignore */ }
@@ -535,15 +537,16 @@ function showHelp() {
   infoDialog({
     title: 'POKER Help',
     body: `
-      <p><b>Welcome to POKER</b> &mdash; the 3D poker room, rebuilt from scratch. This is an offline, play-money client: no real money, no network.</p>
+      <p><b>Welcome to POKER</b> &mdash; the 3D poker room, rebuilt from scratch. Offline practice uses simulated players and play-money chips: no real money. LAN games connect real players on your local network.</p>
       <p><b>Getting started</b></p>
       <ul>
         <li><b>Play → Cash Games:</b> pick a table, double-click it or press <b>Join table</b>. Quick Seat picks a seat for you; Create Table opens your own table.</li>
         <li><b>Sit &amp; Go:</b> single-table tournaments with rising blinds. <b>Tournaments:</b> multi-table events with a growing field — outlast them to the final table.</li>
         <li><b>Single Player:</b> your own private table against bots — pick the game, the stakes, 6 or 10 seats and the bot difficulty (Casual, Standard or Pro).</li>
         <li><b>LAN:</b> host a private table on your local network (friends join with the shown IP:port or from the games list), or join a game someone else is hosting. Bots can fill the empty seats.</li>
-        <li><b>Avatar:</b> dress your 3D avatar in the wardrobe. Some items cost chips: click a locked item to buy it with your bankroll.</li>
+        <li><b>Avatar:</b> dress your 3D avatar in the wardrobe &mdash; model (Lars or Nora), hair style and colour, glasses, voice, chip trick and preferred room. All looks are free; press <b>Save</b> to keep them.</li>
       </ul>
+      <p><b>Offline client.</b> POKER runs entirely on this PC: there is no server and no other people online. The lobby counters (simulated players, practice tables, hands per hour) are generated locally to fill the room, and every opponent at a cash, Sit &amp; Go or tournament table is a simulated bot. Only <b>LAN</b> games connect real players &mdash; on your own local network.</p>
       <p><b>At the table</b></p>
       <ul>
         <li>Keyboard: <b>F</b> fold &middot; <b>C</b> check / call &middot; <b>R</b> raise &middot; <b>Enter</b> confirm. Or use the buttons and the bet slider (Min, ½ Pot, Pot, Max).</li>

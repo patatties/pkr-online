@@ -58,6 +58,29 @@ export class Cards3D {
     return mesh;
   }
 
+  /** Anonymous card: both faces show the PKR card back. Nothing about the real card exists on this mesh. */
+  createBack() {
+    const edge = this._edgeMat, back = this.backMaterial();
+    const mesh = new THREE.Mesh(cardGeo(), [edge, edge, edge, edge, back, back]);
+    mesh.castShadow = true; mesh.receiveShadow = true;
+    mesh.userData = { card: null, unknown: true, isCard: true, faceUp: false, yaw: 0 };
+    mesh.rotation.order = 'YXZ';
+    this.live.add(mesh);
+    return mesh;
+  }
+
+  /** Attach a real card face to an anonymous back-only card (only allowed when the game state authorises the reveal). */
+  revealCard(mesh, card) {
+    if (!mesh || card === null || card === undefined) return false;
+    const m = mesh.material;
+    if (!Array.isArray(m) || !mesh.userData || !mesh.userData.unknown) return !!(mesh.userData && mesh.userData.card === card);
+    m[4] = this.faceMaterial(card);
+    mesh.userData.card = card; mesh.userData.unknown = false;
+    return true;
+  }
+
+  isUnknown(mesh) { return !!(mesh && mesh.userData && mesh.userData.unknown); }
+
   releaseCard(mesh) {
     if (!mesh) return;
     this.live.delete(mesh);

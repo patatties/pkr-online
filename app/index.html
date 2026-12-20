@@ -101,7 +101,7 @@
           <button class="ltab" data-lobby-tab="single">Single Player</button>
           <button class="ltab" data-lobby-tab="lan">LAN</button>
           <div class="lobby-tabs-spacer"></div>
-          <div class="lobby-tabs-note"><span class="dot-live"></span>PLAY MONEY &middot; <span id="lobby-tab-note">22 tables open</span></div>
+          <div class="lobby-tabs-note" title="Offline practice room: the counts and opponents are simulated by this PC"><span class="dot-sim"></span>OFFLINE &middot; PLAY MONEY &middot; <span id="lobby-tab-note">22 practice tables</span></div>
         </div>
 
         <div class="lobby-grid">
@@ -309,6 +309,9 @@
                   <div class="lan-msg" id="lan-msg"></div>
                 </div>
               </div>
+            </div>
+            <div class="lobby-sim-note" id="lobby-sim-note">
+              <span class="sim-dot"></span><span><b>Offline practice room</b> &mdash; the players, tables and hands/hour shown here are simulated bots; nobody else is online. Real opponents only in <b>LAN</b> games.</span>
             </div>
           </div>
 
@@ -591,8 +594,8 @@
     <footer id="statusbar">
       <span class="st-ver" id="st-version">v1.0.0</span>
       <span class="st-sep"></span>
-      <span class="st-item"><i class="dot-live"></i>Players online: <b id="st-players">9,863</b></span>
-      <span class="st-item">Active tables: <b id="st-tables">1,346</b></span>
+      <span class="st-item" title="Offline client — nobody else is online. The opponents at the lobby tables are simulated bots on this PC."><i class="dot-sim"></i>Offline practice room &middot; bots seated at the tables: <b id="st-players">0</b></span>
+      <span class="st-item" title="Practice tables offered in the lobby (simulated opponents) — same count as the lobby list">Practice tables: <b id="st-tables">0</b></span>
       <span class="st-spacer"></span>
       <span class="st-item st-user" id="st-user"></span>
       <span class="st-item" id="st-clock">—</span>

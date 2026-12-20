@@ -569,6 +569,666 @@ const SCENES = {
     }
   },
 
+  // ---- EDITIE 2 (PKR 2027) showcase dev scenes ----
+  async standprobe() {
+    const V = world.camera.position.constructor;
+    const probe = (tag) => {
+      const av = world.wardrobe.avatar; const b = av.actor.bones;
+      const y = (n) => { const bn = b.get(n.replaceAll(' ', '_')); if (!bn) return NaN; return +bn.getWorldPosition(new V()).y.toFixed(3); };
+      const h = av.getHeadWorldPos(new V());
+      const x = (n) => +b.get(n.replaceAll(' ', '_')).getWorldPosition(new V()).x.toFixed(3);
+      log(`STANDX ${tag} Rsh=${x('Bip01 R UpperArm')} Relb=${x('Bip01 R Forearm')} Rhand=${x('Bip01 R Hand')} Rfing=${x('Bip01 R Finger2')} Lhand=${x('Bip01 L Hand')} Lfing=${x('Bip01 L Finger2')} zHand=${+b.get('Bip01_R_Hand').getWorldPosition(new V()).z.toFixed(3)} zSh=${+b.get('Bip01_R_UpperArm').getWorldPosition(new V()).z.toFixed(3)}`);
+      log(`STAND ${tag} model=${av.modelId} standing=${av.standing} headY=${h.y.toFixed(3)} pelvis=${y('Bip01 Pelvis')} knee=${y('Bip01 R Calf')} ankle=${y('Bip01 R Foot')} toeR=${y('Bip01 R Toe0')} toeL=${y('Bip01 L Toe0')} handR=${y('Bip01 R Hand')} handL=${y('Bip01 L Hand')} elbowR=${y('Bip01 R Forearm')} rootY=${av.sway.position.y.toFixed(3)} sway=(${av.sway.position.x.toFixed(3)},${av.sway.position.z.toFixed(3)}) info=${JSON.stringify(av.standInfo)}`);
+    };
+    await world.showWardrobe(CFGS.hero);
+    await sleep(1500); probe('bm04'); await shot('stand-bm04');
+    world.wardrobeYaw = 0.85; await sleep(400); await shot('stand-bm04-side'); world.wardrobeYaw = 0.16; await sleep(300);
+    await world.updateWardrobeAvatar(CFGS.nora);
+    await sleep(1500); probe('fp02'); await shot('stand-fp02');
+    world.wardrobeYaw = 0.85; await sleep(400); await shot('stand-fp02-side'); world.wardrobeYaw = 0.16; await sleep(300);
+    // expressions in standing mode (smile / sleepy)
+    const av = world.wardrobe.avatar;
+    av.setExpression('smile'); await sleep(450); await shot('stand-fp02-smile');
+    av.setExpression('neutral');
+  },
+
+  // ================= REVIEW FIX ROUND (qa2027/review-fixes) dev probes =================
+  // 1) card privacy: face-down deals are anonymous backs, muck stays face-down, authorised reveal works
+  async fixcards() {
+    const V = world.camera.position.constructor;
+    await stageTable({ room: 'lounge', seats: 6, seed: 4, boardCount: 0, bets: [], pot: 0, active: -1, revealed: [], dealerOn: true });
+    world.setDynamicCamera(false); world.setCameraPreset('hero'); await sleep(500);
+    const c = world.cards, back = c.backMaterial();
+    const state = (i) => { const arr = world.holeCards[i] || []; let unk = 0, face = 0, xmin = 9, xmax = -9; for (const m of arr) { if (c.isUnknown(m)) unk++; if (m.material[4] !== back) face++; xmin = Math.min(xmin, m.rotation.x); xmax = Math.max(xmax, m.rotation.x); } return `n=${arr.length} unknown=${unk} withFace=${face} rotX=[${xmin === 9 ? '-' : xmin.toFixed(2)},${xmax === -9 ? '-' : xmax.toFixed(2)}] up=${!!world.holeFaceUp[i]}`; };
+    // opponents: 2 cards (NLHE) and 4 cards (Omaha), face-down
+    await world.dealHole(1, ['As', 'Kh'], false);
+    await world.dealHole(2, ['2c', '7d', '9h', 'Js'], false);
+    log(`PRIV dealt seat1 ${state(1)} | seat2(4c) ${state(2)} | hero-ish seat0 n/a`);
+    // muck of the unrevealed cards: sample the rotation + face during the animation
+    const mine1 = world.holeCards[1].slice();
+    const p1 = world.muckHole(1); let mx1 = -9, up1 = 0;
+    for (let k = 0; k < 8; k++) { await sleep(40); for (const m of mine1) { if (m.rotation.x > mx1) mx1 = m.rotation.x; if (m.material[4] !== back) up1++; } }
+    await p1;
+    log(`PRIV muck seat1 maxRotX=${mx1.toFixed(2)} (must stay >= +1.57; -1.57 would be face-up) meshesWithFaceDuringMuck=${up1}`);
+    const mine2 = world.holeCards[2].slice();
+    const p2 = world.muckHole(2); let mx2 = -9, up2 = 0;
+    for (let k = 0; k < 8; k++) { await sleep(40); for (const m of mine2) { if (m.rotation.x > mx2) mx2 = m.rotation.x; if (m.material[4] !== back) up2++; } }
+    await p2;
+    log(`PRIV muck seat2(4c) maxRotX=${mx2.toFixed(2)} meshesWithFaceDuringMuck=${up2}`);
+    // authorised reveal: 4-card Omaha seat 2 (meshes exist, anonymous -> faces attached), seat 4 without meshes (LAN guest path)
+    await world.dealHole(2, ['2c', '7d', '9h', 'Js'], false);
+    const ok2 = await world.revealHole(2, ['2c', '7d', '9h', 'Js']);
+    log(`PRIV reveal seat2(4c) -> ${ok2} ${state(2)}`);
+    const ok4 = await world.revealHole(4, ['Ac', 'Kc']);
+    log(`PRIV reveal seat4(no meshes) -> ${ok4} ${state(4)}`);
+    const okNope = await world.revealHole(5, null);
+    const okMaybe = await world.revealHole(3, ['Qh', 'Qs']);
+    log(`PRIV reveal seat5(no cards, no meshes) -> ${okNope} | reveal seat3(no meshes, with cards) -> ${okMaybe} ${state(3)}`);
+    world.setCameraPreset('top'); await sleep(500); await shot('fixcards-top');
+    world.setCameraPreset('hero'); await sleep(300);
+  },
+
+  // 2) delayed animations vs clearHand (gate holds the async world method open while clearHand runs)
+  async fixdelay() {
+    await stageTable({ room: 'lounge', seats: 6, seed: 4, boardCount: 0, bets: [], pot: 0, active: -1, revealed: [], dealerOn: true });
+    world.setDynamicCamera(true); await sleep(300);
+    world.setStacks([10, 10, 10, 10, 10, 10]);
+    let release = null; world._testGate = (tag) => { log(`GATE hold ${tag}`); return new Promise((res) => { release = res; }); };
+    const rel = () => { const r = release; release = null; if (r) r(); };
+    const D = () => world.getDebugInfo();
+    // (a) flop deal held open -> clearHand -> resume
+    const pA = world.dealBoard(['As', 'Kd', 'Qc']); await sleep(350);
+    const before = D(); world.clearHand(); const mid = D(); rel();
+    log(`DLY dealBoard held: gate=${!!release === false ? 'reached' : '?'} beforeBoard=${before.boardN} afterClear boardN=${mid.boardN} boardMeshes=${world.boardMeshes.length} holeToken=${mid.handToken}`);
+    await sleep(700); const after = D();
+    log(`DLY dealBoard after resume: boardN=${after.boardN} boardMeshes=${world.boardMeshes.length} liveCards=${world.cards.live.size} eventCam=${after.eventCam} labelsHidden=${after.labelsHidden}`);
+    await shot('fixdelay-board');
+    // (b) hole deal held open -> clearHand -> resume
+    world._testGate = (tag) => { log(`GATE hold ${tag}`); return new Promise((res) => { release = res; }); };
+    const pB = world.dealHole(2, ['2s', '3d'], false); await sleep(260);
+    const b2 = D(); world.clearHand(); rel(); await sleep(600); const a2 = D();
+    log(`DLY dealHole seat2: before=${b2.holeN[2]} afterClear+resume=${a2.holeN[2]} holeCards=${world.holeCards[2].length} liveCards=${world.cards.live.size}`);
+    // (c) awardPot held open (win cam + hidden labels) -> clearHand -> resume
+    world._testGate = (tag) => { log(`GATE hold ${tag}`); return new Promise((res) => { release = res; }); };
+    world.setPot(30);
+    const pC = world.awardPot([0]); await sleep(380);
+    const c1 = D();
+    world.clearHand(); const c2 = D(); rel(); await sleep(900); const c3 = D();
+    log(`DLY awardPot held: during eventCam=${c1.eventCam} labelsHidden=${c1.labelsHidden} | afterClear eventCam=${c2.eventCam} labelsHidden=${c2.labelsHidden} dynPlate=${c2.dynPlate} | afterResume eventCam=${c3.eventCam} labelsHidden=${c3.labelsHidden} dynPlate=${c3.dynPlate} pot=${c3.pot} potVis=${c3.potVisible} winStacks=${(world._winStacks || []).length} camGoalDist=${c3.camGoal ? c3.camGoal.dist : '-'}`);
+    await shot('fixdelay-award');
+    world._testGate = null;
+    await Promise.allSettled([pA, pB, pC]);
+  },
+
+  // 3) real reserve stack + single continuous bet: wrist reaches the exact stack / bet spot (both models, several seats)
+  async fixbet() {
+    const V = world.camera.position.constructor;
+    await stageTable({ room: 'lounge', seats: 6, seed: 4, boardCount: 0, bets: [], pot: 0, active: -1, revealed: [], dealerOn: true });
+    world.setDynamicCamera(false); await sleep(400);
+    world.setStacks([10, 12.5, 8, 15, 6.25, 9.75]);
+    await sleep(200);
+    log(`BET reserves=${JSON.stringify(world.getDebugInfo().reserves)} heights=${JSON.stringify(world.reserves.map((r) => (r && r.group ? +(r.group.userData.height || 0).toFixed(3) : 0)))}`);
+    const seats = (params.get('seats') || '3,2').split(',').map(Number);
+    for (const seat of seats) {
+      const av = world.avatars[seat];
+      const h = av.getHeadWorldPos(new V()); const p = av.root.position; const th = Math.atan2(p.x, p.z);
+      world.table.ui.visible = false;   // evidence: plates off so the hands, reserve stack and chips stay visible
+      world.camGoal = { tx: av.root.position.x, ty: 0.86, tz: av.root.position.z, yaw: th + Math.PI - 0.30, pitch: 0.46, dist: 2.1, fov: 36 }; world.camK = 50;
+      await sleep(450);
+      const loc = (side) => { const b = av.actor.bones.get(`Bip01_${side}_Hand`); const v = b.getWorldPosition(new V()); av.root.worldToLocal(v); return [v.x, v.y, v.z]; };
+      const dist3 = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+      let target = null, best = { d: 9, t: 0 }, t0 = 0, prevP = null, trans = false, maxJumpTrans = 0;
+      world._frameHook = (sdt) => { const p = loc('R'); if (prevP) { const dj = dist3(p, prevP); if (trans && dj > maxJumpTrans) maxJumpTrans = dj; } prevP = p; if (!target) return; const d = dist3(p, target); if (d < best.d) best = { d, t: (performance.now() - t0) / 1000 }; };
+      // ---- first half: act('raise') brings the hand to the reserve stack; measure the per-frame minimum wrist→pickT
+      av.engine.stop(true); await sleep(120);
+      best = { d: 9, t: 0 };
+      const pr = world.act(seat, 'raise');
+      target = av.engine.ctx.pickT.slice(); t0 = performance.now(); best = { d: 9, t: 0 };
+      const pickT = av.engine.ctx.pickT.slice(), pushT = av.engine.ctx.pushT.slice(), cy = av.engine.ctx.chipYaw, by = av.engine.ctx.betYaw;
+      await pr; await sleep(240);
+      const pickBest = best; target = null;
+      log(`BETFLOW seat=${seat} model=${av.modelId} pick: minWristToPickT=${pickBest.d.toFixed(3)}m at t=${pickBest.t.toFixed(2)}s pickT=(${pickT.map((u) => +u.toFixed(3))})`);
+      // frozen still at the hold pose (exact hand-at-stack frame)
+      av.engine.stop(true); await sleep(80); av.engine.play('raise', { freeze: 0.48, pickT, pushT, chipYaw: cy, betYaw: by }); await sleep(240);
+      await shot(`bet-${seat}-${av.modelId}-pick`); av.engine.stop(true); await sleep(220);
+      // ---- second half: world.bet() pushes the chips reserve → bet spot while the hand follows; measure wrist→pushT
+      const resBefore = world.getDebugInfo().reserves[seat];
+      best = { d: 9, t: 0 }; trans = true; maxJumpTrans = 0;
+      const pb = world.bet(seat, 2.40);
+      target = av.engine.ctx.pushT ? av.engine.ctx.pushT.slice() : pushT; t0 = performance.now();
+      await pb; await sleep(650);
+      const pushBest = best; target = null; trans = false; world._frameHook = null;
+      for (const tm of [0.12, 0.30, 0.48, 0.70]) { av.engine.stop(true); av.engine.play('betPush', { freeze: tm, pickT, pushT, chipYaw: cy, betYaw: by }); await sleep(200); await shot(`bet-${seat}-${av.modelId}-push-${String(tm).replace('.', '_')}`); }
+      av.engine.stop(true); await sleep(200);
+      log(`BETPUSH seat=${seat} model=${av.modelId} minWristToPushT=${pushBest.d.toFixed(3)}m at t=${pushBest.t.toFixed(2)}s maxWristJumpInTransition=${maxJumpTrans.toFixed(3)}m pushT=(${pushT.map((u) => +u.toFixed(3))}) reserve ${resBefore}->${world.getDebugInfo().reserves[seat]} betLabel=${world.bets[seat] ? world.bets[seat].amount : '-'} mode=${av.engine.ctx.pushMode}`);
+      world.clearHand(); await sleep(250); world.setStacks([10, 12.5, 8, 15, 6.25, 9.75]); await sleep(150);
+    }
+    world.table.ui.visible = true;
+    world.camK = 5;
+  },
+
+  // 4) applause palm contact + thanks hand-on-chest measurements (frozen poses) + emote plate hidden in hero camera
+  async fixappl() {
+    const V = world.camera.position.constructor;
+    const seat = +(params.get('seat') || 3);
+    await stageTable({ room: 'lounge', seats: 6, seed: 4, boardCount: 3, bets: [], pot: 0.5, active: seat, revealed: [seat], dealerOn: true });
+    world.setDynamicCamera(false); await sleep(400);
+    const av = world.avatars[seat];
+    const loc = (n) => { const b = av.actor.bones.get(n); const v = b.getWorldPosition(new V()); av.root.worldToLocal(v); return [v.x, v.y, v.z]; };
+    const h = av.getHeadWorldPos(new V()); const p = av.root.position; const th = Math.atan2(p.x, p.z);
+    world.table.ui.visible = false;
+    world.camGoal = { tx: h.x, ty: h.y - 0.05, tz: h.z, yaw: th + Math.PI - 0.30, pitch: 0.24, dist: 2.0, fov: 34 }; world.camK = 50;
+    await sleep(450);
+    const tgt = world._emoteTarget(seat, 0);
+    for (const tm of [0.45, 0.64, 0.80, 1.23, 1.93, 2.30, 2.60]) {
+      av.engine.stop(true); av.engine.play('applaud', { freeze: tm, yaw: tgt.yaw, pitch: tgt.pitch });
+      await sleep(140);
+      const wr = loc('Bip01_R_Hand'), wl = loc('Bip01_L_Hand'), fr = loc('Bip01_R_Finger2'), fl = loc('Bip01_L_Finger2');
+      const dx = Math.abs(wl[0] - wr[0]), dz = Math.abs(wl[2] - wr[2]), dy = Math.abs(wl[1] - wr[1]);
+      const palmGap = dx - 0.030;                     // palms face each other: wrist centre distance minus the two palm half-thicknesses (~15 mm each)
+      log(`PALM t=${tm.toFixed(2)} wR=(${wr.map((u) => u.toFixed(3))}) wL=(${wl.map((u) => u.toFixed(3))}) wristDx=${dx.toFixed(3)} dz=${dz.toFixed(3)} dy=${dy.toFixed(3)} palmGap~${palmGap.toFixed(3)}m tipGap=${Math.hypot(fr[0] - fl[0], fr[1] - fl[1], fr[2] - fl[2]).toFixed(3)}`);
+      await shot(`palm-${av.modelId}-${tm.toFixed(2).replace('.', '_')}`);
+    }
+    for (const tm of [0.5, 1.0, 1.9, 2.25]) {
+      av.engine.stop(true); av.engine.play('thanks', { freeze: tm, yaw: tgt.yaw, pitch: tgt.pitch });
+      await sleep(140);
+      const wr = loc('Bip01_R_Hand'), ch = loc('Bip01_Spine2');
+      log(`THANKS t=${tm.toFixed(2)} wrist=(${wr.map((u) => u.toFixed(3))}) spine2=(${ch.map((u) => u.toFixed(3))}) wristToSpine dz=${(wr[2] - ch[2]).toFixed(3)} dy=${(wr[1] - ch[1]).toFixed(3)}`);
+      await shot(`thanks2-${av.modelId}-${tm.toFixed(2).replace('.', '_')}`);
+    }
+    av.engine.stop(true); await sleep(300);
+    world.table.ui.visible = true;
+    // real emote flow from the hero camera: plate hidden while the gesture plays
+    world.camK = 5; world.setCameraPreset('hero'); await sleep(500);
+    const pe = world.emote(seat, 'applaud', 0);
+    await sleep(640); await shot(`hero-applaud-${av.modelId}-0_64`); log(`EMOTEPLATE seat=${seat} dynPlate=${world.getDebugInfo().dynPlate} (== seat means hidden) labelsHidden=${world.getDebugInfo().labelsHidden}`);
+    await sleep(400); await shot(`hero-applaud-${av.modelId}-1_0`);
+    await pe; await sleep(200);
+    log(`EMOTEPLATE after: dynPlate=${world.getDebugInfo().dynPlate}`);
+  },
+
+  // 5) morph base restoration + interrupt continuity (wrist jump per frame)
+  async fixmorph() {
+    const V = world.camera.position.constructor;
+    const seat = +(params.get('seat') || 3);
+    await stageTable({ room: 'lounge', seats: 6, seed: 4, boardCount: 3, bets: [], pot: 0.5, active: seat, revealed: [seat], dealerOn: true });
+    world.setDynamicCamera(false); await sleep(400);
+    const av = world.avatars[seat];
+    const face = av.engine.rig.faces[0];
+    const M = (n) => { const i = face.morphTargetDictionary[n]; return i == null ? NaN : +face.morphTargetInfluences[i].toFixed(3); };
+    const dump = (tag) => log(`MORPH ${tag} model=${av.modelId} JawOpen=${M('JawOpen')} BrowInnerUp=${M('BrowInnerUp')} BrowOuterUpL=${M('BrowOuterUpLeft')} MouthDimpleL=${M('MouthDimpleLeft')} EyeWideL=${M('EyeWideLeft')} MouthFrownL=${M('MouthFrownLeft')} MouthSmileL=${M('MouthSmileLeft')}`);
+    dump('base');
+    const t0 = performance.now();
+    av.emote('applaud', { yaw: -0.3, pitch: 0.08 });
+    await sleep(900); dump('t=0.9');
+    await sleep(2300); dump('t=3.2');
+    await sleep(1500); dump('t=4.7 (after gesture)');
+    // interrupt near the end of applaud -> check: wrist jump per frame
+    const wr = () => { const b = av.actor.bones.get('Bip01_R_Hand'); const v = b.getWorldPosition(new V()); return v; };
+    await sleep(500);
+    av.engine.stop(true); await sleep(200);
+    let last = null, maxJump = 0, maxT = 0, frames = 0, cut = false, maxAfter = 0, maxAfterT = 0, maxDt = 0, jAtCut = 0;
+    const hook = (sdt) => { const p = wr(); maxDt = Math.max(maxDt, sdt); if (last) { const d = p.distanceTo(last); if (d > 0.045 && frames < 160) log(`INTDBG f=${frames} d=${d.toFixed(3)} p=(${p.x.toFixed(3)},${p.y.toFixed(3)},${p.z.toFixed(3)}) prev=(${last.x.toFixed(3)},${last.y.toFixed(3)},${last.z.toFixed(3)}) g=${av.engine.active} gt=${av.engine.g ? av.engine.g.t.toFixed(3) : '-'}`); if (d > maxJump) { maxJump = d; maxT = frames; } if (cut) { if (d > maxAfter) { maxAfter = d; maxAfterT = frames; } if (frames - cutAt < 3) jAtCut = Math.max(jAtCut, d); } } last = p; frames++; };
+    let cutAt = 0;
+    world._frameHook = hook;
+    av.emote('applaud', { yaw: -0.3, pitch: 0.08 });
+    await sleep(2550);
+    const before = maxJump, bf = frames, maxDtBefore = maxDt;
+    cutAt = frames; cut = true;
+    av.playAction('check');
+    await sleep(1200);
+    world._frameHook = null;
+    log(`INTJUMP seat=${seat} model=${av.modelId} applaud: maxFrameJump=${before.toFixed(4)}m at frame ${maxT} (maxDt=${maxDtBefore.toFixed(3)}s) | interrupt at frame ${cutAt}: maxFrameJump after interrupt=${maxAfter.toFixed(4)}m at frame ${maxAfterT} firstFrames=${jAtCut.toFixed(4)}m totalFrames=${frames}`);
+    await shot('fixmorph-after');
+  },
+
+  // 6) wardrobe: move B continuity (no pelvis jump), foot contact, F planner over a long idle run (via seq and autopilot)
+  async fixward() {
+    const V = world.camera.position.constructor;
+    await world.showWardrobe(params.get('model') === 'nora' ? CFGS.nora : CFGS.hero);
+    await sleep(1200);
+    const av = world.wardrobe.avatar, st = av.stand;
+    const toe = (s) => { const b = av.actor.bones.get(`Bip01_${s}_Toe0`); const v = b.getWorldPosition(new V()); return +v.y.toFixed(4); };
+    log(`WARD model=${av.modelId} standing=${av.standing} rootY=${av.sway.position.y.toFixed(4)} toeR_y=${toe('R')} toeL_y=${toe('L')} (dyFix=${av.modelId === 'fp02' ? '+0.015' : '-0.006'})`);
+    st.present = null; st.deck = []; st.move = null; st.nextAt = 1e9;
+    // move B from shift 0 -> +1: record the pelvis (sway) x per frame
+    let lastX = null, maxDx = 0, frames = 0;
+    world._frameHook = () => { const x = av.sway.position.x; if (lastX != null) { const d = Math.abs(x - lastX); if (d > maxDx) maxDx = d; } lastX = x; frames++; };
+    st.startMove('B', 3.8);
+    const samples = [];
+    for (let k = 0; k < 16; k++) { await sleep(250); samples.push(`${(k * 0.25 + 0.25).toFixed(2)}:${av.sway.position.x.toFixed(3)}/${st.shift.toFixed(2)}`); if (k === 6 || k === 11) await shot(`ward-B-${av.modelId}-${k}`); }
+    world._frameHook = null;
+    log(`WARD-B model=${av.modelId} maxPelvisDxPerFrame=${maxDx.toFixed(4)}m frames=${frames} path=${samples.join(' ')}`);
+    await sleep(600);
+    await shot('ward-end');
+  },
+
+  // IK diagnostic: apply one raw IK solve to the rig and compare world wrist against the target
+  async ik1() {
+    const V = world.camera.position.constructor;
+    const RS = await import('./world/anim/rigspace.js');
+    await stageTable({ room: 'lounge', seats: 6, seed: 4, boardCount: 0, bets: [], pot: 0, active: -1, revealed: [], dealerOn: false });
+    await sleep(500);
+    const seat = +(params.get('seat') || 3);
+    const av = world.avatars[seat]; const eng = av.engine; const rig = eng.rig;
+    eng.stop(true); eng.muted = true;
+    eng.ik.rest('R');
+    // freeze everything: set avatar engine to a static pose we build here
+    const P = RS.makePose();
+    const T = (params.get('t') || '-0.085,1.075,0.30').split(',').map(Number);
+    eng.ik.solve(P, 'R', T, [-0.6, -0.55, -0.05], [0.48, 0.86, 0.25]);
+    // apply directly (same code path as apply() for qf bones)
+    for (const info of rig.list) {
+      const idx = info.index;
+      if (!P.qf[idx]) continue;
+      const o = idx * 4;
+      info.qChar.set(P.q[o], P.q[o + 1], P.q[o + 2], P.q[o + 3]).normalize();
+      info.qOff.copy(info.wpInv).multiply(info.qChar).multiply(info.wp);
+      info.bone.quaternion.copy(info.qOff).multiply(info.base);
+    }
+    av.actor.root.updateMatrixWorld(true);
+    const loc = (n) => { const v = av.actor.bones.get(n).getWorldPosition(new V()); av.root.worldToLocal(v); return [+v.x.toFixed(3), +v.y.toFixed(3), +v.z.toFixed(3)]; };
+    log(`IK1 seat=${seat} model=${av.modelId} T=(${T}) wrist=(${loc('Bip01_R_Hand')}) elbow=(${loc('Bip01_R_Forearm')}) tip=(${loc('Bip01_R_Finger2')})`);
+    const s = eng.ik.sides.R;
+    log(`IK1 side R S=(${s.S.toArray().map((v) => v.toFixed(3))}) L1=${s.L1.toFixed(3)} L2=${s.L2.toFixed(3)} restW=(${s.restW.map((v) => v.toFixed(3))})`);
+    { const I = rig.byName; const qq = (n) => Array.from(P.q.slice(I[n].index * 4, I[n].index * 4 + 4)).map((v) => v.toFixed(3)); log(`IK1-Q ua=(${qq('Bip01 R UpperArm')}) fa=(${qq('Bip01 R Forearm')}) hd=(${qq('Bip01 R Hand')})`); }
+    await shot('ik1');
+    // now through the engine track path
+    const calls2 = []; const origIk = eng.ctx.ik; eng.ctx.ik = (P, side, T, pole, dir) => { calls2.push([side, +T[0].toFixed(3), +T[1].toFixed(3), +T[2].toFixed(3), dir ? dir.map((v) => +v.toFixed(2)) : null]); origIk(P, side, T, pole, dir); };
+    eng.play('applaud', { freeze: 0.64, yaw: -0.35, pitch: 0.08 });
+    await sleep(60);
+    eng.ctx.ik = origIk;
+    log(`IK2-CALLS n=${calls2.length} ${JSON.stringify(calls2.slice(-4))}`);
+    { const I = rig.byName; const qq = (n, src) => Array.from((src || eng.P).q.slice(I[n].index * 4, I[n].index * 4 + 4)).map((v) => v.toFixed(3)); log(`IK2-Q ua=(${qq('Bip01 R UpperArm')}) fa=(${qq('Bip01 R Forearm')}) hd=(${qq('Bip01 R Hand')}) | PA ua=(${qq('Bip01 R UpperArm', eng.PA)}) fa=(${qq('Bip01 R Forearm', eng.PA)}) | g=${eng.g ? eng.g.name + ' t=' + eng.g.t.toFixed(3) + ' freeze=' + eng.g.freeze : 'null'} yaw=${eng.ctx.yaw} layers=${eng.layers.length} fout=${eng.outT}`); }
+    log(`IK2 wrist=(${loc('Bip01_R_Hand')}) elbow=(${loc('Bip01_R_Forearm')}) tip=(${loc('Bip01_R_Finger2')}) qfUA=${eng.P.qf[rig.byName['Bip01 R UpperArm'].index]} qfFA=${eng.P.qf[rig.byName['Bip01 R Forearm'].index]} q=(${Array.from(eng.P.q.slice(rig.byName['Bip01 R Forearm'].index * 4, rig.byName['Bip01 R Forearm'].index * 4 + 4)).map((v) => v.toFixed(3))}) b=(${Array.from(eng.P.b.slice(rig.byName['Bip01 R UpperArm'].index * 4, rig.byName['Bip01 R UpperArm'].index * 4 + 3)).map((v) => v.toFixed(3))}) outT=${eng.outT.toFixed(3)}`);
+    await shot('ik2');
+    const TR = await import('./world/anim/tracks.js');
+    const P3 = RS.makePose(); const calls = [];
+    const c3 = { yaw: -0.35, pitch: 0.08, dur: 2.85, ik: (P, side, T, pole, dir) => { calls.push([side, +T[0].toFixed(3), +T[1].toFixed(3), +T[2].toFixed(3), pole ? pole.map((v) => +v.toFixed(2)) : null, dir ? dir.map((v) => +v.toFixed(2)) : null]); eng.ik.solve(P, side, T, pole, dir); }, restW: (sd) => eng.ik.rest(sd) };
+    TR.TRACKS.applaud.pose(0.64, c3, P3);
+    { const I = rig.byName; const qq = (n) => Array.from(P3.q.slice(I[n].index * 4, I[n].index * 4 + 4)).map((v) => v.toFixed(3)); log(`IK3 calls=${JSON.stringify(calls)} ua=(${qq('Bip01 R UpperArm')}) fa=(${qq('Bip01 R Forearm')}) hd=(${qq('Bip01 R Hand')})`); }
+  },
+
+  // frozen exact pose at given track times (no capture-timing drift) — plates hidden; used to calibrate the gesture tracks
+  async poseat() {
+    const V = world.camera.position.constructor;
+    const seat = +(params.get('seat') || 3);
+    const track = params.get('track') || 'applaud';
+    const times = (params.get('times') || '0.16,0.45,0.64,0.80,0.95,2.2,2.6').split(',').map(Number);
+    await stageTable({ room: 'lounge', seats: 6, seed: 4, boardCount: 5, bets: [[1, 0.25], [2, 0.25]], pot: 0.5, active: seat, revealed: [seat], dealerOn: true });
+    world.setDynamicCamera(false);
+    world.table.ui.visible = false;
+    await sleep(400);
+    const av = world.avatars[seat];
+    const h = av.getHeadWorldPos(new V());
+    const p = av.root.position; const th = Math.atan2(p.x, p.z);
+    world.camGoal = { tx: h.x, ty: h.y - 0.04, tz: h.z, yaw: th + Math.PI + +(params.get('yawoff') || -0.30), pitch: +(params.get('pitch') || 0.24), dist: +(params.get('dist') || 2.05), fov: 34 }; world.camK = 50;
+    await sleep(450);
+    const yawTarget = +(params.get('yaw') || -0.35), pitchTarget = +(params.get('pitchT') || 0.08);
+    const tag = params.get('tag') || track;
+    for (const tm of times) {
+      av.engine.stop(true);
+      av.engine.play(track, { freeze: tm, yaw: yawTarget, pitch: pitchTarget, chipYaw: +(params.get('cy') || -0.8), betYaw: +(params.get('by') || -0.25) });
+      await sleep(150);
+      { const b = av.actor.bones; const loc = (n) => { const bn = b.get(n.replaceAll(' ', '_')); if (!bn) return [0, 0, 0]; const v = bn.getWorldPosition(new V()); av.root.worldToLocal(v); return [+v.x.toFixed(3), +v.y.toFixed(3), +v.z.toFixed(3)]; };
+        const R = loc('Bip01 R Finger2'), L = loc('Bip01 L Finger2'), RSH = loc('Bip01 R UpperArm'), RCL = loc('Bip01 R Clavicle'), RH = loc('Bip01 R Hand'), LH = loc('Bip01 L Hand'), RE = loc('Bip01 R Forearm'), LE = loc('Bip01 L Forearm'), HD = loc('Bip01 Head');
+        log(`POSE ${tag} ${av.modelId} t=${tm.toFixed(2)} Rtip=(${R}) Ltip=(${L}) gap=${(Math.hypot(R[0] - L[0], R[1] - L[1], R[2] - L[2])).toFixed(3)} Rwri=(${RH}) Rsh=(${RSH}) Rcl=(${RCL}) Relb=(${RE}) head=(${HD})`); }
+      await shot(`pose-${tag}-${av.modelId}-${tm.toFixed(2).replace('.', '_')}`);
+    }
+    av.engine.stop(true);
+    world.table.ui.visible = true;
+    world.camK = 5;
+  },
+
+  async gest() {
+    const V = world.camera.position.constructor;
+    const seat = +(params.get('seat') || 3);
+    const which = (params.get('emotes') || 'applaud,thanks,laugh').split(',');
+    await stageTable({ room: 'lounge', seats: 6, seed: 4, boardCount: 5, bets: [[1, 0.25], [2, 0.25]], pot: 0.5, active: seat, revealed: [seat], dealerOn: true });
+    world.setDynamicCamera(false);
+    await sleep(500);
+    const av = world.avatars[seat];
+    const h = av.getHeadWorldPos(new V());
+    const p = av.root.position; const th = Math.atan2(p.x, p.z);
+    world.camGoal = { tx: h.x, ty: h.y - 0.10, tz: h.z, yaw: th + Math.PI - 0.30, pitch: 0.30, dist: 2.2, fov: 34 }; world.camK = 50;
+    await sleep(450);
+    const marks = { applaud: [0.16, 0.45, 0.64, 0.80, 0.95, 1.23, 1.53, 1.93, 2.25, 2.62], thanks: [0.3, 0.6, 0.95, 1.3, 1.9, 2.2], laugh: [0.15, 0.4, 0.8, 1.2, 1.6, 2.1], party: [0.15, 0.45, 0.9, 1.4], cool: [0.2, 0.5, 0.9, 1.5], tilt: [0.15, 0.4, 1.0, 1.5], grr: [0.15, 0.4, 1.0, 1.4], oops: [0.15, 0.45, 0.9], cry: [0.3, 0.6, 1.0, 1.4], zzz: [0.3, 0.8, 1.3, 1.7], goodhand: [0.2, 0.5, 0.9], goodcall: [0.2, 0.5, 0.9], goodfold: [0.2, 0.5, 0.8], goodluck: [0.2, 0.5, 0.9], badluck: [0.2, 0.5, 1.0], shipit: [0.2, 0.5, 1.0, 1.4] };
+    for (const id of which) {
+      const tg = world._emoteTarget(seat, null);
+      sounds.length = 0;
+      const t0 = performance.now();
+      const ms = av.emote(id, { yaw: tg.yaw, pitch: tg.pitch, targetSeat: tg.seat });
+      log(`GEST ${id} seat=${seat} model=${av.modelId} ms=${ms} target=${tg.seat} yaw=${tg.yaw.toFixed(2)} pitch=${tg.pitch.toFixed(2)}`);
+      for (const tm of (marks[id] || [0.3, 0.6, 1.0])) { const w = tm * 1000 - (performance.now() - t0); if (w > 0) await sleep(w); await shot(`gest-${id}-${tm.toFixed(2).replace('.', '_')}`); }
+      const w2 = ms + 150 - (performance.now() - t0); if (w2 > 0) await sleep(w2);
+      log(`GEST ${id} done cues=${JSON.stringify(sounds.slice())}`);
+    }
+    if (params.get('hero') !== '0') {
+      world.setCameraPreset('hero'); world.camK = 50; await sleep(600);
+      sounds.length = 0;
+      const t0 = performance.now();
+      av.emote('applaud', { yaw: world._emoteTarget(seat, null).yaw, pitch: 0.12 });
+      for (const tm of [0.45, 0.64, 0.95, 1.9, 2.4]) { const w = tm * 1000 - (performance.now() - t0); if (w > 0) await sleep(w); await shot(`gest-hero-applaud-${tm.toFixed(2).replace('.', '_')}`); }
+      await sleep(700);
+      // interrupted applause: break mid-clap at 0.80 s
+      sounds.length = 0;
+      const t1 = performance.now();
+      av.emote('applaud', { yaw: 0, pitch: 0.1 });
+      await sleep(800);
+      const before = sounds.length;
+      av.playAction('check');
+      await sleep(1500);
+      log(`GEST interrupted cuesBefore=${before} cuesAfter=${sounds.length} cues=${JSON.stringify(sounds.slice())} gesture=${av.gestureName} action=${JSON.stringify(av.action)}`);
+      await shot('gest-interrupted');
+      await sleep(500);
+    }
+    world.camK = 5;
+  },
+
+  async actstrip() {
+    const V = world.camera.position.constructor;
+    const seat = +(params.get('seat') || 3);
+    await stageTable({ room: 'lounge', seats: 6, seed: 4, boardCount: 3, bets: [], pot: 0.3, active: seat, revealed: [seat], dealerOn: true });
+    world.setDynamicCamera(false);
+    await sleep(500);
+    const av = world.avatars[seat];
+    const h = av.getHeadWorldPos(new V());
+    const p = av.root.position; const th = Math.atan2(p.x, p.z);
+    // camera across the table from the hero side looking at the top seat (seat 3) so the felt + hand are visible
+    world.camGoal = { tx: p.x, ty: 0.88, tz: p.z + 0.15, yaw: +(params.get('yaw') || 0.0), pitch: +(params.get('pitch') || 0.42), dist: +(params.get('dist') || 2.75), fov: 36 }; world.camK = 50;
+    await sleep(450);
+    const strip = async (name, action, marks, extra) => {
+      const t0 = performance.now();
+      const pr = world.act(seat, action);
+      for (const tm of marks) { const w = tm * 1000 - (performance.now() - t0); if (w > 0) await sleep(w); await shot(`act-${name}-${tm.toFixed(2).replace('.', '_')}`); }
+      await pr;
+      if (extra) await extra();
+      await sleep(500);
+    };
+    await strip('check', 'check', [0.1, 0.24, 0.36, 0.5, 0.72]);
+    await strip('fold', 'fold', [0.15, 0.4, 0.62, 0.85]);
+    // raise: act (look at stack, pick, push) then world.bet: real stack flies from the origin
+    await strip('raise', 'raise', [0.1, 0.28, 0.5, 0.72, 0.95], async () => {
+      const t0 = performance.now();
+      const bp = world.bet(seat, 2.4);
+      for (const tm of [0.1, 0.24, 0.44, 0.8]) { const w = tm * 1000 - (performance.now() - t0); if (w > 0) await sleep(w); await shot(`act-bet-${tm.toFixed(2).replace('.', '_')}`); }
+      await bp;
+    });
+    await strip('call', 'call', [0.1, 0.5, 0.9], async () => { await world.bet(seat, 0.4); });
+    await strip('allin', 'allin', [0.15, 0.45, 0.8, 1.1]);
+    world.camK = 5;
+  },
+
+  // wardrobe autopilot: 62 s without input -> contact sheet + event log; then the selection presentations
+  async autopilot() {
+    await world.showWardrobe(params.get('model') === 'nora' ? CFGS.nora : CFGS.hero);
+    await sleep(800);
+    const av = world.wardrobe.avatar; const st = av.stand;
+    log(`AUTO start model=${av.modelId} standing=${av.standing}`);
+    const seq = params.get('seq');
+    if (seq) {   // forced move sequence for evidence shots (A–F individually)
+      for (const nm of seq.split(',')) {
+        const dur = nm === 'A' ? 6.5 : nm === 'E' ? 6.0 : 4.2;
+        st.move = null; st.present = null; st.deck = []; st.nextAt = 1e9;
+        st.startMove(nm, dur);
+        for (const tm of [0.5, 1.3, 2.4, dur - 0.3]) { await sleep(Math.max(0, tm * 1000 - (st.move ? st.move.t * 1000 : 0))); await shot(`seq-${nm}-${tm.toFixed(1).replace('.', '_')}`); }
+        await sleep(400);
+      }
+      return;
+    }
+    const t0 = performance.now(); let last = 0; let i = 0;
+    const secs = +(params.get('secs') || 62);
+    for (let t = 2; t <= secs; t += 3) {
+      const w = t * 1000 - (performance.now() - t0); if (w > 0) await sleep(w);
+      const d = world.getDebugInfo();
+      log(`AUTO t=${t}s shift=${d.stand.shift} move=${d.stand.move} present=${d.stand.present} last=${d.stand.last.join('/')}`);
+      await shot(`auto-${String(i).padStart(2, '0')}-${t}s`); i++;
+    }
+    const ev = st.events.filter((e) => e.kind === 'move').map((e) => `${e.t}:${e.name}`);
+    log(`AUTO moves=${ev.join(' ')} count=${ev.length} restAfter=${st.movesTotal || ''}`);
+    const uniq = [...new Set(ev.map((x) => x.split(':')[1]))];
+    log(`AUTO distinctMoves=${uniq.join(',')} n=${uniq.length}`);
+  },
+
+  async present() {
+    await world.showWardrobe(params.get('model') === 'nora' ? CFGS.nora : CFGS.hero);
+    await sleep(900);
+    const av = world.wardrobe.avatar;
+    const list = (params.get('kinds') || 'hair,top,lower,face,voice,trick').split(',').filter(Boolean);
+    log(`PRESENT start events=${JSON.stringify(av.stand.events.slice(-2))}`);
+    for (const k of list) {
+      const t0 = performance.now();
+      world.presentLook(k, k === 'trick' ? (params.get('trick') || 'roll') : 'x');
+      const marks = k === 'voice' ? [0.4, 0.9, 1.4] : [0.45, 0.85, 1.25, 1.8];
+      for (const tm of marks) { const w = tm * 1000 - (performance.now() - t0); if (w > 0) await sleep(w); await shot(`present-${k}-${tm.toFixed(2).replace('.', '_')}`); }
+      await sleep(900);
+      log(`PRESENT ${k} done`);
+    }
+    // rapid clicking: three presents within 250 ms -> only the last one plays
+    world.presentLook('hair', 'x'); await sleep(80); world.presentLook('top', 'x'); await sleep(80); world.presentLook('face', 'x');
+    for (let k = 0; k < 6; k++) { await sleep(150); log(`PRESENT rapid+${(k + 1) * 150}ms -> ${JSON.stringify(av.standInfo)} ev=${JSON.stringify(av.stand.events.slice(-3).map((e) => e.t + ':' + e.kind + (e.kind === 'present' ? ':' + e.detail : e.kind === 'move' ? ':' + e.name : '')))}`); }
+    await shot('present-rapid-face');
+    await sleep(400);
+  },
+
+  // HEAD-TURN INVESTIGATION: logs per-frame world-space rotation of Head/Neck/Spine2 and the right arm during
+  // the real tableSession sequence for a bot raise/call: act(seat,'think') nowait -> act(seat,'raise'|'call').
+  async headprobe() {
+    const V = world.camera.position.constructor;
+    const Q = world.camera.quaternion.constructor;
+    await stageTable({ room: 'lounge', seats: 6, seed: 3, boardCount: 3, bets: [], pot: 0, active: -1, revealed: [], dealerOn: false });
+    await sleep(700);
+    const seat = +(params.get('seat') || 3);
+    const av = world.avatars[seat];
+    const bone = (n) => av.actor.bones.get(n);
+    const names = ['Bip01_Head', 'Bip01_Neck', 'Bip01_Spine2', 'Bip01_R_UpperArm', 'Bip01_R_Forearm', 'Bip01_R_Hand', 'Bip01_L_UpperArm'];
+    const ref = {}; for (const n of names) { const b = bone(n); ref[n] = b ? b.getWorldQuaternion(new Q()) : null; }
+    const rot = av.root.rotation.y; const fwd = new V(Math.sin(rot), 0, Math.cos(rot)); const right = new V(Math.cos(rot), 0, -Math.sin(rot));
+    const probe = () => {
+      const out = [];
+      for (const n of names) {
+        const b = bone(n); if (!b) continue;
+        const q = b.getWorldQuaternion(new Q()); const d = ref[n].clone().invert().multiply(q);
+        let ang = 2 * Math.acos(Math.min(1, Math.abs(d.w))) * 180 / Math.PI;
+        const s = Math.sqrt(Math.max(1e-9, 1 - d.w * d.w)); const ax = new V(d.x / s, d.y / s, d.z / s);
+        // signed components in avatar root space: yaw (about up), sideways (about fwd), twist (about right)
+        out.push(`${n.replace('Bip01_', '')}=${ang.toFixed(0)}°(up:${(ax.y * ang).toFixed(0)},side:${(ax.dot(fwd) * ang).toFixed(0)},tw:${(ax.dot(right) * ang).toFixed(0)})`);
+      }
+      return out.join(' ');
+    };
+    const mode = params.get('mode') || 'think+raise';
+    log(`HEADPROBE seat=${seat} model=${av.modelId} mode=${mode} rest: ${probe()}`);
+    // reviewer-like fixed side camera (manual camera on the actor, from the table side)
+    const h = av.getHeadWorldPos(new V());
+    world.camGoal = { tx: h.x, ty: 1.0, tz: h.z, yaw: Math.atan2(-h.x, -h.z - 0.01) + 0.5, pitch: 0.42, dist: 2.1, fov: 34 }; world.camK = 50;
+    await sleep(400);
+    const t0 = performance.now();
+    let pA = null;
+    if (mode.includes('think')) pA = world.act(seat, 'think');
+    const startAct = async (ms) => { const w = ms - (performance.now() - t0); if (w > 0) await sleep(w); return world.act(seat, mode.endsWith('call') ? 'call' : mode.endsWith('fold') ? 'fold' : mode.endsWith('check') ? 'check' : mode.endsWith('allin') ? 'allin' : 'raise'); };
+    const delay = +(params.get('delay') || 450);
+    let pB = null, started = false;
+    const shots = (params.get('shots') || '0.10,0.40,0.69,0.85,1.10').split(',').map(Number);
+    let shotIdx = 0;
+    for (let i = 0; i < 28; i++) {
+      await sleep(50);
+      const t = (performance.now() - t0) / 1000;
+      if (!started && t >= delay / 1000) { started = true; pB = startAct(0); }
+      log(`HP t=${t.toFixed(2)} action=${JSON.stringify(av.action)} micro=${av._microAct ? av._microAct.kind : '-'} ${probe()}`);
+      if (shotIdx < shots.length && t >= shots[shotIdx]) { await shot(`headprobe-${shotIdx}-${shots[shotIdx].toFixed(2)}s`); shotIdx++; }
+    }
+    await Promise.all([pA, pB].filter(Boolean));
+    await sleep(600);
+    log(`HP-END rest-check: ${probe()}`);
+  },
+
+  // QA issue 2: the hero is deciding  // QA issue 2: the hero is deciding (flop, ½-pot bet). With the dynamic camera ON the director must stay
+  // pinned on the hero overview for the whole decision (no avatar close-up), and clearHand() must reset cleanly.
+  async heroturn() {
+    const V = world.camera.position.constructor;
+    const heroP = () => world._heroGoal();
+    const camErr = () => { const c = world.camState, p = heroP(); return Math.abs(c.tx - p.tx) + Math.abs(c.ty - p.ty) + Math.abs(c.tz - p.tz) + Math.abs(c.dist - p.dist) + Math.abs(c.yaw - p.yaw) + Math.abs(c.pitch - p.pitch) + Math.abs(c.fov - p.fov) * 0.02; };
+    await stageTable({ room: 'lounge', seats: 6, seed: 7, boardCount: 3, bets: [[1, 0.25], [2, 0.25]], pot: 0.50, active: -1, revealed: [0], dealerOn: true });
+    world.setDynamicCamera(true);
+    await sleep(300);
+    // a director close-up is in progress when the hero's turn starts (worst case)
+    world._nextDynShot();
+    world.dynTimer = 8;
+    await sleep(350);
+    const before = world.getDebugInfo();
+    log(`HEROTURN pre-closeup kind=${before.lastDynShot && before.lastDynShot.kind} camGoalDist=${before.camGoal.dist.toFixed(2)} err2hero=${camErr().toFixed(2)}`);
+    // hero turn starts (showAction): setActive(0)
+    world.setActive(0);
+    const t0 = performance.now();
+    await sleep(380);
+    log(`HEROTURN +380ms heroTurn=${world.getDebugInfo().heroTurn} activeSeat=${world.getDebugInfo().activeSeat} camGoalDist=${world.getDebugInfo().camGoal.dist.toFixed(2)} camErr2hero=${camErr().toFixed(3)}`);
+    await shot('heroturn-0.4s');
+    // hero picks ½ Pot (0.25): its own bet stack flies to the bet spot while the turn is still open
+    const actP = world.act(0, 'call');
+    await world.bet(0, 0.25);
+    const lastShot0 = world.lastDynShot && world.lastDynShot.t;
+    const marks = [[1.5, '1.5s'], [3.0, '3.0s'], [4.5, '4.5s'], [6.5, '6.5s'], [8.6, '8.6s']];
+    let last = 0;
+    for (const [t, name] of marks) {
+      const w = t * 1000 - (performance.now() - t0); if (w > 0) await sleep(w);
+      const d = world.getDebugInfo();
+      const changed = (d.lastDynShot && d.lastDynShot.t) !== lastShot0;
+      log(`HEROTURN +${name} heroTurn=${d.heroTurn} activeSeat=${d.activeSeat} camGoalDist=${d.camGoal.dist.toFixed(2)} err2hero=${camErr().toFixed(3)} lastDyn=${d.lastDynShot ? d.lastDynShot.kind : '-'} dynChanged=${changed} pot=${d.pot.toFixed(2)} potLabel=${world.table.potLabel.sprite.visible}`);
+      await shot('heroturn-' + name.replace('.', '_'));
+      last = t;
+    }
+    await actP;
+    // director resumes after the hero acted (activeSeat moves on)
+    world.setActive(2);
+    await sleep(2600);
+    const d2 = world.getDebugInfo();
+    log(`HEROTURN after-hero-acted heroTurn=${d2.heroTurn} camGoalDist=${d2.camGoal.dist.toFixed(2)} lastDyn=${d2.lastDynShot ? d2.lastDynShot.kind : '-'} dynChanged=${(d2.lastDynShot && d2.lastDynShot.t) !== lastShot0}`);
+    await shot('heroturn-after-acted');
+    // clearHand(): resets the previous hand cleanly (board, bets, hole cards, pot, win stacks, token)
+    world.setActive(-1);
+    world._winStacks.push(new (world.table.group.constructor)());   // simulate leftover landed win piles
+    const tk0 = world._handToken || 0;
+    world.clearHand();
+    const d3 = world.getDebugInfo();
+    log(`CLEARHAND token ${tk0}->${d3.handToken} board=${world.board.length} boardMeshes=${world.boardMeshes.length} bets=${world.bets.filter(Boolean).length} pot=${d3.pot} potVisible=${d3.potVisible} potLabel=${world.table.potLabel.sprite.visible} hole0=${(world.holeCards[0] || []).length} winStacks=${world._winStacks.length} handActive=${world._handActive} betLabels=${world.table.betLabels.filter((b) => b.sprite.visible).length}`);
+    await sleep(300);
+    await shot('clearhand');
+    // stale award/bet guard: a bet started before clearHand must not set its label afterwards
+    await stageTable({ room: 'lounge', seats: 6, seed: 3, boardCount: 0, pot: 0, active: -1, revealed: [], dealerOn: false });
+    const betP = world.bet(5, 0.40); world.clearHand(); await betP; await sleep(120);
+    log(`CLEARHAND stale-bet bet5=${!!world.bets[5]} label5=${world.table.betLabels[5].sprite.visible} potLabel=${world.table.potLabel.sprite.visible} pot=${world.potAmount}`);
+    world.setDynamicCamera(false);
+  },
+
+  // QA issue 2b: the pot plaque (flat on the felt) must never overlap a community card from any camera.
+  async potlabel() {
+    const V = world.camera.position.constructor;
+    await stageTable({ room: 'casino', seats: 6, seed: 5, boardCount: 5, bets: [[1, 100], [2, 250], [3, 250], [0, 100]], pot: 700, active: 1, revealed: [1], dealerOn: true });
+    await sleep(350);
+    const cam = world.camera;
+    // pts are already projected (NDC vectors)
+    const rectOf = (pts) => { let x0 = 9, x1 = -9, y0 = 9, y1 = -9; for (const q of pts) { if (q.x < x0) x0 = q.x; if (q.x > x1) x1 = q.x; if (q.y < y0) y0 = q.y; if (q.y > y1) y1 = q.y; } return { x0, x1, y0, y1 }; };
+    const overlap = (a, b) => Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0)) > 1e-4 && Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0)) > 1e-4;
+    const sep = (A, B) => {
+      for (const P of [A, B]) for (let i = 0; i < P.length; i++) {
+        const a = P[i], b = P[(i + 1) % P.length]; const nx = b.y - a.y, ny = a.x - b.x;
+        let mnA = 1e9, mxA = -1e9, mnB = 1e9, mxB = -1e9;
+        for (const p of A) { const d = p.x * nx + p.y * ny; if (d < mnA) mnA = d; if (d > mxA) mxA = d; }
+        for (const p of B) { const d = p.x * nx + p.y * ny; if (d < mnB) mnB = d; if (d > mxB) mxB = d; }
+        if (mxA <= mnB + 1e-5 || mxB <= mnA + 1e-5) return true;
+      }
+      return false;
+    };
+    const measure = (label) => {
+      world.renderNow(); cam.updateMatrixWorld(true); cam.updateProjectionMatrix();
+      const quads = [], quadsP = [];
+      for (const m of world.boardMeshes) {
+        if (!m) continue; const q = [];
+        for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) q.push(new V(sx * 0.085 * 0.9, sy * 0.119 * 0.9, 0).applyMatrix4(m.matrixWorld).project(cam));
+        quads.push(q); quadsP.push(q);
+      }
+      const pl = world.table.potLabel; const pm = pl.sprite; const hw = pl.worldW / 2, hd = pl.worldH / 2;
+      const pq = [];
+      for (const [sx, sz] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) pq.push(new V(sx * hw, sz * hd, 0).applyMatrix4(pm.matrixWorld).project(cam));
+      const rb = quads.length ? rectOf(quadsP.flat()) : null, rp = rectOf(pq);
+      let hit = false; for (const q of quadsP) if (!sep(q, pq)) hit = true;
+      const inView = rp.x1 > -1 && rp.x0 < 1 && rp.y1 > -1 && rp.y0 < 1;
+      log(`POTLBL ${label} cards=${quads.length} board=${JSON.stringify(rb ? { x0: +rb.x0.toFixed(2), x1: +rb.x1.toFixed(2), y0: +rb.y0.toFixed(2), y1: +rb.y1.toFixed(2) } : null)} plaque=${JSON.stringify({ x0: +rp.x0.toFixed(2), x1: +rp.x1.toFixed(2), y0: +rp.y0.toFixed(2), y1: +rp.y1.toFixed(2) })} overlap=${hit ? 'YES' : 'no'} inView=${inView} labelVis=${pl.sprite.visible}`);
+    };
+    measure('hero'); await shot('potlabel-hero');
+    const goals = [
+      ['low-left', { tx: 0, ty: 0.88, tz: -0.05, yaw: -0.95, pitch: 0.12, dist: 3.4, fov: 42 }],
+      ['low-right', { tx: 0, ty: 0.88, tz: -0.05, yaw: 0.95, pitch: 0.12, dist: 3.4, fov: 42 }],
+      ['low-front', { tx: 0, ty: 0.88, tz: -0.05, yaw: 0.15, pitch: 0.10, dist: 3.2, fov: 42 }],
+      ['low-evidence', { tx: 0, ty: 0.86, tz: -0.05, yaw: -0.55, pitch: 0.22, dist: 3.05, fov: 42 }],
+      ['low-back', { tx: 0, ty: 0.88, tz: -0.05, yaw: 2.9, pitch: 0.12, dist: 3.3, fov: 42 }],
+      ['tableclose', { tx: 0, ty: 0.82, tz: -0.12, yaw: 0.35, pitch: 1.02, dist: 2.2, fov: 40 }],
+      ['potcam', { tx: 0, ty: 0.88, tz: 0.02, yaw: 0.25, pitch: 0.62, dist: 1.4, fov: 34 }],
+      ['overshoulder', { tx: -0.5, ty: 0.88, tz: -0.3, yaw: -0.7, pitch: 0.55, dist: 3.5, fov: 36 }],
+      ['top', null],
+      ['wide', null],
+    ];
+    for (const [name, g] of goals) {
+      if (g) { world.camGoal = { ...g }; world.camK = 40; await sleep(280); }
+      else { world.setCameraPreset(name); await sleep(900); }
+      measure(name);
+      if (['low-left', 'low-right', 'low-evidence', 'tableclose', 'potcam', 'top'].includes(name)) await shot('potlabel-' + name);
+    }
+    world.setCameraPreset('hero'); await sleep(700);
+  },
+
+  // QA issue 3b: speech bubbles stay fully inside the frame in tight close-ups; emote close-up framing.
+  async bubbleclamp() {
+    const V = world.camera.position.constructor;
+    const rectOf = (av) => {
+      const sp = av.bubble; if (!sp) return null;
+      const cam = world.camera; cam.updateMatrixWorld(true);
+      const e = cam.matrixWorld.elements; const right = new V(e[0], e[1], e[2]), up = new V(e[4], e[5], e[6]);
+      let x0 = 9, x1 = -9, y0 = 9, y1 = -9;
+      for (const sx of [0, 1]) for (const sy of [0, 1]) {
+        const p = sp.position.clone().addScaledVector(right, (sx - 0.5) * sp.scale.x).addScaledVector(up, sy * sp.scale.y).project(cam);
+        if (p.x < x0) x0 = p.x; if (p.x > x1) x1 = p.x; if (p.y < y0) y0 = p.y; if (p.y > y1) y1 = p.y;
+      }
+      return { x0, x1, y0, y1 };
+    };
+    const logRect = (tag, av) => {
+      const r = rectOf(av);
+      const ok = r && r.x0 >= -0.999 && r.x1 <= 0.999 && r.y0 >= -0.999 && r.y1 <= 0.999;
+      log(`BUBBLE ${tag} rect=${r ? `x[${r.x0.toFixed(3)},${r.x1.toFixed(3)}] y[${r.y0.toFixed(3)},${r.y1.toFixed(3)}]` : 'none'} inFrame=${ok ? 'YES' : 'NO'} scale=${av.bubble ? av.bubble.scale.x.toFixed(2) : '-'} clamped=${av.bubble ? !!av.bubble.userData.clamped : '-'} dbg=${JSON.stringify(av.bubble ? av.bubble.userData.dbg : null)}`);
+      return ok;
+    };
+    await stageTable({ room: 'lounge', seats: 6, seed: 9, boardCount: 3, bets: [[1, 50]], pot: 150, active: 1, revealed: [1], dealerOn: true });
+    await sleep(300);
+    world.setDynamicCamera(true);
+    // 1) bot emote with the director on -> brief close-up on the emoter, bubble fully in frame
+    const ep = world.emote(2, 'applaud');
+    await sleep(650); await shot('bubble-emote-0.65s'); logRect('emote-close(2)@0.65', world.avatars[2]);
+    await sleep(500); await shot('bubble-emote-1.15s'); logRect('emote-close(2)@1.15', world.avatars[2]);
+    await ep; await sleep(400);
+    // 2) forced tight close-up with the head near the top edge -> the bubble must be pulled into frame
+    world._eventCam = true; world._dynPlate(null);
+    const av1 = world.avatars[1]; const h = av1.getHeadWorldPos(new V());
+    const p = av1.root.position;
+    world.camGoal = { tx: h.x, ty: h.y - 0.16, tz: h.z, yaw: Math.atan2(-p.x, -p.z) + 0.3, pitch: 0.08, dist: 1.25, fov: 30 }; world.camK = 50;
+    await sleep(300);
+    av1.say('Good luck at the table!', 6);
+    await sleep(250);
+    logRect('tight-closeup-top', av1);
+    world.renderNow(); await sleep(120); await shot('bubble-clamp-tight');
+    // 3) emote during the hero's turn: no director cut (hero turn pin wins), bubble still in frame
+    world._eventCam = false; world.setCameraPreset('hero'); world.camK = 50; await sleep(500);
+    world.setActive(0);
+    await sleep(150);
+    const e2 = world.emote(3, 'laugh');
+    await sleep(700); await shot('bubble-emote-herturn'); logRect('emote-herturn(3)', world.avatars[3]);
+    const dd = world.getDebugInfo();
+    log(`BUBBLE herturn-cut=${dd.lastDynShot ? dd.lastDynShot.kind : '-'} camGoalDist=${dd.camGoal.dist.toFixed(2)} heroTurn=${dd.heroTurn}`);
+    await e2;
+    world.setActive(-1);
+    world.setDynamicCamera(false);
+    world.camK = 5;
+  },
+
   // perf with the seat-avatar package: 6+dealer (lounge) and 10+dealer (casino), hero preset, hair 'table'
   async perf2() {
     for (const [room, n] of [['lounge', 6], ['casino', 10]]) {

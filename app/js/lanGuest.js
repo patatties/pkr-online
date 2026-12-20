@@ -214,7 +214,7 @@ export class LanGuestSession {
     hud.onAction = (action, amount) => this.heroAct(action, amount);
     hud.onSitOut = () => { toast('Sitting out is not available in LAN games.', 'info', 2400); this.hud.showBetween({ sitOut: false, text: 'Waiting for the next hand…' }); };
     hud.onChat = (text) => this.heroChat(text);
-    hud.onEmote = (id) => this.heroEmote(id);
+    hud.onEmote = (id, target) => this.heroEmote(id, target);
     hud.onLeave = () => this.requestLeave();
     hud.onAddChips = () => { toast('Adding chips is not available in LAN games.', 'info', 2400); };
     hud.onHelp = () => emit('open-help');
@@ -346,8 +346,12 @@ export class LanGuestSession {
       if (!em || !(seat >= 0)) return;
       if (seat === this.seat) return;            // own emote echo — played locally
       if (seat !== this.seat) this.emoteReceived += 1;
-      this.nowait('emote', this.v(seat), id);
-      this.hud.chatLine('emote', seat === this.seat ? ((store.profile && store.profile.name) || 'You') : this.seatName(seat), `${em.emoji} ${em.label}`);
+      const tg = (d.target != null && Number.isFinite(Number(d.target))) ? Number(d.target) : null;
+      const tgSeat = tg != null && tg >= 0 ? tg : null;
+      const tgtName = tgSeat != null ? this.seatName(tgSeat) : '';
+      this.nowait('emote', this.v(seat), id, tgSeat != null ? this.v(tgSeat) : null);
+      this.emoteTargets = (this.emoteTargets || 0) + (tgSeat != null ? 1 : 0);
+      this.hud.chatLine('emote', seat === this.seat ? ((store.profile && store.profile.name) || 'You') : this.seatName(seat), `${em.emoji} ${em.label}${tgSeat != null ? ' → ' + tgtName : ''}`);
       if (EMOTE_VOICE[id]) this.sayVoice(seat, EMOTE_VOICE[id]);
       return;
     }
@@ -456,7 +460,7 @@ export class LanGuestSession {
       { k: 'Blinds', v: fmtStakes(this.blinds.sb, this.blinds.bb), cls: 'gold' },
       { k: 'Players', v: `${players} / ${this.maxSeats}` },
       { k: 'H / HR', v: String(this.hph) },
-      { k: 'Pot (est.)', v: fmtMoney2(Number(this.pot) || 0) },
+      { k: 'Pot (est.)', v: fmtMoney2(this.potTotal()) },
     ];
   }
 
@@ -475,7 +479,22 @@ export class LanGuestSession {
     if (!this.closed && this.q.length) this.pump();
   }
 
+  /** QA issue 1 (guest): wipe the previous hand from the 3D table before the new deal. */
+  async clearHandForNewHand() {
+    this.bets.fill(0); this.maxBet = 0;
+    const w = store.world;
+    if (!store.worldAvailable || !w) return;
+    if (typeof w.clearHand === 'function') { await this.w('clearHand'); return; }
+    try { await this.w('collectBets'); } catch (e) { /* ignore */ }
+    for (let s = 0; s < this.maxSeats; s++) {
+      try { if (Array.isArray(w.bets) && w.bets[this.v(s)]) await this.w('bet', this.v(s), 0); } catch (e) { /* ignore */ }
+    }
+    try { if (Array.isArray(w.board) && w.board.length) await this.w('dealBoard', []); } catch (e) { /* ignore */ }
+    try { await this.w('setPot', 0); } catch (e) { /* ignore */ }
+  }
+
   async onHandStart(p) {
+    await this.clearHandForNewHand();
     this.handNo = Number(p.handNo) || this.handNo + 1;
     this.heroStackStart = this.stacks[this.seat] == null ? 0 : Number(this.stacks[this.seat]) || 0;
     this.preHandHeroStack = this.heroStackStart;
@@ -499,13 +518,29 @@ export class LanGuestSession {
     for (let i = 0; i < this.maxSeats; i++) this.nowait('setStatus', i, '');
   }
 
+  /** Chips on the table: collected pot + what is still in front of the seats (the engine's `pot`). */
+  potTotal() {
+    let t = Number(this.pot) || 0;
+    for (let i = 0; i < this.maxSeats; i++) t += Number(this.bets[i]) || 0;
+    return Math.round(t * 100) / 100;
+  }
+  /** Move the street bets into the collected pot (after world.collectBets() pulled the stacks in). */
+  collectIntoPot() {
+    let sum = 0;
+    for (let i = 0; i < this.maxSeats; i++) sum += Number(this.bets[i]) || 0;
+    this.bets.fill(0); this.maxBet = 0;
+    this.pot = Math.round(((Number(this.pot) || 0) + sum) * 100) / 100;
+    return this.pot;
+  }
+
   async onBlinds(p) {
     for (const post of (p.posts || [])) {
       if (!post || post.seat == null) continue;
       const seat = Number(post.seat), amt = Number(post.amount) || 0;
       this.bets[seat] = Math.round(((this.bets[seat] || 0) + amt) * 100) / 100;
       if (this.stacks[seat] != null) this.stacks[seat] = Math.round(((Number(this.stacks[seat]) || 0) - amt) * 100) / 100;
-      this.pot = Math.round((this.pot + amt) * 100) / 100;
+      // REVIEW (Astra #3): this.pot holds COLLECTED chips only (like the engine's pot). Street bets live in this.bets
+      // and are shown by the 3D world in front of the seats; collectBets() moves them into the pot exactly once.
       this.maxBet = Math.max(this.maxBet, this.bets[seat]);
       await this.w('bet', this.v(seat), this.bets[seat]);
     }
@@ -549,7 +584,7 @@ export class LanGuestSession {
     this.legal = legal;
     this.heroFolded = false;
     if (!this.heroTurnSpoke) { this.heroTurnSpoke = true; this.dealer('d_your_turn'); }
-    this.hud.showAction(legal, { currentBet: this.maxBet, pot: this.pot });
+    this.hud.showAction(legal, { currentBet: this.maxBet, pot: this.potTotal() });
     this.heroDeadline = Date.now() + HERO_TIME_MS;
     this.startHeroTimer(this.heroDeadline);
     if (typeof this.heroAuto === 'function') {
@@ -559,7 +594,7 @@ export class LanGuestSession {
         let d = null;
         try {
           const seats = this.playerRows(-1).map((r) => ({ ...r, index: r.seat, hole: r.seat === this.seat ? this.heroCards.slice() : null }));
-          d = this.heroAuto(legal, { seats, blinds: this.blinds, heroSeat: this.seat, street: this.streetGuess || 'preflop', pot: this.pot, currentBet: this.maxBet });
+          d = this.heroAuto(legal, { seats, blinds: this.blinds, heroSeat: this.seat, street: this.streetGuess || 'preflop', pot: this.potTotal(), currentBet: this.maxBet });
         } catch (e) { log('guest heroAuto: ' + (e && e.message)); }
         if (!d) d = { action: legal.canCheck ? 'check' : 'fold' };
         this.heroAct(d.action, d.amount);
@@ -583,6 +618,7 @@ export class LanGuestSession {
         : action === 'raise' ? (allIn ? 'allin' : 'raise')
           : action === 'bet' ? (allIn ? 'allin' : 'bet') : '';
     if (vBase) this.sayVoice(seat, vBase);
+    const prevMax = Number(this.maxBet) || 0;   // outstanding bet BEFORE this action (bet vs raise wording)
     if (action === 'fold') {
       this.folded.add(seat);
       this.status[seat] = 'folded';
@@ -591,12 +627,15 @@ export class LanGuestSession {
       await this.w('muckHole', this.v(seat));
     } else if (action === 'check') {
       await this.w('act', this.v(seat), 'check');
-    } else if (action === 'call' || action === 'raise') {
-      await this.w('act', this.v(seat), allIn ? 'allin' : action);
+    } else if (action === 'call' || action === 'raise' || action === 'bet') {
+      // opening bet (no outstanding bet before this action) → 'bets $X', otherwise 'raises to $X' (REVIEW Astra #9)
+      const isOpen = prevMax <= 0;
+      const wAct = (action === 'raise' || action === 'bet') ? (isOpen ? 'bet' : 'raise') : action;
+      await this.w('act', this.v(seat), allIn ? 'allin' : wAct);
       if (to > 0) await this.w('bet', this.v(seat), to);
       this.bets[seat] = to;
       this.maxBet = Math.max(this.maxBet, to);
-      this.pot = Math.round((this.pot + amt) * 100) / 100;
+      // pot stays the COLLECTED pot (this.bets holds the street bet — no double counting in the world pot)
       if (this.stacks[seat] != null) this.stacks[seat] = Math.max(0, Math.round(((Number(this.stacks[seat]) || 0) - amt) * 100) / 100);
     }
     this.lastAction[seat] = { action, amount: amt };
@@ -609,7 +648,7 @@ export class LanGuestSession {
     if (action === 'fold') text = 'folds';
     else if (action === 'check') text = 'checks';
     else if (action === 'call') text = `calls ${m(amt)}${allIn ? ' and is all in' : ''}`;
-    else text = `raises to ${m(to)}${allIn ? ' and is all in' : ''}`;
+    else text = `${prevMax <= 0 ? 'bets' : 'raises to'} ${m(to)}${allIn ? ' and is all in' : ''}`;
     this.hud.chatLine('act', nm, text);
     await this.w('setStacks', this.vStacks());
     await this.w('setPot', this.pot);
@@ -621,7 +660,8 @@ export class LanGuestSession {
 
   async onStreet(p) {
     await this.w('collectBets');
-    this.bets.fill(0); this.maxBet = 0; this.folded.clear(); this.lastAction.fill(null);
+    this.collectIntoPot();   // collected pot += street bets (once)
+    this.folded.clear(); this.lastAction.fill(null);
     this.streetGuess = p.street;
     this.board = (p.board || []).slice();
     await this.w('dealBoard', this.board);
@@ -652,7 +692,8 @@ export class LanGuestSession {
 
   async onShowdown(p) {
     this.dealer('d_showdown');
-    if (this.bets.some((b) => b > 0)) { await this.w('collectBets'); this.bets.fill(0); }
+    await this.w('collectBets');   // QA issue 1: unconditional — no-op when nothing is out there
+    this.collectIntoPot();
     this.reveals = (p.reveals || []).map((r) => ({ seat: Number(r.seat), cards: (r.cards || []).slice(), handName: (r.hand && r.hand.name) || '' }));
     for (const r of this.reveals) {
       if (r.seat === this.seat) continue;
@@ -678,7 +719,8 @@ export class LanGuestSession {
     const heroWon = winSeats.includes(this.seat);
     const wentToShowdown = !!p.wentToShowdown || this.reveals.length > 1;
 
-    if (this.bets.some((b) => b > 0)) { await this.w('collectBets'); this.bets.fill(0); }
+    await this.w('collectBets');   // QA issue 1: unconditional
+    this.collectIntoPot();
     this.nowait('setPot', this.pot);
     // voices: dealer result + winner line
     if (winners.length > 1) this.dealer('d_split');
@@ -687,7 +729,20 @@ export class LanGuestSession {
     const winBase = totalWin >= 30 * this.bb() ? 'win_big' : 'win';
     if (heroWon) this.sayVoice(this.seat, winBase);
     else if (winSeats.length) this.sayVoice(winSeats[0], winBase);
-    await this.w('awardPot', winSeats.map((s) => this.v(s)));
+    {
+      const winAmounts = winners.map((w) => Math.round((Number(w.amount) || 0) * 100) / 100);
+      let takesAmounts = false;
+      try {
+        const w = store.world;
+        if (store.worldAvailable && w && typeof w.awardPot === 'function') {
+          const mm = Function.prototype.toString.call(w.awardPot).match(/awardPot\s*\(([^)]*)\)/);
+          const nn = mm ? mm[1].split(',').map((x) => x.trim()).filter(Boolean).length : (w.awardPot.length || 0);
+          takesAmounts = nn >= 2;
+        }
+      } catch (e) { /* ignore */ }
+      if (takesAmounts) await this.w('awardPot', winSeats.map((s) => this.v(s)), winAmounts);
+      else await this.w('awardPot', winSeats.map((s) => this.v(s)));
+    }
     if (stacks.length) for (let i = 0; i < this.maxSeats; i++) { if (stacks[i] != null) this.stacks[i] = Number(stacks[i]) || 0; }
     await this.w('setStacks', this.vStacks());
     this.nowait('setActive', -1);
@@ -800,13 +855,15 @@ export class LanGuestSession {
     lanSend({ t: 'chat', text: t });
   }
 
-  heroEmote(id) {
+  heroEmote(id, targetSeat = null) {
     const em = EMOTES.find((e) => e.id === id) || { emoji: '☺', label: String(id) };
     const name = (store.profile && store.profile.name) || 'You';
-    this.nowait('emote', this.v(this.seat), id);
-    this.hud.chatLine('emote', name, `${em.emoji} ${em.label}`);
+    const tg = (targetSeat != null && targetSeat !== '' && Number.isFinite(Number(targetSeat))) ? Number(targetSeat) : null;
+    const tgtName = tg != null ? (tg === this.seat ? name : this.seatName(tg)) : '';
+    this.nowait('emote', this.v(this.seat), id, tg != null ? this.v(tg) : null);
+    this.hud.chatLine('emote', name, `${em.emoji} ${em.label}${tg != null ? ' → ' + tgtName : ''}`);
     if (EMOTE_VOICE[id]) this.sayVoice(this.seat, EMOTE_VOICE[id]);
-    lanSend({ t: 'emote', id });
+    lanSend({ t: 'emote', id, target: tg });
   }
 
   requestLeave() {

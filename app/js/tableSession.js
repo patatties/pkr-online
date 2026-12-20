@@ -11,10 +11,13 @@ import { TableHud, EMOTES } from './ui/tableHud.js';
 import { heroStrength, loadEvaluator } from './ui/strength.js';
 import { mulberry32, VARIANT_INFO, makeBlindSchedule, skillLabel } from './ui/lobbyData.js';
 import { dealerVoice, playerVoice, stopVoices, heroVoice, botVoiceFor, EMOTE_VOICE, ensureVoicesLoaded } from './ui/voice.js';
+import { trackStreetBet, drawUnique } from './ui/sessionGuards.js';
 
 const HERO = 0;
 const HERO_TIME_MS = 30000;
 const LAN_TURN_MS = 45000;
+const REACT_MEMORY_HANDS = 5;   // REVIEW (Astra #4): bots never repeat a literal line/emote within 5 hands
+const CELEBRATE_EMOTES = new Set(['shipit', 'party', 'laugh']);   // only after the public hand end
 
 // ── engine module loader (dynamic: modules are written in parallel) ─────────
 let ENG = null;
@@ -52,8 +55,16 @@ export class TableSession {
       blinds: { ...cfg.blinds }, ante: cfg.ante || 0, hph: cfg.hph || 80, roomLabel: cfg.roomLabel || '',
       table: cfg.table, bots: cfg.botMap, seatFlags: cfg.seatFlags, seatNames: cfg.seatNames,
       sng: cfg.sng, mtt: cfg.mtt, sngEntry: cfg.sngEntry, mttEntry: cfg.mttEntry,
-      startStack: cfg.startStack, buyIn: cfg.buyIn, rng: cfg.uiRng,
+      startStack: cfg.startStack, buyIn: cfg.buyIn,
+      // REVIEW (Astra #4): three independent RNG streams — bot strategy, pacing (think time / timers) and social
+      // presentation (chat/emote chances) never share draws, so hidden cards cannot influence how long a bot
+      // "thinks" or whether/what it says. `rng` stays as an alias of the social stream for older callers/tests.
+      // three independent streams derived from the session seed when the factory does not pass explicit ones
+      rngBot: typeof cfg.rngBot === 'function' ? cfg.rngBot : mulberry32(((Number(cfg.seed) || 1) ^ 0xb07b07) >>> 0),
+      rngPace: typeof cfg.rngPace === 'function' ? cfg.rngPace : mulberry32(((Number(cfg.seed) || 1) ^ 0x9ace01) >>> 0),
+      rngSocial: typeof cfg.rngSocial === 'function' ? cfg.rngSocial : mulberry32(((Number(cfg.seed) || 1) ^ 0x50c1a1) >>> 0),
     });
+    this.rng = this.rngSocial;
     // cash-like tables: cash + LAN host (stack returns to bankroll, add chips, $ formatting)
     this.cashLike = cfg.kind === 'cash' || cfg.kind === 'lan';
     this.single = !!cfg.single;
@@ -100,6 +111,18 @@ export class TableSession {
     this.heroAuto = null;       // test/auto policy: function(legal, state) → {action, amount}
     this.heroAutoDelay = 400;
     this.streetBets = new Map();
+    this.reactUsed = new Map();   // per-hand, per-seat set of reaction keys ('chat:<line>' | 'emote:<id>') — QA issue 3a
+    this.reactHist = new Map();   // REVIEW (Astra #4): per-seat Map(key → handNo) — a bot never repeats a line/emote for 5 hands
+    this.lastPreAct = null;       // snapshot of the street BEFORE the action currently being applied (bet vs raise wording)
+    this.lastSnap = null;         // public snapshot of the engine event being presented (set by the pump)
+    // REVIEW (Claude B11): ordering action > emote. Gestures that would interrupt a chip action (or a bot's emote while
+    // the hero decides) are queued; delayed social timers (the Thanks reply) are tied to the hand token and cancelled
+    // the moment the next hand starts, so nothing fires into the next deal.
+    this.actionPhase = 0;         // > 0 while a chip action animation is in flight
+    this.pendingEmotes = [];      // [{seat, id, target, handNo}]
+    this.reactEpoch = 0;          // bumped on every new hand (invalidates scheduled social timers)
+    this.socialTimers = [];
+    this.botThinkScale = 1;       // test knob: scales ONLY the bot think time (presentation timings untouched)
     this.botHoles = new Map();
     this.board = [];
     this.heroCards = [];
@@ -135,15 +158,15 @@ export class TableSession {
     this.bustSpoken = new Set();
 
     this.handlers = {
-      handStart: (p) => this.onHandStart(p),
-      blinds: (p) => this.onBlinds(p),
-      hole: (p) => this.onHole(p),
-      turn: (p) => this.onTurn(p),
-      acted: (p) => this.onActed(p),
-      street: (p) => this.onStreet(p),
-      showdown: (p) => this.onShowdown(p),
-      handEnd: (p) => this.onHandEnd(p),
-      notEnoughPlayers: (p) => this.onNotEnoughPlayers(p),
+      handStart: (p, s, pre) => this.onHandStart(p, s, pre),
+      blinds: (p, s, pre) => this.onBlinds(p, s, pre),
+      hole: (p, s, pre) => this.onHole(p, s, pre),
+      turn: (p, s, pre) => this.onTurn(p, s, pre),
+      acted: (p, s, pre) => this.onActed(p, s, pre),
+      street: (p, s, pre) => this.onStreet(p, s, pre),
+      showdown: (p, s, pre) => this.onShowdown(p, s, pre),
+      handEnd: (p, s, pre) => this.onHandEnd(p, s, pre),
+      notEnoughPlayers: (p, s, pre) => this.onNotEnoughPlayers(p, s, pre),
     };
     this.bindHud();
     this.bindTable();
@@ -155,7 +178,7 @@ export class TableSession {
     hud.onAction = (action, amount) => this.heroAct(action, amount);
     hud.onSitOut = (want) => this.setSitOut(want);
     hud.onChat = (text) => this.heroChat(text);
-    hud.onEmote = (id) => this.heroEmote(id);
+    hud.onEmote = (id, target) => this.heroEmote(id, target);
     hud.onLeave = () => this.requestLeave();
     hud.onAddChips = () => this.promptAddChips('manual');
     hud.onHelp = () => emit('open-help');
@@ -176,8 +199,16 @@ export class TableSession {
     const t = this.table;
     const push = (type) => (p) => {
       if (this.closed) return;
+      // REVIEW (Astra #3): capture an immutable PUBLIC snapshot synchronously at the instant the engine emits.
+      // The engine can run out the rest of the hand synchronously (preflop all-in + call → flop/turn/river/handEnd)
+      // while the presentation queue is still awaiting a world animation. Every handler therefore presents from
+      // THIS snapshot and must never call table.getState() again after an await — otherwise the world would get
+      // final stacks (winner!) before the flop is dealt.
+      const snap = this.captureSnapshot();
+      const pre = type === 'acted' ? this.lastPreAct : null;
+      if (type === 'acted') this.lastPreAct = null;
       if (this.isLanHost) this.lanEmitEvent(type, p);
-      this.q.push({ type, p });
+      this.q.push({ type, p, snap, pre });
       this.pump();
     };
     for (const ev of ['handStart', 'blinds', 'hole', 'turn', 'acted', 'street', 'showdown', 'handEnd', 'notEnoughPlayers']) {
@@ -185,8 +216,27 @@ export class TableSession {
     }
   }
 
+  /** A fresh, self-contained public state copy (getState() already returns new objects/arrays). */
+  captureSnapshot() {
+    const s = safe(() => this.table.getState());
+    return s || this.state || { seats: [] };
+  }
+
+  /** Remember the street state right before we hand an action to the engine (opening bet vs raise wording). */
+  notePreAct(seat) {
+    const st = this.state || {};
+    const s = st.seats && st.seats[seat];
+    this.lastPreAct = {
+      seat, street: st.street || '', currentBet: Number(st.currentBet) || 0, pot: Number(st.pot) || 0,
+      seatBet: s ? Number(s.bet) || 0 : 0, handNo: this.handNo,
+    };
+  }
+
   // ── world helpers (async, timeout-guarded) ───────────────────────────────
   async w(method, ...args) {
+    // REVIEW: a closed session must never touch the world again — a handler that was mid-await when leave() ran
+    // would otherwise resume and write (bets/stacks) into the NEXT table's fresh world state.
+    if (this.closed) return undefined;
     const world = store.world;
     if (!world || !store.worldAvailable || typeof world[method] !== 'function') return undefined;
     try {
@@ -199,6 +249,7 @@ export class TableSession {
     } catch (e) { this.err('world.' + method, e); return undefined; }
   }
   nowait(method, ...args) {
+    if (this.closed) return;
     const world = store.world;
     if (!world || !store.worldAvailable || typeof world[method] !== 'function') return;
     try {
@@ -221,7 +272,9 @@ export class TableSession {
         const ev = this.q.shift();
         const fn = this.handlers[ev.type];
         if (!fn) continue;
-        try { await fn(ev.p || {}); } catch (e) { this.err('handle ' + ev.type, e); }
+        this.lastSnap = ev.snap || null;
+        try { await fn(ev.p || {}, ev.snap || null, ev.pre || null); } catch (e) { this.err('handle ' + ev.type, e); }
+        this.lastSnap = null;
       }
     } finally {
       this.pumping = false;
@@ -409,15 +462,45 @@ export class TableSession {
   }
 
   // ── engine events ────────────────────────────────────────────────────────
-  async onHandStart(p) {
-    const st = this.table.getState();
+  /**
+   * QA issue 1 — wipe every trace of the previous hand BEFORE the new deal (defence in depth).
+   * The world exposes clearHand(): board meshes + board, every bet stack + bet label, hole cards, pot + pot label,
+   * win piles (and it bumps its hand token so stale pot/win tweens drop out). Older worlds fall back to
+   * collectBets + bet(seat, 0) + dealBoard([]) so the felt is still emptied piece by piece.
+   */
+  async clearHandForNewHand() {
+    // REVIEW (Claude B11): a delayed Thanks/emote from the previous hand must never fire into this deal
+    this.cancelSocialTimers();
+    this.reactEpoch += 1;
+    this.pendingEmotes.length = 0;
+    this.streetBets.clear();
+    const w = store.world;
+    if (!store.worldAvailable || !w) return;
+    if (typeof w.clearHand === 'function') {
+      await this.w('clearHand');
+      return;
+    }
+    try { await this.w('collectBets'); } catch (e) { /* ignore */ }
+    for (let i = 0; i < this.maxSeats; i++) {
+      try { if (Array.isArray(w.bets) && w.bets[i]) await this.w('bet', i, 0); } catch (e) { /* ignore */ }
+    }
+    try { if (Array.isArray(w.board) && w.board.length) await this.w('dealBoard', []); } catch (e) { /* ignore */ }
+    try { await this.w('setPot', 0); } catch (e) { /* ignore */ }
+  }
+
+  async onHandStart(p, snap) {
+    // QA issue 1: unconditional reset of the 3D table first — the blinds / hole cards of this hand are only
+    // dealt after the previous hand's board, bet stacks/labels and pot are gone from the felt.
+    await this.clearHandForNewHand();
+    const st = snap || this.table.getState();
     this.state = st;
     this.handNo = p.handNo || this.handNo + 1;
     this.heroStackStart = this.preHandHeroStack;
-    // clear any chips that stayed in front of seats (e.g. after a cancelled hand or fold-out)
+    // clear any chips that stayed in front of seats (legacy fallback for worlds without clearHand)
     for (const seat of Array.from(this.streetBets.keys())) await this.w('bet', seat, 0);
     this.streetBets.clear();
     this.botHoles.clear();
+    this.reactUsed = new Map();   // QA issue 3a: bots never repeat a chat line / emote within one hand
     this.board = [];
     this.heroCards = [];
     this.reveals = [];
@@ -439,25 +522,27 @@ export class TableSession {
     this.updateHeroPanel();
   }
 
-  async onBlinds(p) {
+  async onBlinds(p, snap) {
     const posts = (p.posts || []).slice();
     for (const post of posts) {
+      if (this.closed) return;
       if (post == null || post.seat == null) continue;
       const prev = this.streetBets.get(post.seat) || 0;
       const next = Math.round((prev + (Number(post.amount) || 0)) * 100) / 100;
       this.streetBets.set(post.seat, next);
       await this.w('bet', post.seat, next);
     }
-    const st = this.table.getState();
+    const st = snap || this.table.getState();
     this.state = st;
     await this.w('setStacks', st.seats.map((s) => (s ? s.stack : null)));
     this.hud.setPlayers(this.playerRows(-1));
     this.updateHeroPanel();
   }
 
-  async onHole(p) {
+  async onHole(p, snap) {
     const seat = p.seat;
     const cards = (p.cards || []).slice();
+    if (snap) this.state = snap;
     if (seat === HERO) {
       this.heroCards = cards;
       this.updateHeroPanel();
@@ -477,10 +562,11 @@ export class TableSession {
     }
   }
 
-  async onTurn(p) {
+  async onTurn(p, snap) {
     const seat = p.seat;
     const legal = p.legal || safe(() => this.table.legalFor(seat));
-    const st = this.table.getState();
+    // REVIEW (Astra #3): present from the snapshot captured when the engine emitted this turn.
+    const st = snap || this.table.getState();
     this.state = st;
     this.legal = legal;
     this.actorsTurn = seat;
@@ -499,7 +585,7 @@ export class TableSession {
         this.heroAutoTimer = setTimeout(() => {
           if (this.closed || !this.waitingHero) return;
           let d = null;
-          try { d = this.heroAuto(legal, this.table.getState()); } catch (e) { this.err('heroAuto', e); }
+          try { d = this.heroAuto(legal, st); } catch (e) { this.err('heroAuto', e); }
           if (!d) d = { action: legal.canCheck ? 'check' : 'fold' };
           this.heroAct(d.action, d.amount);
         }, Math.max(10, this.heroAutoDelay || 0));
@@ -535,15 +621,17 @@ export class TableSession {
     const name = this.playerAt(seat).name;
     this.hud.showWaiting(name);
     this.nowait('act', seat, 'think');
-    const think = this.pace(900 + Math.floor(this.rng() * 1000));
+    const think = Math.round(this.pace(900 + Math.floor(this.rngPace() * 1000)) * (Number(this.botThinkScale) || 1));
     await delay(think);
     if (this.closed) return;
     let decision = null;
     if (b && b.bot && typeof b.bot.decide === 'function') {
       try {
-        decision = b.bot.decide(this.table.getState(), legal, {
-          handNo: this.handNo, street: (this.state && this.state.street) || '', bigBlind: this.bb(),
-          heroName: (store.profile && store.profile.name) || 'Hero', rng: this.rng, skill: this.botSkill,
+        // REVIEW (Astra #4): the bot's strategy draws ONLY from rngBot — think time (rngPace) and chat/emote
+        // chances (rngSocial) are separate streams, so private cards cannot leak into timing or social behaviour.
+        decision = b.bot.decide(st, legal, {
+          handNo: this.handNo, street: (st && st.street) || '', bigBlind: this.bb(),
+          heroName: (store.profile && store.profile.name) || 'Hero', rng: this.rngBot, skill: this.botSkill,
           hole: (this.botHoles.get(seat) || []).slice(),
         });
       } catch (e) { this.err('bot.decide', e); }
@@ -578,28 +666,48 @@ export class TableSession {
 
   doAct(seat, action, amount) {
     try {
+      this.notePreAct(seat);
       this.table.act(seat, action, amount);
     } catch (e) {
       this.err('act(' + action + ')', e);
       try {
         const l = this.table.legalFor(seat);
+        this.notePreAct(seat);
         this.table.act(seat, l && l.canCheck ? 'check' : 'fold');
       } catch (e2) { this.err('fallback act', e2); }
     }
   }
 
-  async onActed(p) {
-    const st = this.table.getState();
+  async onActed(p, snap, pre) {
+    // REVIEW (Claude B11): action > emote — mark the chip-action phase so no queued emote can fire mid gesture.
+    this.actionPhase += 1;
+    try {
+      return await this.onActedInner(p, snap, pre);
+    } finally {
+      this.actionPhase -= 1;
+      this.flushEmotes();
+    }
+  }
+
+  async onActedInner(p, snap, pre) {
+    // REVIEW (Astra #3): the acted event is presented from the snapshot taken when it was emitted — never from
+    // the live engine after an await (an all-in run-out would already show final stacks/pot here).
+    const st = snap || this.table.getState();
     this.state = st;
     const seat = p.seat;
     const S = (st.seats && st.seats[seat]) || {};
     const to = Number.isFinite(Number(p.toAmount)) ? Number(p.toAmount) : (Number(S.bet) || 0);
     const allIn = !!p.allIn || !!S.allIn;
+    // an opening bet (no outstanding bet before this action) is a "bet", otherwise a "raise"
+    const isOpenBet = !!pre && pre.seat === seat && (Number(pre.currentBet) || 0) <= 0;
+    // QA issue 1: keep streetBets accurate for every betting action (not just the blinds) so the session always
+    // knows which stacks are in front of the seats — collectBets is now unconditional, this is the bookkeeping.
+    trackStreetBet(this.streetBets, seat, p.action, to);
     // speaker voice: check / call / raise / bet / fold / allin / callallin
     const vBase = p.action === 'fold' ? 'fold' : p.action === 'check' ? 'check'
       : p.action === 'call' ? (allIn ? 'callallin' : 'call')
-        : p.action === 'raise' ? (allIn ? 'allin' : 'raise')
-          : p.action === 'bet' ? (allIn ? 'allin' : 'bet') : '';
+        : (p.action === 'raise' || p.action === 'bet') ? (allIn ? 'allin' : (isOpenBet || p.action === 'bet' ? 'bet' : 'raise'))
+          : '';
     if (vBase) this.sayVoice(seat, vBase);
     if (p.action === 'fold') {
       if (seat === HERO) this.heroFolded = true;
@@ -610,37 +718,95 @@ export class TableSession {
     } else if (p.action === 'call') {
       await this.w('act', seat, allIn ? 'allin' : 'call');
       if (to > 0) await this.w('bet', seat, to);
-    } else if (p.action === 'raise') {
-      await this.w('act', seat, allIn ? 'allin' : 'raise');
+    } else if (p.action === 'raise' || p.action === 'bet') {
+      // world.act('bet') exists once the world supports the bet track — feature-detect, else fall back to 'raise'
+      const wAct = (isOpenBet && p.action !== 'bet' && this.worldSupportsBetAct()) ? 'bet' : (p.action === 'bet' && this.worldSupportsBetAct() ? 'bet' : (allIn ? 'allin' : 'raise'));
+      await this.w('act', seat, allIn ? 'allin' : wAct);
       if (to > 0) await this.w('bet', seat, to);
     }
     if (seat === HERO) this.hud.showWaiting('the table');
-    this.chatActed(p, S);
+    this.chatActed(p, S, pre);
+    // snapshot stacks: exactly the stacks after THIS action (not after a synchronous run-out)
     await this.w('setStacks', st.seats.map((s) => (s ? s.stack : null)));
     this.hud.setPlayers(this.playerRows(-1));
     this.updateHeroPanel();
-    if (seat !== HERO) this.maybeBotChat(seat, p);
+    if (seat !== HERO) this.maybeBotChat(seat, p, { isOpenBet });
     await delay(this.pace(120));
   }
 
-  chatActed(p, S) {
+  /** True when world.act() knows the 'bet' action (newer world); cached, never throws. */
+  /** Read a boolean capability the world advertises (world.capabilities), if any of the names is present. */
+  worldCap(names, re) {
+    try {
+      const c = store.world && store.world.capabilities;
+      if (!c || typeof c !== 'object') return undefined;
+      for (const n of names) if (typeof c[n] === 'boolean') return c[n];
+      if (re) for (const k of Object.keys(c)) if (re.test(k) && typeof c[k] === 'boolean') return c[k];
+    } catch (e) { /* ignore */ }
+    return undefined;
+  }
+
+  worldSupportsBetAct() {
+    if (this._wActBet !== undefined) return this._wActBet;
+    this._wActBet = false;
+    try {
+      const w = store.world;
+      // REVIEW (Claude B17): prefer the explicit capability flag; fall back to the method signature only while
+      // older worlds are still around (transition period).
+      const cap = this.worldCap(['betAct', 'actBet', 'actBetAction', 'betTrack'], /^bet|bet.*act/i);
+      if (cap !== undefined) { this._wActBet = cap; return this._wActBet; }
+      if (store.worldAvailable && w && typeof w.act === 'function') {
+        const src = Function.prototype.toString.call(w.act);
+        this._wActBet = /\bbet\s*:/.test(src) || /\bcase\s+'bet'/.test(src);
+      }
+    } catch (e) { /* ignore */ }
+    return this._wActBet;
+  }
+
+  /**
+   * REVIEW (Astra #3): award the pot; pass the per-winner amounts (side pots / odd chips / uncalled refunds) when
+   * world.awardPot accepts a second parameter — detected from its signature (arity alone misses default params).
+   */
+  async awardPotWithAmounts(winSeats, winAmounts) {
+    let takesAmounts = false;
+    try {
+      const cap = this.worldCap(['awardAmounts', 'awardPotAmounts', 'potAwardAmounts', 'awardPerWinner'], /award.*amount|amount.*award|splitAmounts/i);
+      if (cap !== undefined) takesAmounts = cap;
+      else {
+        const w = store.world;
+        if (store.worldAvailable && w && typeof w.awardPot === 'function') {
+          const src = Function.prototype.toString.call(w.awardPot);
+          const m = src.match(/awardPot\s*\(([^)]*)\)/);
+          const n = m ? m[1].split(',').map((s) => s.trim()).filter(Boolean).length : (w.awardPot.length || 0);
+          takesAmounts = n >= 2;
+        }
+      }
+    } catch (e) { /* ignore */ }
+    if (takesAmounts) return this.w('awardPot', winSeats, winAmounts);
+    return this.w('awardPot', winSeats);
+  }
+
+  chatActed(p, S, pre) {
     const name = S.name || this.playerAt(p.seat).name;
-    const who = p.seat === HERO ? 'hero' : 'other';
     const m = (v) => this.chipStr(v);
     let text;
     if (p.action === 'fold') text = 'folds';
     else if (p.action === 'check') text = 'checks';
     else if (p.action === 'call') text = `calls ${m(Number(p.amount) || 0)}${p.allIn ? ' and is all in' : ''}`;
-    else if (p.action === 'raise') text = `raises to ${m(Number(p.toAmount) || 0)}${p.allIn ? ' and is all in' : ''}`;
-    else text = String(p.action || '');
+    else if (p.action === 'raise' || p.action === 'bet') {
+      // REVIEW (Astra #9): an opening bet is "bets $X", a raise over an existing bet is "raises to $X"
+      const to = Number(p.toAmount) || 0;
+      const isOpen = p.action === 'bet' || (!!pre && pre.seat === p.seat && (Number(pre.currentBet) || 0) <= 0);
+      text = `${isOpen ? 'bets' : 'raises to'} ${m(to)}${p.allIn ? ' and is all in' : ''}`;
+    } else text = String(p.action || '');
     this.hud.chatLine('act', name, text);
     this.handHistory.push(`${name} ${text}`);
   }
 
-  async onStreet(p) {
+  async onStreet(p, snap) {
     await this.w('collectBets');
     this.streetBets.clear();
-    const st = this.table.getState();
+    const st = snap || this.table.getState();
     this.state = st;
     this.board = ((p.board || st.board || [])).slice();
     await this.w('dealBoard', this.board);
@@ -672,15 +838,16 @@ export class TableSession {
     return list;
   }
 
-  async onShowdown(p) {
+  async onShowdown(p, snap) {
+    if (snap) this.state = snap;
     const reveals = p.reveals || [];
     this.showdownAt = Date.now();
     this.dealer('d_showdown');
-    // river bets are still in front of the seats: slide them into the pot first
-    if (this.streetBets.size) {
-      await this.w('collectBets');
-      this.streetBets.clear();
-    }
+    // river bets are still in front of the seats: always slide them into the pot first.
+    // QA issue 1: no size guard — collectBets is a no-op when nothing is out there, and a guarded call can
+    // desync from the world (that is exactly how the river bet labels survived into the next hand).
+    await this.w('collectBets');
+    this.streetBets.clear();
     this.reveals = reveals.map((r) => ({
       seat: r.seat,
       cards: (r.cards || this.botHoles.get(r.seat) || []).slice(),
@@ -700,11 +867,14 @@ export class TableSession {
     await delay(this.pace(450));
   }
 
-  async onHandEnd(p) {
-    const st = this.table.getState();
+  async onHandEnd(p, snap) {
+    // REVIEW (Astra #3): the handEnd snapshot is the final state of THIS hand (pot 0, final stacks) — the only
+    // place the winner may become visible; everything before it presents from per-event snapshots.
+    const st = snap || this.table.getState();
     this.state = st;
     const winners = (p.winners || []).slice();
-    const winSeats = winners.map((w) => w.seat);
+    const winSeats = winners.map((w) => Number(w.seat));
+    const winAmounts = winners.map((w) => Math.round((Number(w.amount) || 0) * 100) / 100);
     const stacks = (p.stacks || st.seats.map((s) => (s ? s.stack : 0))).slice();
     const totalWin = winners.reduce((a, w) => a + (Number(w.amount) || 0), 0);
     const heroPotWon = winners.filter((w) => w.seat === HERO).reduce((a, w) => a + (Number(w.amount) || 0), 0);
@@ -729,12 +899,13 @@ export class TableSession {
       }
     }
 
-    // fold-out endings: the last bets are still in front of the seats — collect them into the pot
-    if (this.streetBets.size) {
-      await this.w('collectBets');
-      this.streetBets.clear();
-    }
-    await this.w('awardPot', winSeats);
+    // fold-out endings / showdown: the last bets may still be in front of the seats — always collect them
+    // (QA issue 1: unconditional; collectBets returns at once when there are no bets).
+    await this.w('collectBets');
+    this.streetBets.clear();
+    // REVIEW (Astra #3): hand the per-winner amounts to the world (side pots, odd chips, uncalled refunds) when the
+    // world's awardPot accepts them; older worlds get just the seat list (feature-detect via arity).
+    await this.awardPotWithAmounts(winSeats, winAmounts);
     await this.w('setStacks', stacks);
     this.nowait('setActive', -1);
     this.updateHeroPanel();
@@ -798,6 +969,11 @@ export class TableSession {
     emit('profile', store.profile);
     emit('bankroll', getBankroll());
 
+    // REVIEW (Astra #4/#6): public hand-end reactions (celebration only now, applause + Thanks reply) — after the
+    // banner/history so the result is already public, before the next hand.
+    this.botHandEndSocial(p, winSeats);
+    this.flushEmotes();
+
     await delay(this.pace(260));
     this.afterHand(p);
   }
@@ -829,7 +1005,7 @@ export class TableSession {
       if (this.mttAfterHand()) return;
     }
     this.hud.showBetween({ sitOut: false });
-    this.scheduleNextHand(this.pace(3200 + Math.floor(this.rng() * 800)));
+    this.scheduleNextHand(this.pace(3200 + Math.floor(this.rngPace() * 800)));
   }
 
   cashTopUpBots() {
@@ -913,6 +1089,7 @@ export class TableSession {
     this.stopHeroTimer();
     clearTimeout(this.heroAutoTimer);
     try {
+      this.notePreAct(HERO);
       this.table.act(HERO, action, amount);
     } catch (e) {
       this.err('heroAct(' + action + ')', e);
@@ -947,13 +1124,70 @@ export class TableSession {
     this.botChatReply();
   }
 
-  heroEmote(id) {
+  /** 0..1 — the world's animation clock speed for the current table speed (mirrors setTurbo/setSpeed). */
+  worldSpeed() {
+    if (this.turbo) return 4;
+    return (store.settings && store.settings.tableSpeed === 'fast') ? 1.6 : 1;
+  }
+
+  cancelSocialTimers() {
+    for (const t of this.socialTimers) { try { clearTimeout(t); } catch (e) { /* ignore */ } }
+    this.socialTimers.length = 0;
+  }
+
+  /** REVIEW (Claude B11): no emote may interrupt a chip action; bots hold their overlays while the hero decides. */
+  emoteBlocked(seat) {
+    if (this.actionPhase > 0) return true;
+    if (this.waitingHero && seat !== HERO) return true;
+    return false;
+  }
+
+  sendEmote(seat, id, target) {
+    const item = { seat, id, target, handNo: this.handNo };
+    if (this.emoteBlocked(seat)) { this.pendingEmotes.push(item); return false; }
+    this.nowait('emote', item.seat, id, target != null ? target : null);
+    return true;
+  }
+
+  /** Fire queued gestures once the table is quiet again (one at a time, paced like the world clock). */
+  flushEmotes() {
+    if (this.closed) return;
+    while (this.pendingEmotes.length) {
+      const e = this.pendingEmotes[0];
+      if (e.handNo !== this.handNo) { this.pendingEmotes.shift(); continue; }   // stale → never fires in a new hand
+      if (this.emoteBlocked(e.seat)) return;
+      this.pendingEmotes.shift();
+      this.nowait('emote', e.seat, e.id, e.target != null ? e.target : null);
+      if (this.pendingEmotes.length) {
+        const t = setTimeout(() => { const i = this.socialTimers.indexOf(t); if (i >= 0) this.socialTimers.splice(i, 1); this.flushEmotes(); }, this.pace(340));
+        this.socialTimers.push(t);
+      }
+      return;
+    }
+  }
+
+  heroEmote(id, targetSeat = null) {
     const em = EMOTES.find((e) => e.id === id) || { emoji: '☺', label: String(id) };
     const name = (store.profile && store.profile.name) || 'You';
-    this.nowait('emote', HERO, id);
-    this.hud.chatLine('emote', name, `${em.emoji} ${em.label}`);
+    const tg = (targetSeat != null && targetSeat !== '' && Number.isFinite(Number(targetSeat))) ? Number(targetSeat) : null;
+    const tgt = tg != null ? this.playerAt(tg) : null;
+    this.sendEmote(HERO, id, tg);
+    this.hud.chatLine('emote', name, `${em.emoji} ${em.label}${tgt ? ' → ' + tgt.name : ''}`);
     if (EMOTE_VOICE[id]) this.sayVoice(HERO, EMOTE_VOICE[id]);
-    if (this.isLanHost) this.lanBroadcast({ t: 'emote', seat: HERO, id });
+    if (this.isLanHost) this.lanBroadcast({ t: 'emote', seat: HERO, id, target: tg });
+  }
+
+  /** Play a bot's emote: world (with optional target), chat line, voice and LAN relay. */
+  botEmote(seat, id, targetSeat = null, bIn = null) {
+    const b = bIn || this.bots.get(seat);
+    const name = (b && b.name) || this.playerAt(seat).name;
+    const em = EMOTES.find((e) => e.id === id) || { emoji: '☺', label: String(id) };
+    const tg = targetSeat != null ? Number(targetSeat) : null;
+    const tgt = tg != null ? this.playerAt(tg) : null;
+    this.sendEmote(seat, id, tg);
+    this.hud.chatLine('emote', name, `${em.emoji} ${em.label}${tgt ? ' → ' + tgt.name : ''}`);
+    if (EMOTE_VOICE[id]) this.sayVoice(seat, EMOTE_VOICE[id]);
+    if (this.isLanHost) this.lanBroadcast({ t: 'emote', seat, id, target: tg });
   }
 
   botChatReply() {
@@ -962,26 +1196,68 @@ export class TableSession {
       const s = (this.state.seats || [])[seat];
       if (s && !s.out && !s.folded) seats.push(seat);
     }
-    if (!seats.length || this.rng() > 0.5) return;
-    const seat = seats[Math.floor(this.rng() * seats.length)];
+    if (!seats.length || this.rngSocial() > 0.5) return;
+    const seat = seats[Math.floor(this.rngSocial() * seats.length)];
     setTimeout(() => {
       if (this.closed) return;
       const b = this.bots.get(seat);
       if (!b || !b.bot || typeof b.bot.chatLine !== 'function') return;
-      let line = null;
-      try { line = b.bot.chatLine(this.rng() < 0.5 ? 'goodhand' : 'idle'); } catch (e) { line = null; }
-      if (line) { this.hud.chatLine('other', b.name, line); this.nowait('say', seat, line, 4); if (this.isLanHost) this.lanBroadcast({ t: 'chat', seat, name: b.name, text: line }); }
-    }, 1400 + Math.floor(this.rng() * 1800));
+      const line = this.pickBotChatLine(seat, this.rngSocial() < 0.5 ? 'goodhand' : 'idle');
+      if (line) {
+        this.hud.chatLine('other', b.name, line);
+        this.nowait('say', seat, line, 4);
+        if (this.isLanHost) this.lanBroadcast({ t: 'chat', seat, name: b.name, text: line });
+      }
+    }, 1400 + Math.floor(this.rngSocial() * 1800));
   }
 
-  maybeBotChat(seat, p) {
+  /** QA issue 3a: per-hand, per-seat reaction memory for bots (chat lines + emotes never repeat in one hand). */
+  botReactUsed(seat) {
+    if (!this.reactUsed) this.reactUsed = new Map();
+    let u = this.reactUsed.get(seat);
+    if (!u) { u = new Set(); this.reactUsed.set(seat, u); }
+    return u;
+  }
+
+  /**
+   * REVIEW (Astra #4): draw a reaction that is new for this seat BOTH this hand and in the last 5 hands.
+   * Uses the shared drawUnique() (window = REACT_MEMORY_HANDS); optional accept(v) filters candidates.
+   */
+  drawReaction(seat, draw, prefix, attempts, accept = null) {
+    const recent = this.reactHist.get(seat) || null;
+    return drawUnique(draw, this.botReactUsed(seat), prefix, attempts, {
+      recent, handNo: this.handNo, window: REACT_MEMORY_HANDS, accept,
+    });
+  }
+
+  /** Record an accepted reaction in the per-hand set and the 5-hand memory. */
+  noteReaction(seat, key) {
+    if (!key) return;
+    this.botReactUsed(seat).add(key);
+    let m = this.reactHist.get(seat);
+    if (!m) { m = new Map(); this.reactHist.set(seat, m); }
+    m.set(key, this.handNo);
+    if (m.size > 80) for (const [k, h] of m) if (this.handNo - h > 25) m.delete(k);
+  }
+
+  /** Draw a chat line the bot has not used yet (this hand / last 5 hands); null = it stays quiet. */
+  pickBotChatLine(seat, kind) {
+    const b = this.bots.get(seat);
+    if (!b || !b.bot || typeof b.bot.chatLine !== 'function') return null;
+    const d = this.drawReaction(seat, () => b.bot.chatLine(kind), 'chat:', 8);
+    if (d) this.noteReaction(seat, d.key);
+    return d ? d.value : null;
+  }
+
+  maybeBotChat(seat, p, info = {}) {
     const b = this.bots.get(seat);
     if (!b || !b.bot) return;
-    const r = this.rng();
+    // NOTE (QA issue 3a / REVIEW #4): the only inputs here are public — the bot's own 'acted' event
+    // (action/amount/allIn), its persona and the SOCIAL rng stream (never rngBot/rngPace, never hole cards).
+    const r = this.rngSocial();
     if (r < 0.12 && typeof b.bot.chatLine === 'function') {
-      const kind = p.action === 'raise' ? 'raise' : (this.rng() < 0.35 ? 'goodhand' : 'idle');
-      let line = null;
-      try { line = b.bot.chatLine(kind); } catch (e) { line = null; }
+      const kind = (info.isOpenBet || p.action === 'raise' || p.action === 'bet') ? 'raise' : (this.rngSocial() < 0.35 ? 'goodhand' : 'idle');
+      const line = this.pickBotChatLine(seat, kind);
       if (line) {
         this.hud.chatLine('other', b.name, line);
         this.nowait('say', seat, line, 4);
@@ -990,16 +1266,78 @@ export class TableSession {
       }
     }
     if (r > 0.93 && typeof b.bot.emote === 'function') {
-      let id = null;
-      try { id = b.bot.emote(); } catch (e) { id = null; }
-      if (id) {
-        const em = EMOTES.find((e) => e.id === id);
-        this.nowait('emote', seat, id);
-        if (em) this.hud.chatLine('emote', b.name, `${em.emoji} ${em.label}`);
-        if (EMOTE_VOICE[id]) this.sayVoice(seat, EMOTE_VOICE[id]);
-        if (this.isLanHost) this.lanBroadcast({ t: 'emote', seat, id });
+      // in-hand reactions: no celebration emotes (ship it / party / laugh are only for the public hand end)
+      const d = this.drawReaction(seat, () => b.bot.emote(), 'emote:', 6, (id) => !CELEBRATE_EMOTES.has(id));
+      if (d) {
+        this.noteReaction(seat, d.key);
+        this.botEmote(seat, d.value, null, b);
       }
     }
+  }
+
+  /**
+   * REVIEW (Astra #4/#6): public hand-end reactions — celebration only AFTER the result is public.
+   *  • a bot winner may celebrate (ship it / party / laugh / good hand);
+   *  • another bot may applaud the winner (targeted) → the bot winner may answer with Thanks aimed at the applauder;
+   *  • a loser may say "good hand".
+   * All draws come from rngSocial + the 5-hand reaction memory.
+   */
+  botHandEndSocial(p, winSeats = []) {
+    try {
+      const ws = new Set((winSeats || []).map(Number));
+      const winnerSeat = ws.size === 1 ? Array.from(ws)[0] : -1;
+      const winnerBot = winnerSeat > 0 ? this.bots.get(winnerSeat) : null;
+      if (winnerBot && winnerBot.bot && typeof winnerBot.bot.emote === 'function' && this.rngSocial() < 0.5) {
+        const d = this.drawReaction(winnerSeat, () => winnerBot.bot.emote(), 'emote:', 6, (id) => CELEBRATE_EMOTES.has(id) || id === 'goodhand');
+        if (d) { this.noteReaction(winnerSeat, d.key); this.botEmote(winnerSeat, d.value, null, winnerBot); }
+      }
+      const others = [];
+      for (const [seat, b] of this.bots.entries()) if (!ws.has(seat) && b && b.bot) others.push(seat);
+      if (others.length && this.rngSocial() < 0.5) {
+        const app = others[Math.floor(this.rngSocial() * others.length)];
+        const d = this.drawReaction(app, () => 'applaud', 'emote:', 1);
+        if (d) {
+          this.noteReaction(app, d.key);
+          this.botEmote(app, 'applaud', winnerBot ? winnerSeat : null, this.bots.get(app));
+          if (winnerBot && winnerBot.bot && this.rngSocial() < 0.7) {
+            const t = this.drawReaction(winnerSeat, () => 'thanks', 'emote:', 1);
+            if (t) {
+              this.noteReaction(winnerSeat, t.key);
+              // REVIEW (Claude B11): the applause' honour gesture ends at ~2.0–2.4 s → the Thanks starts at ~2.2 s on
+              // the WORLD clock (2.2 s / world speed). It is only scheduled when it fits before the next deal; it is
+              // bound to this hand (epoch) and cancelled the moment the next hand starts.
+              const ws = this.worldSpeed();
+              const at = Math.round(2200 / ws);
+              const tail = Math.round(1000 / ws);
+              const gap = this.pace(3200);
+              if (at + tail <= gap) {
+                const epoch = this.reactEpoch; const handNo = this.handNo;
+                const timer = setTimeout(() => {
+                  const i = this.socialTimers.indexOf(timer); if (i >= 0) this.socialTimers.splice(i, 1);
+                  if (this.closed || this.reactEpoch !== epoch || this.handNo !== handNo) return;   // next hand already started → drop
+                  const wb = this.bots.get(winnerSeat);
+                  if (wb && wb.bot) this.botEmote(winnerSeat, 'thanks', app, wb);
+                }, at);
+                this.socialTimers.push(timer);
+              }
+              // else: the gap before the next hand is shorter than the gesture (turbo) → nothing is scheduled
+            }
+          }
+        }
+      }
+      if (others.length && this.rngSocial() < 0.25) {
+        const s = others[Math.floor(this.rngSocial() * others.length)];
+        const b = this.bots.get(s);
+        if (b && b.bot && typeof b.bot.chatLine === 'function') {
+          const line = this.pickBotChatLine(s, 'goodhand');
+          if (line) {
+            this.hud.chatLine('other', b.name, line);
+            this.nowait('say', s, line, 4);
+            if (this.isLanHost) this.lanBroadcast({ t: 'chat', seat: s, name: b.name, text: line });
+          }
+        }
+      }
+    } catch (e) { this.err('botHandEndSocial', e); }
   }
 
   // ── add chips (cash) ─────────────────────────────────────────────────────
@@ -1208,10 +1546,14 @@ export class TableSession {
       const id = String(data.id || '');
       const em = EMOTES.find((e) => e.id === id);
       if (!em) return;
-      this.nowait('emote', seat, id);
-      this.hud.chatLine('emote', c.name, `${em.emoji} ${em.label}`);
+      // REVIEW (Astra #6): relay the optional recipient (a seat at this table, never the sender's own seat)
+      const tg = Number.isFinite(Number(data.target)) && data.target !== null ? Number(data.target) : null;
+      const tgt = (tg != null && tg !== seat && tg >= 0 && tg < this.maxSeats) ? tg : null;
+      const tgtP = tgt != null ? this.playerAt(tgt) : null;
+      this.nowait('emote', seat, id, tgt);
+      this.hud.chatLine('emote', c.name, `${em.emoji} ${em.label}${tgtP ? ' → ' + tgtP.name : ''}`);
       if (EMOTE_VOICE[id]) this.sayVoice(seat, EMOTE_VOICE[id]);
-      this.lanBroadcast({ t: 'emote', seat, id });
+      this.lanBroadcast({ t: 'emote', seat, id, target: tgt });
       return;
     }
     if (data.t === 'hello') {
@@ -1291,7 +1633,7 @@ export class TableSession {
       if (this.clientBySeat.has(i) || this.bots.has(i)) continue;
       const s = data.seats ? data.seats[i] : null;
       if (s && s.empty !== true && s.status !== 'out' && !s.out) continue;
-      const idx = Math.floor(this.rng() * BOTS.length);
+      const idx = Math.floor(this.rngPace() * BOTS.length);
       const persona = BOTS[idx] || {};
       const nm = String(persona.name || 'Player') + (added ? ' ' + (added + 1) : '');
       let bot = null;
@@ -1404,7 +1746,7 @@ export class TableSession {
   }
   nextOutsiderName() {
     const list = this.outsiderNames();
-    const idx = Math.floor(((this._outIdx = (this._outIdx == null ? Math.floor(this.rng() * list.length) : this._outIdx + 1)) % list.length));
+    const idx = Math.floor(((this._outIdx = (this._outIdx == null ? Math.floor(this.rngPace() * list.length) : this._outIdx + 1)) % list.length));
     return list[idx].name;
   }
 
@@ -1423,7 +1765,7 @@ export class TableSession {
       if (!busted) continue;
       const nm = this.nextOutsiderName();
       const bots = (ENG && ENG.BOTS) || [];
-      const persona = bots[Math.floor(this.rng() * bots.length)] || {};
+      const persona = bots[Math.floor(this.rngPace() * bots.length)] || {};
       let bot = null;
       try { if (ENG && ENG.Bot) bot = new ENG.Bot(persona, nm); } catch (e) { log('Bot ctor: ' + (e && e.message)); }
       const ok = this.replaceSeat(i, { name: nm, stack: this.startStack, avatar: persona.avatar ? normalizeAvatar(persona.avatar) : null, flag: persona.flag || 'gb' });
@@ -1565,6 +1907,13 @@ export class TableSession {
   async leave(reason = 'left') {
     if (this.closed) return;
     this.closed = true;
+    // REVIEW: invalidate anything the world still has in flight for THIS table at once (bump its hand token, wipe
+    // bet stacks/board/labels) before the teardown — a late tween of the old table can then never land in the next one.
+    try {
+      if (store.worldAvailable && store.world && typeof store.world.clearHand === 'function') store.world.clearHand();
+    } catch (e) { /* ignore */ }
+    this.cancelSocialTimers();
+    this.pendingEmotes.length = 0;
     clearTimeout(this.nextHandTimer);
     clearTimeout(this.heroAutoTimer);
     clearTimeout(this.remoteTimer);
@@ -1737,7 +2086,7 @@ export class TableSession {
         for (let i = 1; i < this.maxSeats; i++) {
           const s = st.seats[i];
           if (s && !s.out && s.status !== 'out' && (Number(s.stack) || 0) > 0) continue;
-          const persona = bots[Math.floor(this.rng() * bots.length)] || {};
+          const persona = bots[Math.floor(this.rngPace() * bots.length)] || {};
           const nm = String(persona.name || 'Player') + (added ? ' ' + (added + 1) : '');
           let bot = null;
           try { if (ENG && ENG.Bot) bot = new ENG.Bot(persona, nm); } catch (e) { /* ignore */ }
@@ -1999,7 +2348,10 @@ export async function startTableSession(cfg) {
     kind, variant, maxSeats, room, tableName, variantName, stakesLabel,
     blinds, ante, hph, roomLabel: room.charAt(0).toUpperCase() + room.slice(1),
     table, botMap, seatFlags, seatNames, sng, mtt, sngEntry, mttEntry, startStack, buyIn,
-    uiRng: mulberry32(seed + 777), mttRemaining, single, botSkill, lanHost, seatVoices,
+    // REVIEW (Astra #4): independent streams for bot strategy, pacing and social reactions (seeded from the session seed)
+    seed: seed,
+    rngBot: mulberry32(((seed ^ 0xb07b07) >>> 0)), rngPace: mulberry32(((seed ^ 0x9ace01) >>> 0)), rngSocial: mulberry32(((seed ^ 0x50c1a1) >>> 0)),
+    mttRemaining, single, botSkill, lanHost, seatVoices,
   });
   store.session = session;
   session.start();

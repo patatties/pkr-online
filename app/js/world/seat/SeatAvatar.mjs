@@ -75,7 +75,7 @@ export async function loadSeatModel(id, source = Object.hasOwn(models,id) ? mode
       const cycle = mixer.clipAction(clips.get('Idle')).play();
       phase = ((phase % 1) + 1) % 1;
       cycle.time = phase * clips.get('Idle').duration;
-      let active = null, remaining = 0, disposed = false;
+      let active = null, remaining = 0, disposed = false, idleW = 1;
       let t = 0, next = 0.9 + phase*3.1, smile = 0, targetSmile = 0;
       const setShape = (key, weight) => {
         for (const face of faces) {
@@ -90,11 +90,11 @@ export async function loadSeatModel(id, source = Object.hasOwn(models,id) ? mode
           remaining -= dt;
           const elapsed = active.getClip().duration - remaining;
           const weight = Math.max(0, Math.min(1, elapsed / 0.11, remaining / 0.15));
-          cycle.setEffectiveWeight(1 - weight);
-          active.setEffectiveWeight(weight);
+          cycle.setEffectiveWeight((1 - weight) * idleW);
+          active.setEffectiveWeight(weight * idleW);   // standing (idleW 0) also silences Check/Glance (no seated flash)
           if (remaining <= 0) {
             active.stop();
-            cycle.setEffectiveWeight(1);
+            cycle.setEffectiveWeight(idleW);
             active = null;
           }
         }
@@ -117,7 +117,7 @@ export async function loadSeatModel(id, source = Object.hasOwn(models,id) ? mode
         modelId: id, root, head, bones, update,
         /** Call only from an explicit cosmetic input or an already public action. No queue. */
         play(name) {
-          if (disposed || active || (name !== 'Check' && name !== 'Glance')) return false;
+          if (disposed || active || idleW <= 0 || (name !== 'Check' && name !== 'Glance')) return false;
           active = mixer.clipAction(clips.get(name)).reset().setLoop(LoopOnce,1);
           active.clampWhenFinished = true;
           remaining = active.getClip().duration;
@@ -125,6 +125,8 @@ export async function loadSeatModel(id, source = Object.hasOwn(models,id) ? mode
           return true;
         },
         setSmile(value) { if (Number.isFinite(value)) targetSmile = Math.max(0,Math.min(1,value)); },
+        /** base Idle clip weight: 0 freezes the seated Idle so an external additive pose (standing) owns the skeleton. */
+        setIdleWeight(w) { idleW = Math.max(0, Math.min(1, Number(w) || 0)); if (!active) cycle.setEffectiveWeight(idleW); },
         eyePosition(out = new Vector3()) {
           const left = bones.get('Bip01_LEye'), right = bones.get('Bip01_REye');
           if (!left || !right) return head.getWorldPosition(out);

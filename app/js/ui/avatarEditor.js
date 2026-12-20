@@ -207,6 +207,7 @@ function pickVoice(id) {
   pushHistory();
   st.working.voice = nid;
   applyChange();
+  present('voice');
 }
 
 function trickGlyph(id) {
@@ -271,6 +272,7 @@ function pickTrick(id) {
   pushHistory();
   st.working.trick = nid;
   applyChange();
+  present('trick', nid);
 }
 
 function pickRoom(id) {
@@ -390,6 +392,7 @@ function pickModel(id) {
   // items not allowed for the new model fall back per catalog (e.g. Bald → Wavy bob for Nora)
   sanitizeWorking();
   applyChange();
+  present('hair');
 }
 
 function pickItem(itemId) {
@@ -404,6 +407,7 @@ function pickItem(itemId) {
   setSlot(it.slot, next);
   sanitizeWorking();
   applyChange();
+  present(it.slot === 'hair' ? 'hair' : it.slot === 'glasses' ? 'face' : 'hair');
 }
 
 function pickColor(setName, colorId) {
@@ -423,6 +427,7 @@ function pickColor(setName, colorId) {
   st.working.slots[slot].color = colorId;
   sanitizeWorking();
   applyChange();
+  present(slot === 'hair' ? 'hair' : slot === 'glasses' ? 'face' : 'top');
 }
 
 function pushHistory() {
@@ -523,6 +528,21 @@ function mountBackdrop() {
 }
 
 // ── changes ──────────────────────────────────────────────────────────────────
+// Store presentation hooks (brief editie 2 §04): after a successful selection the standing avatar reacts in 3D
+// (turn to the light, smooth the lapel, present the voice/trick…). Debounced 0.10 s so rapid clicking only
+// presents the last selection; the world ignores it outside the wardrobe and manual drag keeps priority.
+let _presentTimer = 0, _presentArgs = null;
+function present(kind, detail) {
+  _presentArgs = [kind, detail];
+  clearTimeout(_presentTimer);
+  _presentTimer = setTimeout(() => {
+    const w = store.world;
+    if (w && store.worldAvailable && typeof w.presentLook === 'function' && _presentArgs) {
+      try { w.presentLook(_presentArgs[0], _presentArgs[1]); } catch (e) { /* optional */ }
+    }
+  }, 100);
+}
+
 function applyChange() {
   renderAll();
   applyLive();

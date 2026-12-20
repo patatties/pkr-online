@@ -888,23 +888,6 @@ function buildWardrobe(opts) {
   for (const [bx, bz] of [[-0.55, -0.18], [0.55, -0.18], [-0.55, 0.18], [0.55, 0.18]]) box(bench, oakD, 0.07, 0.38, 0.07, bx, 0.19, bz);
   box(bench, std('#2f6fd6', 0.9), 0.4, 0.1, 0.32, -0.25, 0.62, 0.02, 0, 0.2, 0);
   addBlob(root, blob, 1.5, 0.9, -1.7, 1.35, 0.014);
-  // centre stool: the seated character-avatar rig sits on this in the wardrobe editor (seat top y = 0.56)
-  {
-    const st = new THREE.Group(); root.add(st);
-    const leather = std('#7a2a36', 0.82); const leatherD = std('#5c1e28', 0.86);
-    const add = (m, x, y, z) => { m.position.set(x, y, z); m.castShadow = true; m.receiveShadow = true; st.add(m); return m; };
-    const seat = add(new THREE.Mesh(new THREE.CylinderGeometry(0.255, 0.24, 0.085, 28), leather), 0, 0.5175, 0);
-    add(new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.25, 0.022, 28), oakD), 0, 0.465, 0);
-    const piping = add(new THREE.Mesh(new THREE.TorusGeometry(0.248, 0.011, 6, 34), chrome), 0, 0.484, 0); piping.rotation.x = Math.PI / 2;
-    for (let k = 0; k < 4; k++) {
-      const a2 = Math.PI / 4 + k * Math.PI / 2, cx = Math.cos(a2), cz = Math.sin(a2);
-      const leg = add(new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.016, 0.47, 10), oak), cx * 0.195, 0.235, cz * 0.195);
-      leg.rotation.z = -cx * 0.20; leg.rotation.x = cz * 0.20;
-      add(new THREE.Mesh(new THREE.SphereGeometry(0.026, 10, 8), chrome), cx * 0.242, 0.03, cz * 0.242);
-    }
-    const ring = add(new THREE.Mesh(new THREE.TorusGeometry(0.175, 0.012, 6, 30), chrome), 0, 0.235, 0); ring.rotation.x = Math.PI / 2;
-    addBlob(root, blob, 1.0, 1.0, 0, 0, 0.014);
-  }
   const rug = new THREE.Mesh(cg('wrug', () => new THREE.PlaneGeometry(1, 1)), new THREE.MeshStandardMaterial({ map: makeTex(rugTexture('plain')), roughness: 0.96 }));
   rug.rotation.x = -Math.PI / 2; rug.scale.set(3.4, 2.2, 1); rug.position.set(0.1, 0.01, 0.35); rug.receiveShadow = true; root.add(rug);
   picture(root, 'poker', 0.7, 0.9, -2.9, 1.85, D / 2 - 0.12, Math.PI, oakD, '#f3ead8');

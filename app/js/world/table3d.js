@@ -13,6 +13,9 @@ export const TABLE = {
   boardZ: -0.29,
   boardSpacing: 0.216,
   pot: { x: 0, z: 0.18 },
+  // pot amount plaque: lies flat on the felt between the pot chips and the hero's hole cards.
+  // Being coplanar with the felt it can never cover a board card from any camera angle (QA issue 2b).
+  potLabelZ: 0.348, potLabelW: 0.50,
   heroCardZ: 0.60,
 };
 
@@ -23,7 +26,7 @@ const ROOM_STYLE = {
 };
 
 function seatEllipse(n) {
-  return n > 6 ? { a: 2.64, b: 1.62 } : { a: 2.38, b: 1.46 };
+  return n > 6 ? { a: 2.54, b: 1.56 } : { a: 2.28, b: 1.40 };
 }
 
 // Seat layout: hero (seat 0) sits bottom-centre, the DEALER sits top-centre on the far long side,
@@ -45,6 +48,19 @@ export function seatPos(i, n) {
   const { a, b } = seatEllipse(n);
   const th = seatAngle(i, n);
   return { x: a * Math.sin(th), z: b * Math.cos(th), th };
+}
+// nearest point on the felt edge to seat i (pulled `inset` metres toward the table centre): the spot where a
+// player's chips sit on the felt within arm's reach (corner seats sit beside the oval, so the radial line is not the shortest way)
+export function feltSpotFor(i, n, inset = 0.06) {
+  const p = seatPos(i, n), th = seatAngle(i, n);
+  let bx = 0, bz = 0, bd = 1e9;
+  for (let k = -14; k <= 14; k++) {
+    const ph = th + k * 0.045; const ex = TABLE.aFelt * Math.sin(ph), ez = TABLE.bFelt * Math.cos(ph);
+    const d = Math.hypot(ex - p.x, ez - p.z);
+    if (d < bd) { bd = d; bx = ex; bz = ez; }
+  }
+  const ux = (bx - p.x) / (bd || 1), uz = (bz - p.z) / (bd || 1);
+  return { x: bx - ux * inset, z: bz - uz * inset, dist: bd + inset };
 }
 export function seatFacing(i, n) {
   const p = seatPos(i, n);
@@ -467,12 +483,19 @@ export class Table3D {
     }
   }
   _buildPotLabel() {
+    // Flat "Pot $X" plaque printed on the felt (was a floating billboard sprite that covered board cards
+    // in low oblique camera shots). Rounded pill drawn on the canvas, laid flat just above the felt cloth.
     const c = document.createElement('canvas'); c.width = 360; c.height = 100;
-    const o = this._makeSprite(c, 0.72, 0.20);
-    o.sprite.position.set(TABLE.pot.x, TABLE.feltY + 0.15, TABLE.pot.z);
-    o.sprite.visible = false; o.sprite.renderOrder = 11;
-    this.ui.add(o.sprite);
-    this.potLabel = o;
+    const tex = makeTex(c); tex.anisotropy = 8;
+    const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, toneMapped: false });
+    const w = TABLE.potLabelW, h = w * (c.height / c.width);
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
+    mesh.rotation.x = -Math.PI / 2;
+    mesh.position.set(TABLE.pot.x, TABLE.feltY + 0.0045, TABLE.potLabelZ);
+    mesh.visible = false; mesh.renderOrder = 11;
+    mesh.name = 'pot-label';
+    this.ui.add(mesh);
+    this.potLabel = { sprite: mesh, tex, canvas: c, ctx: c.getContext('2d'), mat, worldW: w, worldH: h };
   }
   _buildHoverLabels() {
     // hidden helper: gives sprites a slight float anchor
@@ -499,9 +522,10 @@ export class Table3D {
 
   // -------------------------------------------------------------- layout -----
   betPos(i) {
-    if (i === 0) return { x: 0.52, z: 0.44 };
-    const n = this.seatCount, th = seatAngle(i, n);
-    return { x: 0.6 * TABLE.aFelt * Math.sin(th), z: 0.6 * TABLE.bFelt * Math.cos(th) };
+    // bet spots sit inside the arm's reach of the seated players (the hand really pushes the chips there)
+    if (i === 0) return { x: 0.27, z: 0.55 };
+    const sp = feltSpotFor(i, this.seatCount, 0.15);
+    return { x: sp.x, z: sp.z };
   }
   // resting place for a hole card (k of count), plus yaw
   holeCardPos(i, k, count, isHero) {
@@ -543,7 +567,7 @@ export class Table3D {
   dispose() {
     for (const p of this.plates) { if (p.tex) p.tex.dispose(); if (p.sprite.material) p.sprite.material.dispose(); }
     for (const b of this.betLabels) { if (b.tex) b.tex.dispose(); if (b.sprite.material) b.sprite.material.dispose(); }
-    if (this.potLabel) { this.potLabel.tex.dispose(); this.potLabel.sprite.material.dispose(); }
+    if (this.potLabel) { this.potLabel.tex.dispose(); this.potLabel.sprite.material.dispose(); if (this.potLabel.sprite.geometry) this.potLabel.sprite.geometry.dispose(); }
     if (this.felt && this.felt.material.map) this.felt.material.map.dispose();
     if (this.button && this.button.material[1].map) this.button.material[1].map.dispose();
   }

@@ -808,6 +808,10 @@ export function cardBackTexture() {
 
 // chip colour styles: base, edge-stripe accent, text
 const CHIP_STYLE = {
+  0.25: { base: '#4f8f8a', accent: '#f1eee4', text: '#ffffff' },
+  0.10: { base: '#d9822b', accent: '#f7f2e6', text: '#1d1d1f' },
+  0.05: { base: '#e3d9c6', accent: '#3a5f8f', text: '#1d1d1f' },
+  0.01: { base: '#8f9aa8', accent: '#f1eee4', text: '#1d1d1f' },
   1:    { base: '#f1eee4', accent: '#c9302c', text: '#1d1d1f' },
   5:    { base: '#c9302c', accent: '#f1eee4', text: '#ffffff' },
   25:   { base: '#2f8d5b', accent: '#f1eee4', text: '#ffffff' },
@@ -845,7 +849,7 @@ export function chipFaceTexture(denom) {
   ctx.beginPath(); ctx.arc(64, 64, 34, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
   // denomination + micro text
   ctx.fillStyle = st.text; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  const label = denom >= 1000 ? '1K' : String(denom);
+  const label = denom >= 1000 ? '1K' : (denom > 0 && denom < 1 ? (denom < 0.02 ? '1c' : String(Math.round(denom * 100))) : String(denom));
   ctx.font = `800 ${label.length > 2 ? 30 : 36}px "Segoe UI", Arial, sans-serif`;
   ctx.fillText(label, 64, 64);
   ctx.font = '700 8px "Segoe UI", Arial, sans-serif';

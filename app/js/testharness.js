@@ -1,7 +1,7 @@
 // PKR — test-mode driver. Snapshots + restores the player's real state files around a run,
 // records window errors, captures screenshots and writes logs/report-<script>.json.
 import { store, createProfile, saveProfile, log, normalizeAvatar } from './store.js';
-import { $, $$, delay, nextFrame } from './ui/widgets.js';
+import { $, $$, delay, nextFrame, cardText } from './ui/widgets.js';
 import { mulberry32, lobby as lobbyData, findCashTable, findSnG, findMtt } from './ui/lobbyData.js';
 
 const SNAP_FILES = ['saves/profile.json', 'config/settings.json', 'saves/handhistory.jsonl'];
@@ -1181,7 +1181,12 @@ async function runChecks(ctx) {
         const s = read();
         vals[key] = s.v;
         if (s.v < legal.minRaiseTo - 1e-6 || s.v > legal.maxRaiseTo + 1e-6) errors.push(`checks/presets: '${key}' preset ${s.v} outside legal ${legal.minRaiseTo}..${legal.maxRaiseTo}`);
-        if (!s.raise || !/raise to|all in/i.test(s.raise)) errors.push(`checks/presets: raise label not updated for '${key}' ("${s.raise}")`);
+        // REVIEW (Astra #9): the button says "Bet $X" when nobody has bet yet (curBet == 0), else "Raise to $X"
+        const curBetNow = Number((sess.state || {}).currentBet) || 0;
+        const wantBet = curBetNow <= 0;
+        if (!s.raise || !(/all in/i.test(s.raise) || (wantBet ? /^bet /i.test(s.raise) : /^raise to /i.test(s.raise)))) {
+          errors.push(`checks/presets: raise label "${s.raise}" wrong for the '${key}' preset (curBet ${curBetNow} → expected ${wantBet ? 'Bet' : 'Raise to'})`);
+        }
       }
       if (vals.min != null && vals.half != null && vals.half < vals.min - 1e-6) errors.push('checks/presets: half-pot below min');
       if (vals.half != null && vals.pot != null && vals.pot < vals.half - 1e-6) errors.push('checks/presets: pot below half-pot');
@@ -1209,6 +1214,60 @@ async function runChecks(ctx) {
       presetDone = true;
     }
     if (!presetDone) errors.push('checks/presets: no hero turn with a legal raise within the budget');
+
+    // D2b. pot buttons: exact maths with a live bet facing the hero + naked-pot case, and the Bet / Raise-to label
+    //      (REVIEW Astra #5/#9). Fixtures drive the real HUD code path (showAction → halfPotRaise/potRaise/updateRaise).
+    try {
+      const hud = sess.hud;
+      const fixture = (legalF, stateF, sliderTo) => {
+        hud.showAction(Object.assign({ canFold: true, canCheck: false, canCall: true, callAmount: 0.1, canRaise: true, minRaiseTo: 0.2, maxRaiseTo: 10, raiseUnit: 0.05 }, legalF), stateF);
+        const sl = document.getElementById('act-slider'); const rb = document.getElementById('act-raise');
+        if (!sl || !rb) return { missing: true };
+        if (sliderTo != null) { sl.value = String(sliderTo); sl.dispatchEvent(new Event('input', { bubbles: true })); }
+        // the button appends a hotkey hint (<small>R</small>) — the label is the text outside that element
+        let label = '';
+        try { label = Array.from(rb.childNodes).filter((n) => n.nodeType === 3).map((n) => n.textContent).join('').trim(); } catch (e) { label = ''; }
+        if (!label) label = (rb.textContent || '').replace(/\s*[FCR]$/, '').trim();
+        return { half: wr2(hud.halfPotRaise()), pot: wr2(hud.potRaise()), label, slider: Number(sl.value) };
+      };
+      // facing a $0.10 bet with $0.50 in the pot: call $0.10 → ½ Pot = $0.40, Pot = $0.70
+      const facing = fixture({}, { currentBet: 0.10, pot: 0.50 });
+      // nobody has bet, $0.50 in the pot: ½ Pot = $0.25, Pot = $0.50 → the button says "Bet $…"
+      const naked = fixture({ canCheck: true, canCall: false, callAmount: 0, minRaiseTo: 0.10 }, { currentBet: 0, pot: 0.50 }, 0.25);
+      res.potButtons = { facing, naked };
+      if (facing.missing || naked.missing) errors.push('checks/potbuttons: action panel controls missing');
+      else {
+        if (Math.abs(facing.half - 0.40) > 1e-9) errors.push(`checks/potbuttons: ½ Pot facing a $0.10 bet in a $0.50 pot = $${facing.half.toFixed(2)}, expected $0.40`);
+        if (Math.abs(facing.pot - 0.70) > 1e-9) errors.push(`checks/potbuttons: Pot facing a $0.10 bet in a $0.50 pot = $${facing.pot.toFixed(2)}, expected $0.70`);
+        if (!/^raise to \$0\.20$/i.test(facing.label)) errors.push(`checks/potbuttons: facing a bet the button should say "Raise to $0.20", got "${facing.label}"`);
+        if (Math.abs(naked.half - 0.25) > 1e-9) errors.push(`checks/potbuttons: ½ Pot with an unopened $0.50 pot = $${naked.half.toFixed(2)}, expected $0.25`);
+        if (Math.abs(naked.pot - 0.50) > 1e-9) errors.push(`checks/potbuttons: Pot with an unopened $0.50 pot = $${naked.pot.toFixed(2)}, expected $0.50`);
+        if (!/^bet \$0\.25$/i.test(naked.label)) errors.push(`checks/potbuttons: unopened pot the button should say "Bet $0.25", got "${naked.label}"`);
+      }
+      hud.showBetween({ sitOut: false });
+    } catch (e) { errors.push('checks/potbuttons: ' + ((e && e.message) || e)); }
+
+    // D2c. action-log wording: an opening bet is "bets $X", a raise over a bet is "raises to $X" (REVIEW Astra #9)
+    try {
+      const lines = [];
+      const origChat = sess.hud.chatLine.bind(sess.hud);
+      sess.hud.chatLine = (kind, who, text) => { if (kind === 'act') lines.push(String(text)); return origChat(kind, who, text); };
+      const hhBefore = sess.handHistory.length;
+      const S = { name: 'Wording Probe' };
+      sess.chatActed({ seat: 3, action: 'raise', toAmount: 0.30, amount: 0.30, allIn: false }, S, { seat: 3, currentBet: 0, pot: 0.15, street: 'flop' });
+      sess.chatActed({ seat: 3, action: 'raise', toAmount: 0.60, amount: 0.30, allIn: false }, S, { seat: 3, currentBet: 0.30, pot: 0.45, street: 'flop' });
+      sess.chatActed({ seat: 3, action: 'call', toAmount: 0.60, amount: 0.30, allIn: false }, S, { seat: 3, currentBet: 0.60, pot: 0.75, street: 'flop' });
+      sess.chatActed({ seat: 3, action: 'raise', toAmount: 5.00, amount: 4.70, allIn: true }, S, { seat: 3, currentBet: 0, pot: 4.00, street: 'river' });
+      sess.hud.chatLine = origChat;
+      const hh = sess.handHistory.slice(hhBefore);
+      sess.handHistory.length = hhBefore;
+      res.wording = { chat: lines, handHistory: hh };
+      if (lines[0] !== 'bets $0.30') errors.push(`checks/wording: opening bet logged as "${lines[0]}", expected "bets $0.30"`);
+      if (lines[1] !== 'raises to $0.60') errors.push(`checks/wording: raise over a bet logged as "${lines[1]}", expected "raises to $0.60"`);
+      if (lines[2] !== 'calls $0.30') errors.push(`checks/wording: call logged as "${lines[2]}", expected "calls $0.30"`);
+      if (lines[3] !== 'bets $5.00 and is all in') errors.push(`checks/wording: all-in open bet logged as "${lines[3]}"`);
+      if (hh.length !== 4 || !hh[0].includes('bets $0.30') || !hh[1].includes('raises to $0.60') || !hh[3].includes('all in')) errors.push('checks/wording: hand history text differs from the chat log: ' + JSON.stringify(hh));
+    } catch (e) { errors.push('checks/wording: ' + ((e && e.message) || e)); }
 
     // D3. Sit out / I'm back
     await between();
@@ -1629,6 +1688,7 @@ async function runLanHost(ctx) {
   while (Date.now() - t1 < 170000) {
     const s = app.getState().session;
     if (!s || s.closed) break;
+    handleBustModal();   // host hero broke → "Out of chips / low stack" modal → click "Add $X" (tracked top-up)
     if (s.heroTurn && !shotHand) {
       await shot('lan-host-hand', 60);
       shotHand = 1;
@@ -1648,6 +1708,17 @@ async function runLanHost(ctx) {
   out.headerSub = ((document.getElementById('hud-sub') || {}).textContent || '').trim();
   out.remoteWaiting = d1.remoteWaiting;
   out.lanDropped = d1.lanDropped;
+  // debug when a hand stalls: where is the session?
+  try {
+    out.dbg = {
+      handNo: sess.handNo, pumping: !!sess.pumping, queue: (sess.q || []).slice(0, 6).map((e) => e.type),
+      waitingHero: !!sess.waitingHero, actorsTurn: sess.actorsTurn, street: sess.state && sess.state.street,
+      remoteWait: sess.remoteWait ? sess.remoteWait.seat : null, closed: !!sess.closed,
+      qErrors: (sess.qErrors || []).slice(0, 5), pendingEmotes: (sess.pendingEmotes || []).length,
+      socialTimers: (sess.socialTimers || []).length, actionPhase: sess.actionPhase, turnNo: sess.turnNo || null,
+      qLen: (sess.q || []).length,
+    };
+  } catch (e) { out.dbg = { error: String(e && e.message) }; }
   if (out.handsPlayed < 3) errors.push('lanhost: only ' + out.handsPlayed + ' hands played');
   if (!/LAN/.test(out.headerTitle)) errors.push('lanhost: header missing LAN marker (' + out.headerTitle + ')');
   if (out.bots < 1) errors.push('lanhost: fill-bots produced no bots');
@@ -1750,7 +1821,15 @@ async function runLanJoin(ctx) {
     if (s.handNo >= 3 && s.banner && s.banner.hands && s.banner.hands.length > 0) break;
     await delay(90);
   }
-  const d1 = app.getState().session || {};
+  const d1 = app.getState().session || g;   // keep the guest session ref: after the host leaves it is closed, not gone
+  try {
+    out.dbg = {
+      closed: !!g.closed, handNo: g.handNo, pumping: !!g.pumping, qLen: (g.q || []).length,
+      queue: (g.q || []).slice(0, 6).map((e) => e.type), waitingHero: !!g.waitingHero, actorsTurn: g.actorsTurn,
+      street: g.streetGuess, qErrors: (g.qErrors || []).slice(0, 5), actionPhase: g.actionPhase || 0,
+      pendingEmotes: (g.pendingEmotes || []).length,
+    };
+  } catch (e) { out.dbg = { error: String(e && e.message) }; }
   out.handsPlayed = d1.handNo || 0;
   out.leaks = d1.leaks || 0;
   out.leakDetails = d1.leakDetails || [];
@@ -1761,7 +1840,8 @@ async function runLanJoin(ctx) {
   out.heroCardsSeen = (d1.heroCards || []).length;
   out.stack = (d1.stacks || [])[g.seat];
   if ((d1.leaks || 0) > 0) errors.push('lanjoin: leak guard tripped: ' + JSON.stringify((d1.leakDetails || []).slice(0, 3)));
-  if ((d1.handNo || 0) < 3) errors.push('lanjoin: only ' + (d1.handNo || 0) + ' hands seen');
+  if ((d1.handNo || 0) < 3 && !g.closed) errors.push('lanjoin: only ' + (d1.handNo || 0) + ' hands seen');
+  if ((d1.handNo || 0) < 3 && g.closed) { out.handsSeen = g.handNo || 0; if ((g.handNo || 0) < 3) errors.push('lanjoin: only ' + (g.handNo || 0) + ' hands seen (session closed by host)'); }
   if (!/LAN/.test(out.headerTitle)) errors.push('lanjoin: header missing LAN marker (' + out.headerTitle + ')');
   if (!out.viaDiscovery && out.discovered) out.note = 'discovered rows present during manual join';
   collectSessionErrors(g, errors);
@@ -1781,6 +1861,1159 @@ async function runLanJoin(ctx) {
   out.screenAfter = app.getState().screen;
   out.guestClosedModal = out.closedModal;
   if (!out.closedModal) errors.push('lanjoin: no closed/disconnect modal after the host ended the game');
+  return out;
+}
+
+// ═══════════════════════════ HAND RESET — QA issue 1 (stale board / bet labels) ═══════════════════════════
+// Regression for: previous-hand board + river bet labels still visible at the first decision of the next hand.
+// Plays >= 12 consecutive NLHE hands (turbo) with the dynamic camera alternating per hand and asserts, per hand:
+//   • right after handStart (before blinds): world board 0, boardMeshes 0, every bet empty, all bet-label sprites
+//     hidden, pot 0 — i.e. the previous hand is wiped BEFORE the new deal;
+//   • at the hero's first decision: board 0/0 and the visible bets/labels/pot equal the engine's current state
+//     (only the new blinds) — no $2.33 leftover from the previous river;
+//   • at the hero's flop/turn/river decisions: world.board / world.boardMeshes are 0→3→4→5;
+//   • total chips at the table (stacks + pot + street bets) stay constant across hands;
+//   • hand history still has the previous hand (banner line + board line in #hh-log) and the JSONL grows by 1/hand.
+// Phase B replays the same moment at normal speed with the dynamic camera off and captures before/after shots.
+function wr2(v) { return Math.round((Number(v) || 0) * 100) / 100; }
+
+function worldTableSnap() {
+  const w = store.world || {};
+  const tbl = w.table || null;
+  const betsArr = Array.isArray(w.bets) ? w.bets : [];
+  const bets = betsArr.map((b) => (b ? wr2(b.amount) : 0));
+  let labelsOn = 0, labelsOff = 0, visibleSeats = [];
+  try {
+    const bls = (tbl && tbl.betLabels) || [];
+    for (let i = 0; i < bls.length; i++) {
+      const sp = bls[i] && bls[i].sprite;
+      if (!sp) continue;
+      if (sp.visible) { labelsOn += 1; visibleSeats.push(i); } else labelsOff += 1;
+    }
+  } catch (e) { /* ignore */ }
+  let potLabel = null;
+  try { potLabel = !!(tbl && tbl.potLabel && tbl.potLabel.sprite && tbl.potLabel.sprite.visible); } catch (e) { /* ignore */ }
+  return {
+    board: Array.isArray(w.board) ? w.board.length : -1,
+    boardMeshes: Array.isArray(w.boardMeshes) ? w.boardMeshes.length : -1,
+    bets, betsActive: bets.filter((v) => v > 0).length, betSum: wr2(bets.reduce((a, b) => a + b, 0)),
+    labelsOn, labelsOff, visibleSeats, potLabel,
+    potAmount: wr2(w.potAmount),
+  };
+}
+
+function engineTableSnap(sess) {
+  let st = null;
+  try { st = sess.table.getState(); } catch (e) { st = null; }
+  if (!st || !st.seats) return { street: '', board: 0, pot: 0, bets: [], stacks: [], total: 0 };
+  const bets = st.seats.map((s) => (s ? wr2(s.bet) : 0));
+  const stacks = st.seats.map((s) => (s ? wr2(s.stack) : 0));
+  // the engine's `pot` already includes the current street bets (postBlind/collect add to pot), so the total
+  // chips in play = sum(stacks) + pot.
+  const total = wr2(stacks.reduce((a, b) => a + b, 0) + (Number(st.pot) || 0));
+  return { street: st.street || '', board: Array.isArray(st.board) ? st.board.length : 0, pot: wr2(st.pot), bets, stacks, total };
+}
+
+function sameArr(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (Math.abs((Number(a[i]) || 0) - (Number(b[i]) || 0)) > 0.0011) return false;
+  return true;
+}
+
+const HAND_RESET_HANDS = 12;
+
+async function runHandReset(ctx) {
+  const { app, shot, waitFor, errors, pending } = ctx;
+  app.dismissSplash();
+  await delay(250);
+  await ensureProfile(ctx);
+  const ec = await app.engineCheck();
+  if (!ec.ok) { errors.push('handreset: engine not available (' + (ec.errors || []).join('; ') + ')'); return {}; }
+
+  app.store.settings.tableSpeed = 'fast';
+  app.applySettings({ render: true });
+  const hh0 = await countHandHistory();
+  const sess = await startTableByStakes(ctx, { stakes: '$0.05/$0.10', game: "No Limit Hold'em", seats: '6' });
+  const out = {
+    seed: (app.info && app.info.seed) || null, stakes: '$0.05/$0.10 NLHE 6-seat', target: HAND_RESET_HANDS,
+    hands: {}, worldApi: { clearHand: !!(store.world && typeof store.world.clearHand === 'function') },
+    hhBefore: hh0, mix: { showdown: 0, foldOut: 0, riverBetFaced: 0, riverRaise: 0, sawFlop: 0 },
+  };
+  const dynSeq = [];
+  const afterStart = {};      // handNo → world snapshot right after onHandStart (before blinds)
+  const decisions = {};       // handNo → street → { world, engine }
+  const startInfo = {};       // handNo → { hhHasPrevText, hhHasPrevBoard, prevHandNo }
+  let raiseDoneFor = -1;
+  // bot re-buys (cashTopUpBots replaces a broke bot with a fresh 100 bb stack) change the chips on the table by
+  // design — track them so the conservation check can tell a legitimate buy-in from a leak.
+  out.rebuys = [];
+  const engineStacks = () => { try { return sess.table.getState().seats.map((s) => (s ? wr2(s.stack) : 0)); } catch (e) { return []; } };
+  const origTopUp = sess.cashTopUpBots.bind(sess);
+  sess.cashTopUpBots = () => {
+    const before = engineStacks();
+    origTopUp();
+    const after = engineStacks();
+    let delta = 0;
+    for (let i = 0; i < before.length; i++) { const d = wr2((after[i] || 0) - (before[i] || 0)); if (d > 0.01) delta = wr2(delta + d); }
+    if (delta > 0) out.rebuys.push({ beforeHand: sess.handNo + 1, delta });
+  };
+  // hero "Add $5.00" top-up from the bust modal (bankroll → table): also a designed transfer, tracked the same way
+  const origAddChips = sess.addChips.bind(sess);
+  sess.addChips = () => {
+    const before = engineStacks();
+    const ok = origAddChips();
+    if (ok) {
+      const after = engineStacks();
+      const d = wr2((after[0] || 0) - (before[0] || 0));
+      if (d > 0.01) out.rebuys.push({ beforeHand: sess.handNo + 1, delta: d, hero: true });
+    }
+    return ok;
+  };
+
+  // QA issue 3a: the same bot must never repeat the same chat line / emote within one hand (tracked per hand)
+  out.reactDuplicates = [];
+  out.reactions = { chat: 0, emote: 0 };
+  const chatSeen = {};
+  try {
+    const origChat = sess.hud.chatLine.bind(sess.hud);
+    sess.hud.chatLine = (kind, who, text) => {
+      if ((kind === 'other' || kind === 'emote') && sess.handNo >= 1) {
+        const set = chatSeen[sess.handNo] || (chatSeen[sess.handNo] = new Set());
+        const body = String(text || '').replace(/^[^\w]+/u, '').trim();
+        const key = kind + '|' + who + '|' + body;
+        if (set.has(key)) out.reactDuplicates.push({ hand: sess.handNo, who, kind, text: body });
+        else set.add(key);
+        if (kind === 'emote') out.reactions.emote += 1; else out.reactions.chat += 1;
+      }
+      return origChat(kind, who, text);
+    };
+  } catch (e) { /* ignore */ }
+
+  // hero auto policy: calls/checks everything (showdowns + called river bets); raises the river on every 4th hand;
+  // folds preflop on every 4th hand (handNo % 4 === 3) → fold-out endings. Public state only (legal + engine state).
+  sess.heroAuto = (legal, st) => {
+    const h = sess.handNo;
+    if (h % 4 === 3 && legal.canFold && (!st || st.street === 'preflop')) return { action: 'fold' };
+    // hands 5 and 10: hero shoves preflop → the bots usually all fold → a fold-out ending (no showdown)
+    if ((h === 5 || h === 10) && st && st.street === 'preflop' && legal.canRaise) {
+      return { action: 'raise', amount: Number(legal.maxRaiseTo) || Number(legal.minRaiseTo) || undefined };
+    }
+    if (h % 4 === 0 && st && st.street === 'river' && legal.canRaise && raiseDoneFor !== h) {
+      raiseDoneFor = h;
+      out.mix.riverRaise += 1;
+      if (!out.mix.riverRaiseHands) out.mix.riverRaiseHands = [];
+      out.mix.riverRaiseHands.push(h);
+      return { action: 'raise', amount: Number(legal.minRaiseTo) || undefined };
+    }
+    if (st && st.street === 'river' && legal.canCall && !legal.canCheck) out.mix.riverBetFaced += 1;
+    if (legal.canCheck) return { action: 'check' };
+    if (legal.canCall) return { action: 'call' };
+    return { action: legal.canFold ? 'fold' : 'check' };
+  };
+  sess.heroAutoDelay = 40;
+  sess.setTurbo(true);
+
+  // wrap the session's engine-event handlers (the pump calls this.handlers[type]) to observe exact moments
+  const origHS = sess.handlers.handStart;
+  sess.handlers.handStart = async (p, s, pre) => {
+    const h = (p && p.handNo) || (sess.handNo + 1);
+    if (!out.hands[h]) out.hands[h] = {};
+    const dyn = h % 2 === 1;                       // alternate: odd hands ON, even hands OFF
+    dynSeq.push({ h, dynamic: dyn });
+    try {
+      if (store.world && typeof store.world.setDynamicCamera === 'function') store.world.setDynamicCamera(dyn);
+      store.settings.dynamicCamera = dyn;
+    } catch (e) { /* ignore */ }
+    // hand history must still hold the previous hand at the moment the next hand starts
+    let hhText = '';
+    try { hhText = (document.querySelector('#hh-log') || {}).textContent || ''; } catch (e) { /* ignore */ }
+    const prev = sess.lastHand;
+    startInfo[h] = {
+      prevHandNo: prev ? prev.handNo : null,
+      prevText: prev ? prev.text : null,
+      hhHasPrevText: !!(prev && prev.text && hhText.includes(prev.text)),
+      prevBoardLen: prev ? (prev.board || []).length : 0,
+      hhHasPrevBoard: !!(prev && prev.board && prev.board.length >= 3 && hhText.includes(prev.board.slice(0, 3).map(cardText).join(' '))),
+    };
+    const r = await origHS(p, s, pre);
+    const eng = engineTableSnap(sess);
+    afterStart[h] = { world: worldTableSnap(), engine: eng };
+    return r;
+  };
+  const origTurn = sess.handlers.turn;
+  sess.handlers.turn = async (p, s, pre) => {
+    if (p && p.seat === 0) {
+      const h = sess.handNo;
+      const es = engineTableSnap(sess);
+      if (!decisions[h]) decisions[h] = {};
+      if (!decisions[h][es.street]) decisions[h][es.street] = { world: worldTableSnap(), engine: es };
+    }
+    return origTurn(p, s, pre);
+  };
+  const origHandEnd = sess.handlers.handEnd;
+  sess.handlers.handEnd = async (p, s, pre) => {
+    const r = await origHandEnd(p, s, pre);
+    const h = sess.handNo;
+    const lh = sess.lastHand || {};
+    const rec = out.hands[h] || (out.hands[h] = {});
+    rec.ended = true; rec.wentToShowdown = !!lh.wentToShowdown; rec.boardLen = (lh.board || []).length;
+    const engEnd = engineTableSnap(sess);
+    rec.endStacks = engEnd.stacks; rec.endPot = engEnd.pot; rec.endTotal = engEnd.total;
+    try { rec.endPayload = { winners: (p.winners || []).map((w) => [w.seat, wr2(w.amount)]), stacks: (p.stacks || []).map(wr2) }; } catch (e) { rec.endPayload = null; }
+    if (lh.wentToShowdown) out.mix.showdown += 1; else out.mix.foldOut += 1;
+    if ((lh.board || []).length >= 3) out.mix.sawFlop += 1;
+    return r;
+  };
+
+  // ── Phase A: fast loop, >= 12 hands ──────────────────────────────────────
+  let shotA = 0, shotB = 0;
+  const t0 = Date.now();
+  while (Date.now() - t0 < 300000) {
+    const s = app.getState().session;
+    if (!s || s.closed) break;
+    if (s.heroTurn && s.handNo === 2 && shotA === 0 && s.street === 'preflop') { shotA = 1; await shot('handreset-turbo-h2-preflop', 20); }
+    if (s.heroTurn && shotB === 0 && s.street === 'flop' && s.handNo >= 1) { shotB = 1; await shot('handreset-turbo-flop', 20); }
+    if (s.handNo >= HAND_RESET_HANDS + 1) break;
+    handleBustModal();
+    await delay(45);
+  }
+
+  // ── evaluate ─────────────────────────────────────────────────────────────
+  const handNos = Object.keys(afterStart).map(Number).sort((a, b) => a - b);
+  const doneNos = handNos.filter((h) => out.hands[h] && out.hands[h].ended);
+  out.handsStarted = handNos.length;
+  out.handsPlayed = doneNos.length;
+  const totals = [];
+  for (const h of doneNos) {
+    const rec = out.hands[h] || (out.hands[h] = {});
+    const dse = dynSeq.find((d) => d.h === h);
+    rec.dynamic = dse ? dse.dynamic : null;
+
+    // (1) clean slate right after handStart / before the new blinds
+    const st0 = afterStart[h].world;
+    rec.afterStart = {
+      board: st0.board, boardMeshes: st0.boardMeshes, betsActive: st0.betsActive, labelsOn: st0.labelsOn,
+      potAmount: st0.potAmount, potLabel: st0.potLabel, bets: st0.bets,
+      startStacks: afterStart[h].engine.stacks, startPot: afterStart[h].engine.pot, startTotal: afterStart[h].engine.total,
+    };
+    const clean = st0.board === 0 && st0.boardMeshes === 0 && st0.betsActive === 0 && st0.labelsOn === 0 && st0.potAmount === 0;
+    rec.cleanAfterStart = clean;
+    if (!clean) errors.push(`handreset: hand ${h}: table not clean after handStart — board ${st0.board}/${st0.boardMeshes}, bets ${JSON.stringify(st0.bets)}, bet labels on ${st0.labelsOn}, pot ${st0.potAmount}`);
+
+    // (2) first hero decision (preflop): board must be empty; visible bets/labels/pot must equal the engine state
+    const pre = decisions[h] && decisions[h].preflop;
+    if (!pre) { rec.preflopDecision = null; errors.push(`handreset: hand ${h}: hero never got a preflop decision`); }
+    else {
+      const dw = pre.world, de = pre.engine;
+      rec.firstDecision = {
+        street: de.street, board: dw.board, boardMeshes: dw.boardMeshes,
+        worldBets: dw.bets, engineBets: de.bets, labelsOn: dw.labelsOn, visibleSeats: dw.visibleSeats,
+        worldPot: dw.potAmount, enginePot: de.pot, potLabel: dw.potLabel,
+      };
+      if (dw.board !== 0 || dw.boardMeshes !== 0) errors.push(`handreset: hand ${h}: old board still on the felt at the first decision (world.board ${dw.board}, meshes ${dw.boardMeshes})`);
+      if (!sameArr(dw.bets, de.bets)) errors.push(`handreset: hand ${h}: world bets ${JSON.stringify(dw.bets)} != engine bets ${JSON.stringify(de.bets)} at the first decision (stale bet stacks/labels)`);
+      const shouldHaveLabel = de.bets.filter((v) => v > 0).length;
+      if (dw.labelsOn !== shouldHaveLabel) errors.push(`handreset: hand ${h}: ${dw.labelsOn} bet labels visible, expected ${shouldHaveLabel} (seats ${JSON.stringify(dw.visibleSeats)})`);
+      for (const i of dw.visibleSeats) if ((de.bets[i] || 0) <= 0) errors.push(`handreset: hand ${h}: stale bet label visible at seat ${i} (engine bet 0, world bet ${dw.bets[i]})`);
+      // the engine's pot already includes the street bets: on the table that is pot stack + bet stacks
+      if (Math.abs((dw.potAmount + dw.betSum) - de.pot) > 0.011) errors.push(`handreset: hand ${h}: world pot ${dw.potAmount} + bets ${dw.betSum} != engine pot ${de.pot} at the first decision`);
+    }
+
+    // (3) board street progression at the hero's decisions
+    const d = decisions[h] || {};
+    rec.streets = Object.fromEntries(Object.entries(d).map(([k, v]) => [k, { board: v.world.board, meshes: v.world.boardMeshes, engineBoard: v.engine.board }]));
+    const expect = { preflop: 0, flop: 3, turn: 4, river: 5 };
+    for (const [street, n] of Object.entries(expect)) {
+      if (!d[street]) continue;
+      if (d[street].world.board !== n || d[street].world.boardMeshes !== n) {
+        errors.push(`handreset: hand ${h}: at the ${street} decision world.board=${d[street].world.board} meshes=${d[street].world.boardMeshes}, expected ${n}`);
+      }
+    }
+    if (d.river && d.flop && d.turn) rec.boardSequenceOk = d.flop.world.board === 3 && d.turn.world.board === 4 && d.river.world.board === 5 && d.flop.world.boardMeshes === 3 && d.turn.world.boardMeshes === 4 && d.river.world.boardMeshes === 5;
+
+    // (4) total chips constant (stacks + pot + street bets)
+    for (const [street, v] of Object.entries(d)) totals.push({ h, street, total: v.engine.total });
+    const sa = afterStart[h].engine; totals.push({ h, street: 'start', total: sa.total });
+
+    // (5) hand history still contains the previous hand (banner line + its flop board line)
+    if (h >= 2) {
+      const si = startInfo[h];
+      rec.history = si;
+      if (!si.hhHasPrevText) errors.push(`handreset: hand ${h}: hand history lost the previous hand's result line (${si.prevText})`);
+      if (si.prevBoardLen >= 3 && !si.hhHasPrevBoard) errors.push(`handreset: hand ${h}: hand history lost the previous hand's board line`);
+    }
+  }
+  // chip conservation: within every hand the total (sum of stacks + pot) is constant; between hands it only grows
+  // by a tracked bot re-buy (cashTopUpBots replaces a broke bot with a fresh 100 bb stack), never by a leak.
+  const startTotals = doneNos.map((h) => ({ h, total: afterStart[h].engine.total }));
+  const injected = (h) => out.rebuys.filter((r) => r.beforeHand === h).reduce((a, r) => a + r.delta, 0);
+  const base = startTotals.length ? startTotals[0].total : 0;
+  const off = [];
+  let expect = base;
+  for (let k = 0; k < startTotals.length; k++) {
+    const st = startTotals[k];
+    if (k > 0) expect = wr2(expect + injected(st.h));
+    if (Math.abs(st.total - expect) > 0.011) off.push({ h: st.h, street: 'start', total: st.total, expect });
+    for (const t of totals) if (t.h === st.h && Math.abs(t.total - st.total) > 0.011) off.push({ h: t.h, street: t.street, total: t.total, expect: st.total });
+  }
+  out.chips = { base, injected: wr2(out.rebuys.reduce((a, r) => a + r.delta, 0)), min: Math.min(...totals.map((t) => t.total)), max: Math.max(...totals.map((t) => t.total)), off: off.slice(0, 6) };
+  if (off.length) errors.push(`handreset: total chips (stacks + pot) changed unexpectedly: ${off.slice(0, 3).map((o) => `h${o.h}/${o.street}=${o.total} (expected ${o.expect})`).join(', ')}`);
+  out.mix.riverRaiseCalled = (out.mix.riverRaiseHands || []).filter((h) => out.hands[h] && out.hands[h].wentToShowdown).length;
+  if (out.handsPlayed < HAND_RESET_HANDS) errors.push(`handreset: only ${out.handsPlayed} hands played (need ${HAND_RESET_HANDS})`);
+  if (out.reactDuplicates.length) errors.push(`handreset: bot repeated a reaction within one hand: ${out.reactDuplicates.slice(0, 3).map((d) => `h${d.hand} ${d.who} ${d.kind} "${d.text}"`).join(' | ')}`);
+  if (!out.mix.showdown) errors.push('handreset: required scenario showdown did not occur');
+  if (!out.mix.foldOut) errors.push('handreset: required scenario fold-out did not occur');
+  if (!out.mix.riverBetFaced && !out.mix.riverRaiseCalled) errors.push('handreset: required scenario river bet-and-called did not occur');
+  if (!out.worldApi.clearHand) errors.push('handreset: world.clearHand is not available (the session had to use its fallback wipe)');
+  const maxBoardAtFirst = Math.max(...handNos.map((h) => (out.hands[h] && out.hands[h].firstDecision ? out.hands[h].firstDecision.board : 0)));
+  out.summary = { hands: out.handsPlayed, started: out.handsStarted, cleanAfterStart: handNos.filter((h) => out.hands[h] && out.hands[h].cleanAfterStart).length, maxBoardAtFirstDecision: maxBoardAtFirst, boards: doneNos.map((h) => `${h}:${out.hands[h].firstDecision ? out.hands[h].firstDecision.board : '?'}`).join(' ') };
+  collectSessionErrors(sess, errors);
+  await leaveTableFully(ctx);
+  await delay(400);
+  out.hhAfter = await countHandHistory();
+  out.hhDelta = out.hhAfter - hh0;
+  if (out.hhDelta !== out.handsPlayed) errors.push(`handreset: hand history JSONL grew by ${out.hhDelta} for ${out.handsPlayed} hands`);
+
+  // ── Phase B: normal speed, dynamic camera OFF — same moment as the report, rendered proof ──
+  try {
+    app.store.settings.tableSpeed = 'normal'; app.store.settings.dynamicCamera = false;
+    app.applySettings({ render: true });
+    if (store.world && typeof store.world.setDynamicCamera === 'function') store.world.setDynamicCamera(false);
+    const s2 = await startTableByStakes(ctx, { stakes: '$0.05/$0.10', game: "No Limit Hold'em", seats: '6' });
+    s2.heroAuto = (legal, st) => {
+      if (s2.handNo % 3 === 0 && legal.canFold && st && st.street === 'preflop') return { action: 'fold' };
+      if (st && st.street === 'river' && legal.canRaise && s2.handNo === 1) return { action: 'raise', amount: Number(legal.minRaiseTo) || undefined };
+      if (legal.canCheck) return { action: 'check' };
+      if (legal.canCall) return { action: 'call' };
+      return { action: legal.canFold ? 'fold' : 'check' };
+    };
+    s2.heroAutoDelay = 600;
+    const b = { hand2Seen: false };
+    const t1 = Date.now();
+    let capFlop = 0;
+    while (Date.now() - t1 < 150000) {
+      const s = app.getState().session;
+      if (!s || s.closed) break;
+      if (s.heroTurn && s.handNo === 2 && s.street === 'preflop' && !b.hand2Seen) {
+        b.hand2Seen = true;
+        const ws = worldTableSnap(); const es = engineTableSnap(s2);
+        b.hand2Board = ws.board; b.hand2Bets = ws.bets; b.hand2Labels = ws.labelsOn; b.hand2Pot = ws.potAmount; b.hand2EnginePot = es.pot;
+        await shot('handreset-normal-h2-preflop', 60);
+        if (ws.board !== 0 || ws.boardMeshes !== 0) errors.push(`handreset phase B: hand 2 preflop shows board ${ws.board}/${ws.boardMeshes}`);
+        if (!sameArr(ws.bets, es.bets)) errors.push(`handreset phase B: hand 2 preflop world bets ${JSON.stringify(ws.bets)} != engine ${JSON.stringify(es.bets)}`);
+      }
+      if (s.heroTurn && s.handNo === 2 && s.street === 'flop' && capFlop === 0) {
+        capFlop = 1;
+        const ws = worldTableSnap();
+        b.h2FlopBoard = ws.board; b.h2FlopMeshes = ws.boardMeshes;
+        await shot('handreset-normal-h2-flop', 60);
+        if (ws.board !== 3 || ws.boardMeshes !== 3) errors.push(`handreset phase B: hand 2 flop board ${ws.board}/${ws.boardMeshes}`);
+      }
+      if (b.hand2Seen && capFlop === 1) break;
+      handleBustModal();
+      await delay(40);
+    }
+    out.phaseB = b;
+    if (!b.hand2Seen) pending.push('handreset phase B: hand 2 preflop moment not reached at normal speed within 150 s');
+    collectSessionErrors(s2, errors);
+    await leaveTableFully(ctx);
+  } catch (e) { errors.push('handreset phase B: ' + ((e && e.stack) || e)); }
+  return out;
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// REVIEW-FIXRONDE (Astra #3/#4/#9, §7) — 'handreset2': the strict acceptance matrix.
+//   Pass A: 10 hands NLHE $0.05/$0.10, dynamic camera ON — scenario mix: showdowns, a called river raise of
+//           exactly $2.33, a turn fold after preflop+flop bets, a fold-out.
+//   Pass B: 10 hands, dynamic camera OFF — clean transitions + exact chip balance.
+//   Part C: preflop all-in run-out — world op order (no winner / no pot reset before the flop is dealt).
+//   Part D: delayed-animation interruptions through the world's _testGate hook (dealHole / dealBoard / awardPot).
+//   Part E: Pot Limit Omaha — 4 hole cards, fold hand, showdown reveal, no stale cards next hand.
+//   Part F: 10-seat NLHE — a full hand transition.
+//   Part G: hand history — JSONL grows exactly once per hand, survives table changes (re-read from disk).
+// Every required scenario that does NOT occur is an ERROR (no pending escapes).
+// ═════════════════════════════════════════════════════════════════════════════
+
+function hr2c(v) { return Math.round((Number(v) || 0) * 100); }            // cents (exact integer maths)
+function hr2money(c) { return (c / 100).toFixed(2); }
+
+/** Wrap the world's public methods to record the exact op order (and pot before/after each op). */
+function hr2Recorder(world) {
+  const rec = { ops: [], on: false, orig: {} };
+  if (!world) return rec;
+  const names = ['clearHand', 'dealHole', 'revealHole', 'muckHole', 'dealBoard', 'bet', 'collectBets', 'setPot',
+    'awardPot', 'act', 'setStacks', 'setActive', 'setDealer', 'setStatus', 'emote', 'say'];
+  rec.install = () => {
+    for (const n of names) {
+      if (typeof world[n] !== 'function') continue;
+      rec.orig[n] = world[n].bind(world);
+      world[n] = (...args) => {
+        let entry = null;
+        if (rec.on) {
+          entry = {
+            m: n,
+            args: args.map((a) => (Array.isArray(a) ? (a.length > 10 ? `[${a.length}]` : a.slice()) : (typeof a === 'number' ? wr2(a) : (a && typeof a === 'object' ? '{…}' : a)))),
+            potBefore: hr2c(world.potAmount), potAfter: null,
+          };
+          rec.ops.push(entry);
+        }
+        const out = rec.orig[n](...args);
+        if (entry && out && typeof out.then === 'function') out.then(() => { entry.potAfter = hr2c(world.potAmount); }, () => {});
+        else if (entry) entry.potAfter = hr2c(world.potAmount);
+        return out;
+      };
+    }
+  };
+  rec.uninstall = () => { for (const n of Object.keys(rec.orig)) { try { world[n] = rec.orig[n]; } catch (e) { /* ignore */ } } rec.orig = {}; };
+  rec.mark = (name) => { if (rec.on) rec.ops.push({ m: '__mark', args: [name], potBefore: hr2c(world.potAmount), potAfter: hr2c(world.potAmount) }); };
+  return rec;
+}
+
+/** Deterministic hold gate on the world's own test hook (world._gate(tag) → world._testGate(tag)). */
+function hr2Gate(world) {
+  const g = { tag: null, release: null, resolveHit: null };
+  g.install = () => {
+    world._testGate = (tag) => {
+      if (g.tag && tag === g.tag) {
+        g.tag = null;
+        return new Promise((res) => {
+          g.release = res;
+          if (g.resolveHit) { const r = g.resolveHit; g.resolveHit = null; r(tag); }
+        });
+      }
+      return Promise.resolve();
+    };
+  };
+  g.arm = (tag, ms = 25000) => Promise.race([
+    new Promise((res) => { g.tag = tag; g.resolveHit = res; g.release = null; }),
+    delay(ms).then(() => 'timeout'),
+  ]);
+  g.fire = () => { if (g.release) { const r = g.release; g.release = null; r(); return true; } return false; };
+  g.clear = () => { g.tag = null; g.release = null; g.resolveHit = null; };
+  return g;
+}
+
+/** Turn the Dynamic camera on/off through the real HUD camera popover (falls back to false when not available). */
+function hr2HudDynamic(want) {
+  try {
+    const btn = document.getElementById('hud-camera-btn');
+    if (!btn) return false;
+    const find = () => document.querySelector('#table-root .pop-check input[type="checkbox"]');
+    if (!find()) btn.click();
+    const cb = find();
+    if (!cb) return false;
+    if (!!cb.checked !== !!want) cb.click();
+    const ok = !!cb.checked === !!want;
+    if (find()) btn.click();          // close the popover
+    return ok;
+  } catch (e) { return false; }
+}
+
+async function runHandReset2(ctx, opts = {}) {
+  const normal = !!opts.normal;       // 'handresetnormal': normal presentation speed (no turbo), HUD-driven camera
+  const { app, shot, waitFor, errors } = ctx;
+  app.dismissSplash();
+  await delay(250);
+  await ensureProfile(ctx);
+  const ec = await app.engineCheck();
+  if (!ec.ok) { errors.push('handreset2: engine not available (' + (ec.errors || []).join('; ') + ')'); return {}; }
+  app.store.settings.tableSpeed = 'fast';
+  app.applySettings({ render: true });
+
+  const out = {
+    seed: (app.info && app.info.seed) || null,
+    mix: { showdown: 0, foldOut: 0, river233Raised: 0, river233Called: 0, river233Hand: null, turnFold: null, showdownHands: [], foldOutHands: [] },
+    passes: {}, worldApi: { clearHand: !!(store.world && typeof store.world.clearHand === 'function'), testGate: false },
+    hh: {}, interrupted: {}, allin: {}, plo: {}, tenSeat: {},
+  };
+  const hh0 = await countHandHistory();
+  out.hh.before = hh0;
+  let hhDone = 0;   // hands completed by earlier passes of this run (all append to the same JSONL)
+
+  const simpleCall = (legal) => (legal.canCheck ? { action: 'check' } : (legal.canCall ? { action: 'call' } : { action: legal.canFold ? 'fold' : 'check' }));
+  const sc = { foldOut: false, s233: false, turnFold: false, s233RaisedHand: -1, foldoutTried: new Set() };
+
+  // ── shared pass runner ────────────────────────────────────────────────────
+  const runPass = async (name, o) => {
+    const pass = {
+      name, hands: o.hands, dynamic: !!o.dynamic, table: `${o.stakes} ${o.game} ${o.seats}-seat`,
+      handsStarted: 0, handsPlayed: 0, rebuys: [], afterStart: {}, decisions: {}, starts: {}, ended: {}, actedLog: [], errors: [],
+    };
+    const hhBefore = o.hhBefore || 0;
+    const sess = await startTableByStakes(ctx, { stakes: o.stakes, game: o.game, seats: o.seats });
+    const engineStacks = () => { try { return sess.table.getState().seats.map((s) => (s ? hr2c(s.stack) : 0)); } catch (e) { return []; } };
+    // tracked transfers (bot re-buys + hero Add-$X): exact cents, attributed to the first hand that includes them
+    const origTopUp = sess.cashTopUpBots.bind(sess);
+    sess.cashTopUpBots = () => {
+      const before = engineStacks();
+      origTopUp();
+      const after = engineStacks();
+      let delta = 0;
+      for (let i = 0; i < before.length; i++) { const d = (after[i] || 0) - (before[i] || 0); if (d > 0) delta += d; }
+      if (delta > 0) pass.rebuys.push({ beforeHand: sess.handNo + 1, deltaCents: delta, hero: false });
+    };
+    const origAdd = sess.addChips.bind(sess);
+    sess.addChips = () => {
+      const before = engineStacks();
+      const ok = origAdd();
+      if (ok) {
+        const after = engineStacks();
+        const d = (after[0] || 0) - (before[0] || 0);
+        if (d > 0) pass.rebuys.push({ beforeHand: sess.handNo + 1, deltaCents: d, hero: true });
+      }
+      return ok;
+    };
+    const injectedAt = (h) => pass.rebuys.reduce((a, r) => a + (r.beforeHand <= h ? r.deltaCents : 0), 0);
+
+    // per-hand observation wrappers (always forward the pump's (p, snap, pre))
+    const origHS = sess.handlers.handStart;
+    sess.handlers.handStart = async (p, s, pre) => {
+      const h = (p && p.handNo) || (sess.handNo + 1);
+      try {
+        if (normal) {
+          const ok = hr2HudDynamic(!!o.dynamic);
+          pass.dynViaHud = (pass.dynViaHud || 0) + (ok ? 1 : 0);
+          if (!ok) { if (store.world && typeof store.world.setDynamicCamera === 'function') store.world.setDynamicCamera(!!o.dynamic); store.settings.dynamicCamera = !!o.dynamic; }
+        } else {
+          if (store.world && typeof store.world.setDynamicCamera === 'function') store.world.setDynamicCamera(!!o.dynamic);
+          store.settings.dynamicCamera = !!o.dynamic;
+        }
+      } catch (e) { /* ignore */ }
+      let hhText = '';
+      try { hhText = (document.querySelector('#hh-log') || {}).textContent || ''; } catch (e) { /* ignore */ }
+      const prev = sess.lastHand;
+      let hhLast = null;
+      try {
+        const raw = (await window.pkrAPI.read('saves/handhistory.jsonl')) || '';
+        const ls = raw.split(/\r?\n/).filter((l) => l.trim());
+        if (ls.length) { const o = JSON.parse(ls[ls.length - 1]); hhLast = { table: o.table || '', variant: o.variant || '', summary: String(o.summary || '').slice(0, 48) }; }
+        if (ls.length > 1) { const o2 = JSON.parse(ls[ls.length - 2]); pass.prevLine = { table: o2.table || '', variant: o2.variant || '', summary: String(o2.summary || '').slice(0, 48) }; }
+      } catch (e) { hhLast = null; }
+      pass.starts[h] = {
+        hhLast,
+        prevHandNo: prev ? prev.handNo : null, prevText: prev ? prev.text : null,
+        hhHasPrevText: !!(prev && prev.text && hhText.includes(prev.text)),
+        hhHasPrevBoard: !!(prev && prev.board && prev.board.length >= 3 && hhText.includes(prev.board.slice(0, 3).map(cardText).join(' '))),
+        hhCount: await countHandHistory(),
+      };
+      const r = await origHS(p, s, pre);
+      pass.afterStart[h] = { world: worldTableSnap(), engine: engineTableSnap(sess), injected: injectedAt(h) };
+      return r;
+    };
+    const origTurn = sess.handlers.turn;
+    sess.handlers.turn = async (p, s, pre) => {
+      let held = false;
+      if (p && p.seat === 0) {
+        const h = sess.handNo;
+        const es = engineTableSnap(sess);
+        if (!pass.decisions[h]) pass.decisions[h] = {};
+        if (!pass.decisions[h][es.street]) pass.decisions[h][es.street] = { world: worldTableSnap(), engine: es, injected: injectedAt(h) };
+        const ca = o.captureAt;
+        if (ca && !pass['cap' + ca.name] && h === ca.hand && es.street === ca.street) {
+          pass['cap' + ca.name] = 1;
+          sess.heroAutoDelay = 1100; held = true;
+          setTimeout(() => { shot(ca.name, 10).catch(() => {}); }, 140);
+        }
+      }
+      const r = await origTurn(p, s, pre);
+      if (held) sess.heroAutoDelay = 30;
+      return r;
+    };
+    const origActed = sess.handlers.acted;
+    sess.handlers.acted = async (p, s, pre) => {
+      try {
+        pass.actedLog.push({ h: sess.handNo, seat: Number(p.seat), action: p.action, to: wr2(p.toAmount), amount: wr2(p.amount), allIn: !!p.allIn, street: (s && s.street) || '', potCents: s ? hr2c(s.pot) : null, board: s && Array.isArray(s.board) ? s.board.length : null, curBetBefore: pre ? hr2c(pre.currentBet) : null });
+      } catch (e) { /* ignore */ }
+      return origActed(p, s, pre);
+    };
+    const origEnd = sess.handlers.handEnd;
+    sess.handlers.handEnd = async (p, s, pre) => {
+      const r = await origEnd(p, s, pre);
+      const h = sess.handNo;
+      pass.endCalls = pass.endCalls || {};
+      pass.endCalls[h] = (pass.endCalls[h] || 0) + 1;
+      const lh = sess.lastHand || {};
+      const es = engineTableSnap(sess);
+      pass.ended[h] = {
+        wentToShowdown: !!lh.wentToShowdown, boardLen: (lh.board || []).length,
+        endTotalCents: hr2c(es.stacks.reduce((a, b) => a + b, 0) + es.pot), endPot: es.pot, text: lh.text || '',
+        winners: (p.winners || []).map((w) => [Number(w.seat), wr2(w.amount)]),
+        hhAfterEnd: await countHandHistory(),
+      };
+      return r;
+    };
+    const origShowdown = sess.handlers.showdown;
+    sess.handlers.showdown = async (p, s, pre) => {
+      try { pass.showdownReveals = pass.showdownReveals || {}; pass.showdownReveals[sess.handNo] = (p.reveals || []).map((r) => ({ seat: Number(r.seat), n: (r.cards || []).length })); } catch (e) { /* ignore */ }
+      return origShowdown(p, s, pre);
+    };
+
+    sess.heroAuto = (legal, st) => o.policy(sess, legal, st);
+    sess.heroAutoDelay = normal ? 70 : 30;
+    if (normal) {
+      // normal presentation speed: world animations at speed 1, all delays unchanged. Only the bots' think time is
+      // shortened via the test knob botThinkScale (it does not touch any presentation timing).
+      sess.setTurbo(false);
+      sess.botThinkScale = 0.3;
+    } else {
+      sess.setTurbo(true, 0.2);
+    }
+    if (o.setup) o.setup(sess, pass);
+
+    const t0 = Date.now();
+    const budget = o.budget || 200000;
+    while (Date.now() - t0 < budget) {
+      const s = app.getState().session;
+      if (!s || s.closed) { pass.errors.push(`${name}: session closed unexpectedly at hand ${s ? s.handNo : '?'}`); break; }
+      if (s.handNo >= o.hands + 1) break;
+      if (o.onTick) { try { await o.onTick(s, pass); } catch (e) { pass.errors.push(name + ' onTick: ' + ((e && e.message) || e)); } }
+      handleBustModal();
+      await delay(40);
+    }
+    const handNos = Object.keys(pass.afterStart).map(Number).sort((a, b) => a - b);
+    const done = Object.keys(pass.ended).map(Number).sort((a, b) => a - b);
+    pass.handsStarted = handNos.length;
+    pass.handsPlayed = done.length;
+    if (done.length < (o.minHands || o.hands)) pass.errors.push(`${name}: only ${done.length} hands played (need ${o.minHands || o.hands})`);
+
+    // ── evaluate every completed hand (exact cents) ──
+    pass.baseCents = handNos.length ? hr2c(pass.afterStart[handNos[0]].engine.total) : 0;
+    pass.hands = {};
+    for (const h of done) {
+      const rec = {};
+      const st0 = pass.afterStart[h].world;
+      const injected = injectedAt(h);
+      const expectCents = pass.baseCents + injected;
+      rec.afterStart = { board: st0.board, boardMeshes: st0.boardMeshes, betsActive: st0.betsActive, labelsOn: st0.labelsOn, potAmount: st0.potAmount, potLabel: st0.potLabel };
+      rec.startTotalCents = hr2c(pass.afterStart[h].engine.total); rec.expectCents = expectCents; rec.injectedCents = injected;
+      if (st0.board !== 0 || st0.boardMeshes !== 0 || st0.betsActive !== 0 || st0.labelsOn !== 0 || hr2c(st0.potAmount) !== 0) {
+        pass.errors.push(`${name} h${h}: table not clean after handStart — board ${st0.board}/${st0.boardMeshes}, bets ${JSON.stringify(st0.bets)}, labels ${st0.labelsOn}, pot ${st0.potAmount}`);
+      }
+      if (hr2c(pass.afterStart[h].engine.total) !== expectCents) {
+        pass.errors.push(`${name} h${h}: chips after handStart ${hr2money(hr2c(pass.afterStart[h].engine.total))} != expected ${hr2money(expectCents)} (base ${hr2money(pass.baseCents)} + injected ${hr2money(injected)})`);
+      }
+      const d = pass.decisions[h] || {};
+      const pre = d.preflop;
+      if (!pre) { pass.errors.push(`${name} h${h}: hero never got a preflop decision`); }
+      else {
+        const dw = pre.world, de = pre.engine;
+        rec.firstDecision = { board: dw.board, boardMeshes: dw.boardMeshes, worldBets: dw.bets, engineBets: de.bets, labelsOn: dw.labelsOn, visibleSeats: dw.visibleSeats, worldPot: dw.potAmount, enginePot: de.pot };
+        if (dw.board !== 0 || dw.boardMeshes !== 0) pass.errors.push(`${name} h${h}: old board still on the felt at the first decision (world.board ${dw.board}, meshes ${dw.boardMeshes})`);
+        const wb = dw.bets.map(hr2c), eb = de.bets.map(hr2c);
+        if (JSON.stringify(wb) !== JSON.stringify(eb)) pass.errors.push(`${name} h${h}: world bets ${JSON.stringify(dw.bets)} != engine bets ${JSON.stringify(de.bets)} at the first decision`);
+        const should = eb.filter((v) => v > 0).length;
+        if (dw.labelsOn !== should) pass.errors.push(`${name} h${h}: ${dw.labelsOn} bet labels visible, expected ${should}`);
+        for (const i of dw.visibleSeats) if ((eb[i] || 0) <= 0) pass.errors.push(`${name} h${h}: stale bet label at seat ${i}`);
+        if (hr2c(dw.potAmount) + hr2c(dw.betSum) !== hr2c(de.pot)) pass.errors.push(`${name} h${h}: world pot ${dw.potAmount} + bets ${dw.betSum} != engine pot ${de.pot} at the first decision`);
+      }
+      const expectN = { preflop: 0, flop: 3, turn: 4, river: 5 };
+      const seen = {};
+      for (const [street, n] of Object.entries(expectN)) {
+        if (!d[street]) continue;
+        seen[street] = d[street].world.board;
+        if (d[street].world.board !== n || d[street].world.boardMeshes !== n) pass.errors.push(`${name} h${h}: at the ${street} decision world.board=${d[street].world.board} meshes=${d[street].world.boardMeshes}, expected ${n}`);
+        const tc = hr2c(d[street].engine.total), ec = pass.baseCents + injectedAt(h);
+        if (tc !== ec) pass.errors.push(`${name} h${h}/${street}: chips ${hr2money(tc)} != expected ${hr2money(ec)} (exact)`);
+        const dw = d[street].world, de = d[street].engine;
+        if (JSON.stringify(dw.bets.map(hr2c)) !== JSON.stringify(de.bets.map(hr2c))) pass.errors.push(`${name} h${h}/${street}: world bets ${JSON.stringify(dw.bets)} != engine bets ${JSON.stringify(de.bets)}`);
+      }
+      rec.boardAt = seen;
+      rec.wentToShowdown = pass.ended[h].wentToShowdown; rec.boardLen = pass.ended[h].boardLen;
+      rec.endCalls = (pass.endCalls || {})[h] || 0;
+      if (pass.ended[h].endTotalCents !== expectCents) pass.errors.push(`${name} h${h}: chips at hand end ${hr2money(pass.ended[h].endTotalCents)} != expected ${hr2money(expectCents)} (exact)`);
+      // hand history: at the start of hand h+1 the JSONL must hold every previous hand exactly once, and the panel
+      // must still show the previous hand's result (+ board)
+      const nxt = pass.starts[h + 1];
+      if (nxt) {
+        rec.hhAtNextStart = nxt.hhCount;
+        if (!nxt.hhHasPrevText) pass.errors.push(`${name} h${h}: hand history panel lost the previous hand's result (${nxt.prevText})`);
+        if (pass.ended[h].boardLen >= 3 && !nxt.hhHasPrevBoard) pass.errors.push(`${name} h${h}: hand history panel lost the previous hand's board`);
+        const want = hh0 + hhBefore + h;
+        if (o.strictHh === false) {
+          // small diagnostic passes (PLO / 10-seat): a missing line is an error; an extra line is recorded once
+          // (incremental, not hidden) so the total check in Part G still adds up.
+          const extraNow = nxt.hhCount - want;
+          const inc = extraNow - (pass._hhExtraPrev || 0);
+          if (inc < 0) pass.errors.push(`${name} h${h}→${h + 1}: JSONL lost ${-inc} line(s) (has ${nxt.hhCount}, expected at least ${want})`);
+          else if (inc > 0) { pass.hhExtra = pass.hhExtra || []; pass.hhExtra.push({ hand: h, extra: inc }); }
+          pass._hhExtraPrev = extraNow;
+        } else if (nxt.hhCount !== want) pass.errors.push(`${name} h${h}→${h + 1}: JSONL has ${nxt.hhCount} lines, expected ${want}`);
+      }
+      pass.hands[h] = rec;
+    }
+    if (o.hhTotalCheck !== false) {
+      const hhEnd = await countHandHistory();
+      pass.hhEnd = hhEnd;
+      const want = hh0 + hhBefore + done.length;
+      if (hhEnd !== want) pass.errors.push(`${name}: JSONL has ${hhEnd} lines after ${done.length} hands, expected ${want}`);
+    }
+    for (const e of pass.errors) errors.push('handreset2 ' + e);
+    collectSessionErrors(sess, errors);
+    await leaveTableFully(ctx);
+    out.passes[name] = pass;
+    hhDone += done.length;
+    return pass;
+  };
+
+  // ── shared hero policies ──────────────────────────────────────────────────
+  const policyOn = (sess, legal, st) => {
+    const h = sess.handNo;
+    const street = (st && st.street) || 'preflop';
+    const min = Number(legal.minRaiseTo) || 0, max = Number(legal.maxRaiseTo) || 0;
+    if (sc.foldOut && sc.s233 && sc.turnFold) return simpleCall(legal);
+    // 1) fold-out: preflop shove on hand 1 (again on hand 5 if the first was called)
+    if (!sc.foldOut && (h === 1 || h === 5) && street === 'preflop' && legal.canRaise && !sc.foldoutTried.has(h)) {
+      sc.foldoutTried.add(h);
+      return { action: 'raise', amount: max || min || undefined };
+    }
+    // 2) turn fold after preflop+flop bets: hands 3 / 7 / 9 → preflop call-or-raise, flop bet, turn check-fold
+    if (!sc.turnFold && (h === 3 || h === 7 || h === 9)) {
+      const callAmt = Number(legal.callAmount) || 0;
+      if (street === 'preflop') {
+        if (h === 3 && legal.canRaise && callAmt <= 0.2) return { action: 'raise', amount: wr2(Math.min(max, Math.max(min, 0.25))) };
+        if (legal.canCall && callAmt <= 0.2) return { action: 'call' };       // cheap limp only — never call off the stack
+        return simpleCall(legal);
+      }
+      if (street === 'flop') {
+        if (legal.canRaise && callAmt <= 0.6) {
+          const pot = Number(st && st.pot) || 0;
+          const to = Math.min(max, Math.max(min, Math.round(((Number(st && st.currentBet) || 0) + pot) * 0.6 / 0.05) * 0.05));
+          return { action: 'raise', amount: wr2(to) };
+        }
+        if (legal.canCall && callAmt <= 0.35) return { action: 'call' };
+        return simpleCall(legal);
+      }
+      if (street === 'turn') {
+        // bet the turn: a bot folding (or raising → hero folds) gives the "turn fold after preflop+flop bets" scenario
+        if (legal.canRaise && callAmt <= 0.9) {
+          const pot = Number(st && st.pot) || 0;
+          const to = Math.min(max, Math.max(min, Math.round(((Number(st && st.currentBet) || 0) + pot) * 0.55 / 0.05) * 0.05));
+          return { action: 'raise', amount: wr2(to) };
+        }
+        if (legal.canCheck) return { action: 'check' };
+        if (legal.canCall) return { action: 'fold' };
+      }
+      return simpleCall(legal);
+    }
+    // 3) the exact $2.33 river raise: raise preflop, bet the flop, check/call the turn, raise to 2.33 on the river
+    if (!sc.s233 && h !== 1 && h !== 5) {
+      if (street === 'preflop' && legal.canRaise) return { action: 'raise', amount: wr2(Math.min(max, Math.max(min, 0.35))) };
+      if (street === 'flop') {
+        if (legal.canRaise) {
+          const pot = Number(st && st.pot) || 0;
+          const to = Math.min(max, Math.max(min, Math.round(((Number(st && st.currentBet) || 0) + pot) * 0.75 / 0.05) * 0.05));
+          return { action: 'raise', amount: wr2(to) };
+        }
+        return legal.canCall ? { action: 'call' } : simpleCall(legal);
+      }
+      if (street === 'turn') return legal.canCheck ? { action: 'check' } : (legal.canCall ? { action: 'call' } : simpleCall(legal));
+      if (street === 'river' && legal.canRaise && min <= 2.33 + 1e-9 && max >= 2.331 && sc.s233RaisedHand !== h) {
+        sc.s233RaisedHand = h;
+        return { action: 'raise', amount: 2.33 };
+      }
+      return simpleCall(legal);
+    }
+    return simpleCall(legal);
+  };
+
+  const policyOff = (sess, legal, st) => {
+    const h = sess.handNo;
+    const street = (st && st.street) || 'preflop';
+    if (!sc.foldOut && h === 1 && street === 'preflop' && legal.canRaise) return { action: 'raise', amount: Number(legal.maxRaiseTo) || Number(legal.minRaiseTo) || undefined };
+    if (h % 5 === 4 && street === 'preflop' && legal.canFold) return { action: 'fold' };
+    return simpleCall(legal);
+  };
+
+  // scenario detection (public events only) + social rules (5-hand memory, celebration only after the hand)
+  out.socialLog = [];
+  const watchScenarios = (sess, pass) => {
+    try {
+      const origChat = sess.hud.chatLine.bind(sess.hud);
+      sess.hud.chatLine = (kind, who, text) => {
+        if (kind === 'other' || kind === 'emote') {
+          out.socialLog.push({ h: sess.handNo, kind, who: String(who), text: String(text), key: String(text).replace(/\s*→.*$/, '').trim(), live: !(sess.state && sess.state.handOver) });
+        }
+        return origChat(kind, who, text);
+      };
+    } catch (e) { /* ignore */ }
+    const origActed = sess.handlers.acted;
+    sess.handlers.acted = async (p, s, pre) => {
+      let wantShot = null;
+      try {
+        const h = sess.handNo;
+        const street = (s && s.street) || '';
+        const seat = Number(p.seat);
+        // action-log proof (REVIEW Claude 1.3): an opening bet logs "bets $X", a raise over a bet "raises to $X"
+        if (seat === 0 && (p.action === 'raise' || p.action === 'bet') && pre) {
+          if (hr2c(pre.currentBet) <= 0 && street !== 'preflop' && !pass.capBets) { pass.capBets = 1; wantShot = 'handreset2-actionlog-bets'; out.betsShot = h; }
+          else if (hr2c(pre.currentBet) > 0 && !pass.capRaises) { pass.capRaises = 1; wantShot = 'handreset2-actionlog-raises'; out.raisesShot = h; }
+        }
+        if (street === 'river' && (p.action === 'raise' || p.action === 'bet') && hr2c(p.toAmount) === 233 && seat === 0) { out.mix.river233Raised += 1; out.mix.river233RaiseHand = h; }
+        if (street === 'river' && p.action === 'call' && hr2c(p.toAmount) === 233 && seat !== 0) {
+          out.mix.river233Called += 1;
+          if (!sc.s233) { sc.s233 = true; out.mix.river233Hand = h; }
+        }
+        if (p.action === 'fold' && street === 'turn' && !sc.turnFold) {
+          const potC = s ? hr2c(s.pot) : 0;
+          const blindsC = hr2c(sess.blinds.sb + sess.blinds.bb);
+          if (potC >= blindsC + 100 && s && Array.isArray(s.board) && s.board.length === 4) {
+            sc.turnFold = true; out.mix.turnFold = { hand: h, seat, potCents: potC, boardLen: s.board.length };
+          }
+        }
+      } catch (e) { /* ignore */ }
+      const r = await origActed(p, s, pre);
+      if (wantShot) { try { await shot(wantShot, 80); } catch (e) { /* ignore */ } }   // after the action line is in the chat log
+      return r;
+    };
+    const origEnd = sess.handlers.handEnd;
+    sess.handlers.handEnd = async (p, s, pre) => {
+      const r = await origEnd(p, s, pre);
+      try {
+        const lh = sess.lastHand || {};
+        if (lh.wentToShowdown) { out.mix.showdown += 1; out.mix.showdownHands.push(sess.handNo); }
+        else { out.mix.foldOut += 1; out.mix.foldOutHands.push(sess.handNo); sc.foldOut = true; }
+      } catch (e) { /* ignore */ }
+      return r;
+    };
+  };
+
+  // ── Pass A: dynamic camera ON ────────────────────────────────────────────
+  await runPass('on', {
+    hands: 10, minHands: 10, dynamic: true, stakes: '$0.05/$0.10', game: "No Limit Hold'em", seats: '6',
+    policy: policyOn, budget: normal ? 600000 : 240000, hhBefore: hhDone,
+    captureAt: { hand: 2, street: 'preflop', name: 'handreset2-on-h2-preflop' },
+    setup: (sess, pass) => watchScenarios(sess, pass),
+  });
+  if (!sc.foldOut) errors.push('handreset2: required scenario fold-out did not occur');
+  if (!sc.s233) errors.push('handreset2: required scenario called river raise of exactly $2.33 did not occur');
+  if (!sc.turnFold) errors.push('handreset2: required scenario turn fold after preflop+flop bets did not occur');
+  if (out.mix.showdownHands.length < 4) errors.push(`handreset2: only ${out.mix.showdownHands.length} showdowns in the dynamic-ON pass (need >= 4 for the mix)`);
+
+  // ── Pass B: dynamic camera OFF ───────────────────────────────────────────
+  await runPass('off', {
+    hands: 10, minHands: 10, dynamic: false, stakes: '$0.05/$0.10', game: "No Limit Hold'em", seats: '6',
+    policy: policyOff, budget: normal ? 450000 : 210000, hhBefore: hhDone,
+    captureAt: { hand: 2, street: 'preflop', name: 'handreset2-off-h2-preflop' },
+    setup: (sess, pass) => watchScenarios(sess, pass),
+  });
+
+  // ── social rules over both passes: 5-hand memory + celebration only after the public hand end ──
+  try {
+    const CELEB = /ship it|party|laugh/i;
+    const lastSeen = new Map();        // who|key → global sequence index of its last use
+    const violMem = [], violLive = [];
+    for (let i = 0; i < out.socialLog.length; i++) {
+      const ev = out.socialLog[i];
+      if (ev.live && ev.kind === 'emote' && CELEB.test(ev.key)) violLive.push(`h${ev.h} ${ev.who} "${ev.key}" during a live hand`);
+      const k = ev.who + '|' + ev.kind + '|' + ev.key;
+      const prev = lastSeen.get(k);
+      if (prev != null && i - prev < 5) violMem.push(`h${ev.h} ${ev.who} "${ev.key}" repeated within ${i - prev} event(s) (seq ${prev}→${i})`);
+      lastSeen.set(k, i);
+    }
+    out.social = { events: out.socialLog.length, chat: out.socialLog.filter((e) => e.kind === 'other').length, emote: out.socialLog.filter((e) => e.kind === 'emote').length, repeatViolations: violMem.slice(0, 6), liveCelebrations: violLive.slice(0, 6) };
+    if (violMem.length) errors.push(`handreset2 social: a bot repeated the same line/emote within 5 hands — ${violMem.slice(0, 4).join(' | ')}`);
+    if (violLive.length) errors.push(`handreset2 social: celebration emote during a live hand — ${violLive.slice(0, 4).join(' | ')}`);
+  } catch (e) { errors.push('handreset2 social: ' + ((e && e.message) || e)); }
+
+  // ── Part C: preflop all-in run-out — world op order ──────────────────────
+  if (!normal) try {
+    const pass = await runPass('allin', {
+      hands: 2, minHands: 1, dynamic: false, stakes: '$0.05/$0.10', game: "No Limit Hold'em", seats: '6',
+      policy: (sess, legal, st) => {
+        if (sess.handNo === 1 && (st && st.street) === 'preflop' && legal.canRaise) return { action: 'raise', amount: Number(legal.maxRaiseTo) || Number(legal.minRaiseTo) };
+        return simpleCall(legal);
+      },
+      budget: 100000, hhBefore: hhDone, hhTotalCheck: false,
+      setup: (sess, pass) => {
+        for (const [, b] of sess.bots.entries()) {
+          if (!b || !b.bot) continue;
+          b.bot.decide = (st2, legal2) => ({ action: legal2 && legal2.canCall ? 'call' : (legal2 && legal2.canCheck ? 'check' : 'fold') });
+        }
+        const rec = hr2Recorder(store.world); rec.install(); rec.on = true; pass.rec = rec;
+        const origHS = sess.handlers.handStart;
+        sess.handlers.handStart = async (p, s, pre) => { rec.mark('handStart'); return origHS(p, s, pre); };
+        const origEnd = sess.handlers.handEnd;
+        sess.handlers.handEnd = async (p, s, pre) => { rec.mark('handEnd-enter'); const r = await origEnd(p, s, pre); rec.mark('handEnd-exit'); return r; };
+        const origSd = sess.handlers.showdown;
+        sess.handlers.showdown = async (p, s, pre) => { if (!pass.shot && sess.handNo === 1) { pass.shot = 1; setTimeout(() => { try { shot('handreset2-allin-runout', 10).catch(() => {}); } catch (e) { /* ignore */ } }, 210); } return origSd(p, s, pre); };
+      },
+    });
+    const rec = pass.rec || { ops: [] };
+    rec.on = false; rec.uninstall();
+    try { delete pass.rec; } catch (e) { /* ignore */ }   // bound functions are not structured-cloneable → keep the report JSON-safe
+    const ops = rec.ops;
+    const hStart = ops.findIndex((o) => o.m === '__mark' && o.args[0] === 'handStart');
+    const nextStart = ops.findIndex((o, i) => i > hStart && o.m === '__mark' && o.args[0] === 'handStart');
+    const h1 = ops.slice(hStart >= 0 ? hStart : 0, nextStart > hStart ? nextStart : ops.length);
+    const firstBetIdx = h1.findIndex((o) => o.m === 'bet' && Number(o.args[1]) > 0);
+    const flopIdx = h1.findIndex((o) => o.m === 'dealBoard' && Array.isArray(o.args[0]) && o.args[0].length === 3);
+    const turnIdx = h1.findIndex((o) => o.m === 'dealBoard' && Array.isArray(o.args[0]) && o.args[0].length === 4);
+    const riverIdx = h1.findIndex((o) => o.m === 'dealBoard' && Array.isArray(o.args[0]) && o.args[0].length === 5);
+    const awardIdx = h1.findIndex((o) => o.m === 'awardPot');
+    const maxPot = h1.reduce((m, o) => Math.max(m, o.potBefore || 0, o.potAfter || 0), 0);
+    const allIn = {
+      opsSeen: h1.length, flopIdx, turnIdx, riverIdx, awardIdx, maxPotCents: maxPot,
+      timeline: h1.map((o) => `${o.m}(${o.args.map((a) => (Array.isArray(a) ? `[${a.join('|')}]` : String(a))).join(',')})${o.potAfter != null ? '→' + (o.potAfter / 100).toFixed(2) : ''}`),
+      acted: (pass.actedLog || []).filter((a) => a.h === 1).map((a) => `s${a.seat}:${a.action}${a.to ? ' ' + a.to : ''}${a.allIn ? ' allin' : ''}@${a.street}`),
+    };
+    out.allin = allIn;
+    if (flopIdx < 0) errors.push('handreset2 allin: hand 1 never dealt a flop');
+    if (awardIdx < 0) errors.push('handreset2 allin: hand 1 never reached awardPot');
+    if (flopIdx >= 0 && awardIdx >= 0 && awardIdx < flopIdx) errors.push('handreset2 allin: awardPot happened BEFORE the flop was dealt');
+    if (flopIdx >= 0 && !h1.slice(0, flopIdx).every((o) => o.m !== 'dealBoard')) errors.push('handreset2 allin: another board deal came before the flop (a run-out was expected)');
+    if (flopIdx >= 0) {
+      const startStackCents = 1000;   // $10 buy-in
+      for (let i = 0; i < flopIdx; i++) {
+        const o = h1[i];
+        if (o.m === 'awardPot') errors.push('handreset2 allin: awardPot before dealBoard(flop)');
+        if (o.m === 'setStacks' && Array.isArray(o.args[0])) {
+          const maxStack = Math.max(...o.args[0].map((v) => hr2c(v)));
+          if (maxStack > startStackCents) errors.push(`handreset2 allin: setStacks before the flop already shows a winner stack (${JSON.stringify(o.args[0])})`);
+        }
+        if (o.m === 'setPot' && firstBetIdx >= 0 && i > firstBetIdx && hr2c(o.args[0]) === 0) errors.push('handreset2 allin: setPot(0) after betting started and before the flop');
+      }
+      for (let i = flopIdx; i < awardIdx; i++) {
+        const o = h1[i];
+        if (o.m === 'setPot' && hr2c(o.args[0]) !== maxPot) errors.push(`handreset2 allin: setPot(${o.args[0]}) during the run-out, expected ${hr2money(maxPot)}`);
+        if (o.m === 'setStacks' && Array.isArray(o.args[0])) {
+          const maxStack = Math.max(...o.args[0].map((v) => hr2c(v)));
+          if (maxStack > startStackCents) errors.push(`handreset2 allin: setStacks during the run-out already shows a winner stack (${JSON.stringify(o.args[0])})`);
+        }
+        if (o.m === 'awardPot') errors.push('handreset2 allin: awardPot before the river was dealt');
+      }
+      const collectIdx = h1.findIndex((o, i) => i < flopIdx && i > firstBetIdx && o.m === 'collectBets');
+      allIn.collectBeforeFlop = collectIdx >= 0;
+      if (collectIdx < 0) errors.push('handreset2 allin: no collectBets before dealBoard(flop)');
+      if (h1[flopIdx].potBefore !== maxPot) errors.push(`handreset2 allin: pot at dealBoard(flop) is ${hr2money(h1[flopIdx].potBefore)}, expected ${hr2money(maxPot)}`);
+      const awards = h1.filter((o) => o.m === 'awardPot');
+      allIn.awardArgs = awards.map((o) => o.args);
+      if (awards.length !== 1) errors.push(`handreset2 allin: awardPot called ${awards.length} times in hand 1`);
+      if (awards[0] && Array.isArray(awards[0].args[0]) && awards[0].args[0].length !== 1) errors.push('handreset2 allin: expected exactly one winner in the all-in hand');
+      if (awardIdx >= 0 && riverIdx >= 0 && !(awardIdx > riverIdx)) errors.push('handreset2 allin: awardPot did not come after the river deal');
+      if (maxPot <= 0) errors.push('handreset2 allin: no pot seen on the table');
+    }
+    collectSessionErrors(store.session, ctx.errors);
+  } catch (e) { errors.push('handreset2 allin: ' + ((e && e.stack) || e)); }
+  await leaveTableFully(ctx);
+
+  // ── Part D: delayed-animation interruptions via the world's test gate ────
+  if (!normal) try {
+    out.worldApi.testGate = !!(store.world && typeof store.world._gate === 'function');
+    if (!out.worldApi.testGate) errors.push('handreset2: world has no _gate/_testGate hook for the interruption tests');
+    else {
+      const gate = hr2Gate(store.world); gate.install();
+      for (const tag of ['dealHole', 'dealBoard', 'awardPot']) {
+        const res = { tag, hit: false };
+        out.interrupted[tag] = res;
+        const sess = await startTableByStakes(ctx, { stakes: '$0.05/$0.10', game: "No Limit Hold'em", seats: '6' });
+        sess.heroAuto = simpleCall; sess.heroAutoDelay = 20; sess.setTurbo(true, 0.2);
+        sess.wTimeout = 8000;
+        for (const [, b] of sess.bots.entries()) { if (b && b.bot) b.bot.decide = (st2, legal2) => ({ action: legal2 && legal2.canCall ? 'call' : (legal2 && legal2.canCheck ? 'check' : 'fold') }); }
+        const hit = await gate.arm(tag, 30000);
+        if (hit === 'timeout') { res.hit = false; errors.push(`handreset2 interrupt/${tag}: the world never reached the ${tag} gate`); gate.clear(); }
+        else {
+          res.hit = true;
+          try { store.world.clearHand(); } catch (e) { errors.push('handreset2 interrupt/' + tag + ': clearHand threw ' + ((e && e.message) || e)); }
+          await delay(30);
+          res.released = gate.fire();
+          const lp = sess.leave('test');            // stops the pump before the next queued event (sets closed synchronously)
+          await delay(560);
+          const w = store.world;
+          const snap = worldTableSnap();
+          res.after = {
+            board: snap.board, boardMeshes: snap.boardMeshes, labelsOn: snap.labelsOn, potAmount: snap.potAmount,
+            holeMeshes: Array.isArray(w.holeCards) ? w.holeCards.reduce((a, arr) => a + (arr ? arr.length : 0), 0) : null,
+            holeCount: Array.isArray(w.holeCount) ? w.holeCount.reduce((a, n) => a + (Number(n) || 0), 0) : null,
+            labelsHidden: typeof w._labelsHidden === 'boolean' ? w._labelsHidden : null,
+            eventCam: typeof w._eventCam === 'boolean' ? w._eventCam : null,
+            potLabelVisible: snap.potLabel, winStacks: Array.isArray(w._winStacks) ? w._winStacks.length : null,
+          };
+          const a = res.after;
+          if (a.board !== 0 || a.boardMeshes !== 0) errors.push(`handreset2 interrupt/${tag}: stale board landed after clearHand (board ${a.board}, meshes ${a.boardMeshes})`);
+          if (a.holeMeshes != null && a.holeMeshes !== 0) errors.push(`handreset2 interrupt/${tag}: ${a.holeMeshes} stale hole meshes after clearHand`);
+          if (a.labelsOn !== 0) errors.push(`handreset2 interrupt/${tag}: ${a.labelsOn} stale bet labels after clearHand`);
+          if (tag !== 'dealBoard' && hr2c(a.potAmount) !== 0) errors.push(`handreset2 interrupt/${tag}: stale pot ${a.potAmount} after clearHand`);
+          if (a.labelsHidden === true) errors.push(`handreset2 interrupt/${tag}: player labels stayed hidden after the aborted animation`);
+          if (a.eventCam === true) errors.push(`handreset2 interrupt/${tag}: event camera stayed engaged after the aborted animation`);
+          if (a.winStacks != null && a.winStacks !== 0) errors.push(`handreset2 interrupt/${tag}: win stacks reappeared after the aborted animation`);
+          if (tag === 'dealBoard') await shot('handreset2-interrupt-' + tag, 20);
+          try { await lp; } catch (e) { /* ignore */ }
+        }
+        await delay(320);
+        collectSessionErrors(sess, ctx.errors);
+        try { await waitFor(() => app.getState().screen === 'lobby', 6000, 'back to lobby'); } catch (e) { /* ignore */ }
+      }
+      gate.clear();
+      try { delete store.world._testGate; } catch (e) { /* ignore */ }
+    }
+  } catch (e) { errors.push('handreset2 interrupt: ' + ((e && e.stack) || e)); }
+  await leaveTableFully(ctx);
+
+  // ── Part E: Pot Limit Omaha — 4 hole cards, fold, reveal, clean next hand ──
+  if (!normal) try {
+    const ploPass = await runPass('plo', {
+      hands: 2, minHands: 2, dynamic: false, stakes: '$0.02/$0.05', game: 'Pot Limit Omaha', seats: '6',
+      policy: (sess, legal, st) => ((sess.handNo === 1 && (st && st.street) === 'preflop' && legal.canFold) ? { action: 'fold' } : simpleCall(legal)),
+      budget: 120000, hhBefore: hhDone, hhTotalCheck: false, strictHh: false,
+      setup: (sess, pass) => {
+        pass.heroCards = {}; pass.worldHole = {};
+        const origT = sess.handlers.turn;
+        sess.handlers.turn = async (p, s, pre) => {
+          if (p && p.seat === 0) {
+            const h = sess.handNo;
+            if (pass.heroCards[h] == null) {
+              pass.heroCards[h] = sess.heroCards.length;
+              pass.worldHole[h] = Array.isArray(store.world.holeCards) && store.world.holeCards[0] ? store.world.holeCards[0].length : null;
+            }
+          }
+          return origT(p, s, pre);
+        };
+      },
+      captureAt: { hand: 2, street: 'preflop', name: 'handreset2-plo-h2' },
+    });
+    out.plo = {
+      hands: ploPass.handsPlayed, heroCards: ploPass.heroCards, worldHole: ploPass.worldHole,
+      reveals: Object.fromEntries(Object.entries(ploPass.showdownReveals || {}).map(([h, list]) => [h, list.map((r) => `${r.seat}:${r.n}`).join(' ')])),
+    };
+    if (!Object.keys(ploPass.heroCards || {}).length) errors.push('handreset2 plo: no hero hole-card observation at all');
+    for (const [h, n] of Object.entries(ploPass.heroCards)) if (n !== 4) errors.push(`handreset2 plo: hand ${h}: hero has ${n} hole cards, expected 4`);
+    for (const [h, n] of Object.entries(ploPass.worldHole)) if (n !== 4) errors.push(`handreset2 plo: hand ${h}: world shows ${n} hero hole cards, expected 4`);
+    const show = ploPass.showdownReveals && ploPass.showdownReveals[2];
+    if (!show || !show.length) errors.push('handreset2 plo: hand 2 never reached a showdown with reveals');
+    else if (!show.every((r) => r.n === 4)) errors.push('handreset2 plo: showdown reveals without 4 cards each — ' + show.map((r) => `${r.seat}:${r.n}`).join(' '));
+  } catch (e) { errors.push('handreset2 plo: ' + ((e && e.stack) || e)); }
+  await leaveTableFully(ctx);
+
+  // ── Part F: 10-seat NLHE — one full transition ───────────────────────────
+  if (!normal) try {
+    await runPass('ten', {
+      hands: 1, minHands: 1, dynamic: false, stakes: '$0.02/$0.05', game: "No Limit Hold'em", seats: '10',
+      policy: (sess, legal) => simpleCall(legal), budget: 100000, hhBefore: hhDone, hhTotalCheck: false, strictHh: false,
+      captureAt: { hand: 1, street: 'preflop', name: 'handreset2-tenseat' },
+    });
+    out.tenSeat = { hands: out.passes.ten.handsPlayed, seats: 10 };
+  } catch (e) { errors.push('handreset2 tenseat: ' + ((e && e.stack) || e)); }
+
+  // ── Part G: hand history persistence (re-read from disk after table changes) ──
+  try {
+    const raw = (await window.pkrAPI.read('saves/handhistory.jsonl')) || '';
+    const lines = raw.split(/\r?\n/).filter((l) => l.trim());
+    const parsed = lines.map((l) => { try { return JSON.parse(l); } catch (e) { return null; } });
+    const bad = parsed.filter((p) => !p).length;
+    const played = Object.values(out.passes).reduce((a, p) => a + p.handsPlayed, 0);
+    const extrasSum = Object.values(out.passes).reduce((a, p) => a + ((p.hhExtra || []).reduce((x, e) => x + e.extra, 0)), 0);
+    out.hh.total = lines.length; out.hh.badLines = bad; out.hh.played = played;
+    out.hh.extras = lines.length - (hh0 + played);          // real surplus lines (the strict passes recorded 0)
+    out.hh.extrasSumOfPasses = extrasSum;
+    out.hh.extraDetail = Object.fromEntries(Object.entries(out.passes).filter(([, p]) => p.hhExtra && p.hhExtra.length).map(([n, p]) => [n, p.hhExtra]));
+    out.hh.last = parsed.length ? parsed[parsed.length - 1] : null;
+    if (bad) errors.push(`handreset2 hh: ${bad} unparseable JSONL lines`);
+    // strict: the 22 hands of the ON/OFF/allin passes are checked line-exact in the passes themselves; here only a
+    // MISSING line is an error. Surplus lines can only come from the diagnostic PLO/10-seat passes and are reported
+    // (handreset2.hh.extras) rather than hidden.
+    if (lines.length < hh0 + played) errors.push(`handreset2 hh: JSONL has ${lines.length} lines, expected at least ${hh0 + played}`);
+    if (out.hh.extras > 0 && out.passes.on && ((out.passes.on.hhExtra || []).length || (out.passes.off.hhExtra || []).length || (out.passes.allin.hhExtra || []).length)) errors.push('handreset2 hh: surplus JSONL lines in a strict pass');
+    if (parsed.length) {
+      const last = parsed[parsed.length - 1];
+      if (!last || typeof last.summary !== 'string' || !last.summary) errors.push('handreset2 hh: last JSONL entry has no summary');
+      if (!Array.isArray(last.board)) errors.push('handreset2 hh: last JSONL entry has no board array');
+    }
+  } catch (e) { errors.push('handreset2 hh: ' + ((e && e.stack) || e)); }
+
+  out.mix.dynamicOn = out.passes.on ? out.passes.on.handsPlayed : 0;
+  out.mix.dynamicOff = out.passes.off ? out.passes.off.handsPlayed : 0;
+  out.mode = normal ? { speed: 'normal (world speed 1, full presentation timings)', botThinkScale: 0.3, heroAutoDelay: 70, camera: 'HUD camera popover (checkbox)' }
+    : { speed: 'turbo (pace 0.2, world speed 4)', camera: 'world.setDynamicCamera directly' };
+  out.cameraViaHud = { on: (out.passes.on && out.passes.on.dynViaHud) || 0, off: (out.passes.off && out.passes.off.dynViaHud) || 0 };
+  if (normal && !(out.cameraViaHud.on >= 1 && out.cameraViaHud.off >= 1)) errors.push('handreset2: the dynamic camera could not be toggled through the HUD camera popover');
+  return out;
+}
+
+
+// ═════════════════════════════════════════════════════════════════════════════
+// REVIEW (Astra #4) — 'rngsplit': with identical public play and the same seed, swapping ONLY the bots' hidden
+// cards must not change a single pacing draw (think time) or social draw / chat-emote line. Bot strategy draws
+// (rngBot) are expected to differ — the swap must consume them differently, otherwise the test is vacuous.
+// ═════════════════════════════════════════════════════════════════════════════
+async function runRngSplit(ctx) {
+  const { app, errors } = ctx;
+  app.dismissSplash();
+  await delay(200);
+  await ensureProfile(ctx);
+  const ec = await app.engineCheck();
+  if (!ec.ok) { errors.push('rngsplit: engine not available (' + (ec.errors || []).join('; ') + ')'); return {}; }
+  app.store.settings.tableSpeed = 'fast';
+  app.applySettings({ render: true });
+  const Cards = await import('./engine/cards.js');
+  const swaps = [['As', 'Ah'], ['Ks', 'Kh'], ['Qs', 'Qh'], ['Js', 'Jh'], ['Ts', 'Th']].map((p) => p.map((t) => Cards.strToCard(t)));
+  const out = { hands: 3, runs: [], compare: {} };
+
+  const runOnce = async (label, swap) => {
+    const r = { label, swap: !!swap, pace: [], social: [], bot: [], paceCalls: [], lines: [], botDecideCalls: 0, handsPlayed: 0 };
+    const sess = await startTableByStakes(ctx, { stakes: '$0.05/$0.10', game: "No Limit Hold'em", seats: '6' });
+    const wrap = (name, arr) => { const fn = sess[name].bind(sess); sess[name] = () => { const v = fn(); arr.push(Math.round(v * 1e6) / 1e6); return v; }; };
+    wrap('rngPace', r.pace); wrap('rngSocial', r.social); wrap('rngBot', r.bot);
+    const origPace = sess.pace.bind(sess);
+    sess.pace = (ms) => { r.paceCalls.push(ms); return origPace(ms); };
+    // bots: run the REAL decide() (with swapped hidden cards in the second run) to consume rngBot, then play a
+    // fixed public policy so that the public flow of both runs is identical
+    for (const [seat, b] of sess.bots.entries()) {
+      if (!b || !b.bot) continue;
+      const orig = b.bot.decide.bind(b.bot);
+      b.bot.decide = (st, legal, c) => {
+        r.botDecideCalls += 1;
+        try { orig(st, legal, swap ? Object.assign({}, c, { hole: swaps[(seat - 1) % swaps.length].slice() }) : c); } catch (e) { /* ignore */ }
+        return { action: (legal && legal.canCheck) ? 'check' : (legal && legal.canCall ? 'call' : (legal && legal.canFold ? 'fold' : 'check')) };
+      };
+    }
+    const origChat = sess.hud.chatLine.bind(sess.hud);
+    sess.hud.chatLine = (kind, who, text) => {
+      if (kind === 'other' || kind === 'emote') r.lines.push(kind + '|' + who + '|' + text);
+      return origChat(kind, who, text);
+    };
+    sess.heroAuto = (legal) => ((legal.canCheck) ? { action: 'check' } : (legal.canCall ? { action: 'call' } : { action: legal.canFold ? 'fold' : 'check' }));
+    sess.heroAutoDelay = 20;
+    sess.setTurbo(true, 0.2);
+    const t0 = Date.now();
+    while (Date.now() - t0 < 70000) {
+      const s = app.getState().session;
+      if (!s || s.closed) break;
+      r.handsPlayed = s.handNo;
+      if (s.handNo >= out.hands + 1) break;
+      handleBustModal();
+      await delay(35);
+    }
+    try { r.handsPlayed = Math.max(r.handsPlayed, (sess.lastHand && sess.lastHand.handNo) || 0); } catch (e) { /* ignore */ }
+    collectSessionErrors(sess, errors);
+    await leaveTableFully(ctx);
+    return r;
+  };
+
+  try {
+    const a = await runOnce('natural', false);
+    const b = await runOnce('swapped', true);
+    out.runs = [a, b];
+    const eq = (x, y) => x.length === y.length && x.every((v, i) => v === y[i]);
+    out.compare = {
+      hands: [a.handsPlayed, b.handsPlayed], botDecideCalls: [a.botDecideCalls, b.botDecideCalls],
+      paceDraws: [a.pace.length, b.pace.length], paceIdentical: eq(a.pace, b.pace),
+      socialDraws: [a.social.length, b.social.length], socialIdentical: eq(a.social, b.social),
+      botDraws: [a.bot.length, b.bot.length], botIdentical: eq(a.bot, b.bot),
+      paceCalls: [a.paceCalls.length, b.paceCalls.length], paceCallsIdentical: eq(a.paceCalls, b.paceCalls),
+      lines: [a.lines.length, b.lines.length], linesIdentical: eq(a.lines, b.lines),
+    };
+    out.lines = a.lines;
+    out.paceCalls = a.paceCalls.slice(0, 24);
+    if (Math.min(a.handsPlayed, b.handsPlayed) < out.hands) errors.push(`rngsplit: only ${a.handsPlayed}/${b.handsPlayed} hands played (need ${out.hands})`);
+    if (Math.min(a.botDecideCalls, b.botDecideCalls) < 5) errors.push(`rngsplit: too few bot decisions (${a.botDecideCalls}/${b.botDecideCalls})`);
+    if (a.pace.length < 5 || b.pace.length < 5) errors.push(`rngsplit: too few pacing draws (${a.pace.length}/${b.pace.length})`);
+    if (a.social.length < 10) errors.push(`rngsplit: too few social draws (${a.social.length}) to be meaningful`);
+    if (!out.compare.paceIdentical) errors.push('rngsplit: pacing draws differ when only the hidden cards changed');
+    if (!out.compare.socialIdentical) errors.push('rngsplit: social draws differ when only the hidden cards changed');
+    if (!out.compare.linesIdentical) errors.push('rngsplit: chat/emote lines differ when only the hidden cards changed — ' + JSON.stringify(a.lines).slice(0, 140) + ' vs ' + JSON.stringify(b.lines).slice(0, 140));
+    if (!out.compare.paceCallsIdentical) errors.push('rngsplit: pacing calls (think times) differ when only the hidden cards changed');
+    if (out.compare.botIdentical) errors.push('rngsplit: the hidden-card swap did not change the bot strategy draws (rngBot) — the test would be vacuous');
+  } catch (e) { errors.push('rngsplit: ' + ((e && e.stack) || e)); }
   return out;
 }
 
@@ -1851,6 +3084,10 @@ export async function runTest(app) {
     else if (script === 'fidelity') extra = await runFidelity(ctx);
     else if (script === 'lanhost') extra = await runLanHost(ctx);
     else if (script === 'lanjoin') extra = await runLanJoin(ctx);
+    else if (script === 'handreset') extra = await runHandReset(ctx);
+    else if (script === 'handreset2') extra = await runHandReset2(ctx);
+    else if (script === 'handresetnormal') extra = await runHandReset2(ctx, { normal: true });
+    else if (script === 'rngsplit') extra = await runRngSplit(ctx);
     else {
       // unknown script → fall back to smoke
       pending.push('unknown script "' + script + '" — ran smoke instead');
@@ -1879,9 +3116,19 @@ export async function runTest(app) {
   const sessionErrors = [];
   try { if (app.store.session && app.store.session.qErrors) sessionErrors.push(...app.store.session.qErrors); } catch (e) { /* ignore */ }
 
+  // REVIEW (Claude 1.2): freeze the harness — a red→green comparison is only valid when both reports carry the
+  // same harness fingerprint. FNV-1a over the served testharness.js source (best effort; null when fetch fails).
+  let harness = null;
+  try {
+    const src = await (await fetch('./js/testharness.js', { cache: 'no-store' })).text();
+    let h = 0x811c9dc5;
+    for (let i = 0; i < src.length; i++) { h ^= src.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+    harness = { file: 'app/js/testharness.js', fnv1a: ('00000000' + h.toString(16)).slice(-8), chars: src.length };
+  } catch (e) { harness = { error: String((e && e.message) || e) }; }
   const report = {
     ok: errors.length === 0,
     script,
+    harness,
     errors,
     pending,
     captures,

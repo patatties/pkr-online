@@ -18,25 +18,28 @@ function topGeo() {
   return _topGeo;
 }
 
+// Cash games use cent blinds ($0.05 / $0.10 / $0.25), so the breakdown works in cents and knows the
+// fractional denominations 0.25 / 0.10 / 0.05 next to the classic 1 / 5 / 25 / 100 / 500 / 1000 chips.
+export const DENOMS_CENTS = [100000, 50000, 10000, 2500, 1000, 500, 100, 25, 10, 5, 1];
+const DENOM_OF_CENTS = { 100000: 1000, 50000: 500, 10000: 100, 2500: 25, 1000: 5, 500: 1, 100: 0.25, 25: 0.10, 10: 0.05, 5: 0.01, 1: 0.01 };
+
 export function chipBreakdown(amount, maxChips = 14) {
   const parts = [];
   const a = Number(amount) || 0;
   if (a <= 0) return parts;
-  let rem = Math.floor(a + 1e-9);
-  if (rem <= 0) {
-    parts.push({ denom: 1, count: Math.max(1, Math.min(3, Math.round(a * 4) || 1)) });
-    return parts;
-  }
-  let left = maxChips;
-  for (const d of DENOMS) {
-    let n = Math.floor(rem / d + 1e-9);
-    if (n <= 0) continue;
+  let rem = Math.max(1, Math.round(a * 100));          // cents
+  let left = Math.max(1, maxChips | 0);
+  for (const c of DENOMS_CENTS) {
+    if (rem <= 0) break;
+    if (rem < c) continue;
+    let n = Math.floor(rem / c + 1e-9);
+    if (c === 2500 && n > 4) n = 4;                    // keep classic $25 piles to a handful of chips
     n = Math.min(n, Math.max(1, Math.min(6, left)));
-    parts.push({ denom: d, count: n });
-    rem -= n * d; left -= n;
+    parts.push({ denom: DENOM_OF_CENTS[c], count: n });
+    rem -= n * c; left -= n;
     if (left <= 0) break;
   }
-  if (!parts.length) parts.push({ denom: 25, count: 1 });
+  if (!parts.length) parts.push({ denom: 0.05, count: 1 });
   return parts;
 }
 
