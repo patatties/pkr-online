@@ -9,6 +9,15 @@
 //   audio.startMusic('lobby'|'table');          audio.stopMusic();
 //   audio.setMuted(true|false);
 //
+// Chip sounds: reference-cut WAVs in assets/audio/chips (2 / 10 chips + fixed 100-chip clips) and a grain synth:
+//   audio.playChips(count, {variant, duration, tag})
+//     count <= 3   -> 2-chip clip pack (chip2_a..c, random)
+//     count 4..24  -> 10-chip clip pack (chip10_a..d, random)
+//     count >= 25  -> dynamic grain synth (chipsynth.js: 100 -> 1000+ chips, duration / mass / vibrato scale with count;
+//                     optional duration forces the length; falls back to the chip100_a..c clips when grains are missing)
+//   audio.play('chip' | 'chips_push' | 'chips_win')   // remapped to the 2 / 10 / 100+ chip moves
+//   audio.chipLog                               // last played chip sounds (tests / dev page)
+//
 // Voice pack (design.md §14.3): 2415 Ogg Vorbis lines in assets/voices (dealer + f1..f8 + m1..m8):
 //   await audio.loadVoices();                   // manifest only (fast); lines decode lazily
 //   audio.listVoices();                         // [{id,label,gender,dealer}] — dealer + 16, manifest order
@@ -20,6 +29,8 @@
 // suspended or blocked — calls just return false and the last error is kept in `.lastError`.
 // Signal flow:  voices -> sfxBus -----------\
 //               ambient -> ambientGain -> musicBus -> musicOut (music voices) --> masterGain -> destination
+
+import { scheduleChipMove, chipCountGain } from './chipsynth.js';
 
 const SFX_NAMES = [
   'click', 'hover', 'deal', 'flip', 'chip', 'chips_push', 'chips_win', 'fold', 'check', 'knock',
@@ -35,6 +46,29 @@ const VOICE_LOG_MAX = 40;
 const VOICE_CACHE_MAX = 96;                       // decoded AudioBuffers kept (LRU); ~40-50 MB worst case
 // dealer lines decoded in the idle after loadVoices()/unlock() so the most-used calls start instantly
 const VOICE_PRELOAD = ['d_new_hand', 'd_flop', 'd_turn', 'd_river', 'd_showdown', 'd_wins', 'd_win_you', 'd_split', 'd_your_turn', 'd_pot'];
+
+// ------------------------------------------------------------------ chip sounds (WAV pack: broadband clack transients, no tones)
+export const CHIP_SOUNDS = {
+  2: ['chip2_a', 'chip2_b', 'chip2_c'],
+  10: ['chip10_a', 'chip10_b', 'chip10_c', 'chip10_d'],
+  100: ['chip100_a', 'chip100_b', 'chip100_c'],
+};
+const CHIP_BASE = 'assets/audio/chips';
+const GRAIN_BASE = CHIP_BASE + '/grains';
+const GRAIN_FILES = ['g1', 'g2', 'g3', 'g4', 'g5', 'g6', 'rattle_a', 'rattle_b'];
+const CHIP_GAIN = 1.0;
+const CHIP_MAX_ACTIVE = 4;
+const CHIP_DYN_MAX_ACTIVE = 6;
+const CHIP_LOG_MAX = 24;
+
+/** Chip-count -> sound bucket: <=3 → 2 chips, 4-24 → 10 chips, >=25 → 100 chips; missing/NaN → 10. */
+export function chipBucket(count) {
+  const n = Number(count);
+  if (count === undefined || count === null || !Number.isFinite(n)) return 10;
+  if (n <= 3) return 2;
+  if (n < 25) return 10;
+  return 100;
+}
 
 const clamp01 = (v, d) => {
   const n = Number(v);
@@ -102,26 +136,11 @@ const SFX = {
     au._noise(t, { dur: 0.045, gain: 0.17, type: 'bandpass', freq: 2600, f1: 1400, q: 0.9, attack: 0.001 });
     au._tone(t, { type: 'sine', f: 270, f1: 180, dur: 0.06, gain: 0.08, attack: 0.002 });
   },
-  chip(au, t) {
-    au._clink(t, 0.12, 2350);
-  },
-  chips_push(au, t) {
-    au._noise(t, { dur: 0.32, gain: 0.05, type: 'bandpass', freq: 2300, f1: 1150, q: 0.8, attack: 0.035 });
-    const n = 8;
-    for (let i = 0; i < n; i++) {
-      const tt = t + i * 0.036 + au._rand() * 0.022;
-      au._clink(tt, 0.045 + au._rand() * 0.045, 2050 + au._rand() * 800);
-    }
-  },
-  chips_win(au, t) {
-    const n = 12;
-    for (let i = 0; i < n; i++) {
-      const tt = t + i * 0.046 + au._rand() * 0.02;
-      au._clink(tt, 0.04 + au._rand() * 0.05, 1950 + i * 85 + au._rand() * 300);
-    }
-    au._tone(t + 0.42, { type: 'sine', f: 1318.5, dur: 0.55, gain: 0.05, attack: 0.006 });
-    au._tone(t + 0.52, { type: 'sine', f: 1975.5, dur: 0.65, gain: 0.04, attack: 0.006 });
-  },
+  // chip movement = decoded clay-chip WAVs (assets/audio/chips/*.wav); the old tonal _clink chip
+  // builders and the sine chimes in chips_win are gone. 2 / 10 / 100 chip buckets:
+  chip(au) { return au.playChips(2, { tag: 'sfx' }); },
+  chips_push(au) { return au.playChips(10, { tag: 'sfx' }); },
+  chips_win(au) { return au.playChips(100, { tag: 'sfx' }); },
   fold(au, t) {
     au._noise(t, { dur: 0.22, gain: 0.12, type: 'lowpass', freq: 1300, f1: 480, q: 0.6, attack: 0.02 });
     au._noise(t + 0.13, { dur: 0.11, gain: 0.05, type: 'bandpass', freq: 900, f1: 600, q: 0.8, attack: 0.012 });
@@ -251,6 +270,14 @@ export class PKRAudio {
       active: [], dealerActive: null, dealerQueued: null, dealerToken: 0, voiceGen: 0,
       decodeCount: 0, failCount: 0, playCount: 0, preloadStarted: false, preloadTimer: null,
     };
+
+    // chip sound pack (lazy WAV fetch+decode on first use / idle preload after unlock)
+    this.chipLog = [];           // last CHIP_LOG_MAX played chip sounds: {name, bucket, tag, at, dur, sr, gain}
+    this.lastChip = null;
+    this._chips = {
+      buffers: new Map(), pending: new Map(), active: [], played: 0, failed: 0, preloadStarted: false, lastError: null,
+      grains: null, grainsLoading: null, grainsTried: false, grainsFailed: 0, dynPlayed: 0,
+    };
   }
 
   // ---------------------------------------------------------------- public API
@@ -263,6 +290,7 @@ export class PKRAudio {
       }
       this.unlocked = ctx.state === 'running';
       this._kickPreload();
+      this._kickChipPreload();
       return this.unlocked;
     } catch (e) {
       this._err('unlock', e);
@@ -301,7 +329,8 @@ export class PKRAudio {
       const fn = SFX[name];
       if (!fn) { this.lastUnknown = String(name); return false; }
       this._resume();
-      fn(this, ctx.currentTime + 0.006);
+      const ok = fn(this, ctx.currentTime + 0.006);
+      if (ok === false) return false;
       this.playCount++;
       this.lastPlayed = name;
       return true;
@@ -564,6 +593,66 @@ export class PKRAudio {
     } catch (e) { this._err('stopVoices', e); }
   }
 
+  // ---------------------------------------------------------------- chip sounds — public API
+  /**
+   * Play a chip-movement sound for a number of chips (or a chip-like amount):
+   *   count <= 3  -> 2-chip clips (chip2_a..c)     count 4..24 -> 10-chip clips (chip10_a..d, random)
+   *   count >= 25 -> dynamic grain synth (chipsynth.js): duration saturates, loudness/mass/vibrato grow with the count,
+   *                  up to 1000+ chips (~1.75-2.0 s); falls back to the fixed chip100_a..c clips when grains are missing.
+   * opts.variant: index, letter ('a'..'d') or full name ('chip10_c' / 'chip100_c') to force one; otherwise random.
+   * opts.duration: optional forced length in seconds for the dynamic synth (timeline is scaled to fit).
+   * Muted → false, no fetch/decode.
+   */
+  playChips(count, opts = {}) {
+    try {
+      if (this.muted) return false;
+      const ctx = this._ensure();
+      if (!ctx) return false;
+      this._resume();
+      this._kickChipPreload();
+      const bucket = chipBucket(count);
+      const tag = (opts && opts.tag) || 'chips';
+      if (bucket === 100) {
+        const d = Number(opts && opts.duration);
+        const forced = Number.isFinite(d) && d > 0.04 ? Math.max(0.05, Math.min(8, d)) : null;
+        return this._playChipsDynamic(count, opts, tag, forced);
+      }
+      const names = CHIP_SOUNDS[bucket];
+      let name = null;
+      const v = opts && opts.variant;
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        name = names[((Math.floor(v) % names.length) + names.length) % names.length];
+      } else if (typeof v === 'string' && v) {
+        const sv = v.toLowerCase();
+        if (names.includes(sv)) name = sv;
+        else if (names.includes('chip' + bucket + '_' + sv)) name = 'chip' + bucket + '_' + sv;
+      }
+      if (!name) name = names[Math.floor(this._rand() * names.length) % names.length];
+      return this._startChip(name, tag);
+    } catch (e) { this._err('playChips', e); return false; }
+  }
+
+  /** The decoded grain buffers for the dynamic chip synth ({ grains:[AudioBuffer x6], rattleA, rattleB }) or null. */
+  getChipGrains() { return this._chips.grains || null; }
+
+  /** Optional eager preload of the 10 chip clips + the 8 grains (they are also preloaded in idle after unlock()). */
+  async loadChipSounds() {
+    try {
+      if (this.muted) return 0;
+      const ctx = this._ensure();
+      if (!ctx) return 0;
+      let ok = 0;
+      for (const bucket of [2, 10, 100]) {
+        for (const name of CHIP_SOUNDS[bucket]) {
+          const b = await this._getChipBuffer(name);
+          if (b) ok++;
+        }
+      }
+      try { await this._loadGrains(); } catch (_) { /* ignore */ }
+      return ok;
+    } catch (e) { this._err('loadChipSounds', e); return 0; }
+  }
+
   /** Snapshot for tests / dev page. */
   getDebugInfo() {
     const ctx = this.ctx;
@@ -602,6 +691,20 @@ export class PKRAudio {
         played: this._v.playCount,
         log: this.voiceLog.length,
         lastError: this.lastVoiceError,
+      },
+      chips: {
+        buffered: (() => { let n = 0; for (const b of this._chips.buffers.values()) if (b) n++; return n; })(),
+        pending: this._chips.pending.size,
+        active: this._chips.active.length,
+        played: this._chips.played,
+        failed: this._chips.failed,
+        dynPlayed: this._chips.dynPlayed,
+        grains: this._chips.grains
+          ? this._chips.grains.grains.filter(Boolean).length + (this._chips.grains.rattleA ? 1 : 0) + (this._chips.grains.rattleB ? 1 : 0)
+          : 0,
+        grainsFailed: this._chips.grainsFailed,
+        log: this.chipLog.length,
+        lastError: this._chips.lastError,
       },
     };
   }
@@ -1040,6 +1143,219 @@ export class PKRAudio {
     return item;
   }
 
+  // ---------------------------------------------------------------- chip sounds — internals
+  _kickChipPreload() {
+    try {
+      const C = this._chips;
+      if (C.preloadStarted || this.muted || !this.ctx) return;
+      C.preloadStarted = true;
+      const tm = setTimeout(() => {
+        (async () => {
+          if (this.muted || !this.ctx) return;
+          for (const bucket of [2, 10, 100]) {
+            for (const name of CHIP_SOUNDS[bucket]) {
+              if (this.muted || !this.ctx) return;
+              try { await this._getChipBuffer(name); } catch (_) { /* ignore */ }
+            }
+          }
+          if (this.muted || !this.ctx) return;
+          try { await this._loadGrains(); } catch (_) { /* ignore */ }
+        })();
+      }, 350);
+      if (tm && typeof tm.unref === 'function') tm.unref();
+    } catch (_) { /* ignore */ }
+  }
+
+  _getChipBuffer(name) {
+    const C = this._chips;
+    if (C.buffers.has(name)) return Promise.resolve(C.buffers.get(name));
+    if (C.pending.has(name)) return C.pending.get(name);
+    const ctx = this.ctx;
+    if (!ctx || typeof fetch !== 'function' || typeof ctx.decodeAudioData !== 'function') return Promise.resolve(null);
+    const job = (async () => {
+      try {
+        const res = await fetch(CHIP_BASE + '/' + name + '.wav');
+        if (!res || !res.ok) throw new Error('http ' + (res ? res.status : 'no response'));
+        const ab = await res.arrayBuffer();
+        if (!ab || ab.byteLength < 128) throw new Error('empty file');
+        const buf = await this._decode(ab);
+        if (!buf) throw new Error('decode failed');
+        C.buffers.set(name, buf);
+        return buf;
+      } catch (e) {
+        C.failed++;
+        C.lastError = name + ': ' + String((e && e.message) || e);
+        C.buffers.set(name, null);        // negative cache — silently ignored from here on
+        return null;
+      } finally {
+        C.pending.delete(name);
+      }
+    })();
+    C.pending.set(name, job);
+    return job;
+  }
+
+  /** Fetch + decode the 8 grain WAVs (g1..g6, rattle_a, rattle_b) for the dynamic chip synth. Resolves to null on failure. */
+  _loadGrains() {
+    const C = this._chips;
+    if (C.grains) return Promise.resolve(C.grains);
+    if (C.grainsLoading) return C.grainsLoading;
+    const ctx = this.ctx;
+    if (!ctx || this.muted || typeof fetch !== 'function' || typeof ctx.decodeAudioData !== 'function') return Promise.resolve(null);
+    C.grainsLoading = (async () => {
+      try {
+        const got = {};
+        for (const n of GRAIN_FILES) {
+          try {
+            const res = await fetch(GRAIN_BASE + '/' + n + '.wav');
+            if (!res || !res.ok) throw new Error('http ' + (res ? res.status : 'no response'));
+            const ab = await res.arrayBuffer();
+            if (!ab || ab.byteLength < 128) throw new Error('empty file');
+            const b = await this._decode(ab);
+            if (!b) throw new Error('decode failed');
+            got[n] = b;
+          } catch (e) {
+            C.grainsFailed++;
+            C.lastError = 'grain ' + n + ': ' + String((e && e.message) || e);
+            got[n] = null;
+          }
+        }
+        const grains = GRAIN_FILES.slice(0, 6).map((n) => got[n] || null);
+        if (!grains.some(Boolean)) { C.grains = null; return null; }
+        C.grains = { grains, rattleA: got.rattle_a || null, rattleB: got.rattle_b || null };
+        return C.grains;
+      } catch (e) {
+        C.grainsFailed++;
+        C.lastError = 'grains: ' + String((e && e.message) || e);
+        C.grains = null;
+        return null;
+      } finally {
+        C.grainsLoading = null;
+        C.grainsTried = true;
+      }
+    })();
+    return C.grainsLoading;
+  }
+
+  _pushChipLog(item) {
+    this.chipLog.push(item);
+    while (this.chipLog.length > CHIP_LOG_MAX) this.chipLog.shift();
+    this.lastChip = { name: item.name, bucket: item.bucket, ...(item.dyn ? { dyn: true, count: item.count, dur: item.dur } : {}) };
+    return item;
+  }
+
+  /** Dynamic grain-synth path for 25+ chips (chipsynth.js). Falls back to the fixed chip100 clips when grains are missing. */
+  _playChipsDynamic(count, opts, tag, forced) {
+    const C = this._chips;
+    const ctx = this.ctx;
+    if (!ctx) return false;
+    this._pruneChips(ctx.currentTime);
+    if (C.active.length >= CHIP_DYN_MAX_ACTIVE) return false;
+    // variant: number -> mod 3, letter a..c, name 'chip100_x' -> index, else random 0..2
+    const v = opts && opts.variant;
+    let variant = -1;
+    if (typeof v === 'number' && Number.isFinite(v)) variant = ((Math.floor(v) % 3) + 3) % 3;
+    else if (typeof v === 'string' && v) {
+      const m = /^(?:chip100_)?([a-c])$/.exec(v.toLowerCase());
+      if (m) variant = m[1].charCodeAt(0) - 97;
+    }
+    if (variant < 0) variant = Math.floor(this._rand() * 3) % 3;
+    const name = 'chip100_' + 'abc'.charAt(variant);
+    const launch = (grains) => {
+      try {
+        if (!grains || this.muted) return false;
+        const c2 = this.ctx;
+        if (!c2) return false;
+        this._pruneChips(c2.currentTime);
+        if (C.active.length >= CHIP_DYN_MAX_ACTIVE) return false;
+        const when = c2.currentTime + 0.012;
+        const plan = scheduleChipMove(c2, this.sfxBus, grains, count, when, { duration: forced || undefined, variant });
+        if (!plan) return false;
+        C.active.push({ name, bucket: 100, dyn: true, source: null, gain: null, startedAt: when, endsAt: when + plan.duration + 0.3 });
+        C.played++;
+        C.dynPlayed++;
+        this._pushChipLog({
+          name, bucket: 100, tag: tag || 'chips', at: Date.now(),
+          dur: Math.round(plan.duration * 100) / 100, sr: c2.sampleRate,
+          gain: Math.round(chipCountGain(plan.count) * 100) / 100, dyn: true, count: plan.count,
+          events: plan.events.length, vibrato: plan.vibrato.depth,
+        });
+        return true;
+      } catch (e) { this._err('_playChipsDynamic', e); return false; }
+    };
+    if (C.grains) return launch(C.grains);
+    if (C.grainsTried) return this._startChip(name, tag);        // grains unavailable → fixed chip100 clip pack
+    // grains still loading: schedule when ready, else fall back to the fixed clip
+    this._loadGrains().then((g) => {
+      if (g) launch(g);
+      else if (!this.muted) this._startChip(name, tag);
+    }).catch(() => { /* ignore */ });
+    return true;
+  }
+
+  _pruneChips(now) {
+    const C = this._chips;
+    if (!C.active.length) return;
+    const keep = [];
+    for (const a of C.active) {
+      if (a.endsAt != null && now > a.endsAt + 0.06) {
+        try { if (a.source) a.source.disconnect(); if (a.gain) a.gain.disconnect(); } catch (_) { /* ignore */ }
+      } else keep.push(a);
+    }
+    if (keep.length !== C.active.length) C.active = keep;
+  }
+
+  _startChip(name, tag) {
+    const C = this._chips;
+    const ctx = this.ctx;
+    if (!ctx) return false;
+    this._pruneChips(ctx.currentTime);
+    if (C.active.length >= CHIP_MAX_ACTIVE) return false;
+    const cached = C.buffers.get(name);
+    if (cached === undefined) {
+      this._getChipBuffer(name).then((buf) => {
+        if (!buf) return;                 // fetch/decode failed → silently ignored
+        this._beginChip(name, buf, tag);
+      }).catch(() => { /* ignore */ });
+      return true;
+    }
+    if (!cached) return false;
+    return this._beginChip(name, cached, tag);
+  }
+
+  _beginChip(name, buf, tag) {
+    try {
+      const C = this._chips;
+      const ctx = this.ctx;
+      if (!ctx || !buf) return false;
+      const now = ctx.currentTime;
+      this._pruneChips(now);
+      if (C.active.length >= CHIP_MAX_ACTIVE) return false;
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      const g = ctx.createGain();
+      g.gain.value = CHIP_GAIN;
+      src.connect(g);
+      g.connect(this.sfxBus);
+      const t0 = now + 0.008;
+      src.start(t0);
+      const entry = { name, source: src, gain: g, startedAt: t0, endsAt: t0 + buf.duration };
+      C.active.push(entry);
+      C.played++;
+      const bucket = name.indexOf('chip100_') === 0 ? 100 : name.indexOf('chip10_') === 0 ? 10 : 2;
+      this._pushChipLog({
+        name, bucket, tag: tag || 'chips', at: Date.now(),
+        dur: Math.round(buf.duration * 100) / 100, sr: buf.sampleRate, gain: CHIP_GAIN,
+      });
+      src.onended = () => {
+        try { src.disconnect(); g.disconnect(); } catch (_) { /* ignore */ }
+        const i = C.active.indexOf(entry);
+        if (i >= 0) C.active.splice(i, 1);
+      };
+      return true;
+    } catch (e) { this._err('_beginChip', e); return false; }
+  }
+
   // ---------------------------------------------------------------- synth primitives
   /**
    * Single oscillator voice with attack + exponential decay.
@@ -1142,13 +1458,15 @@ export class PKRAudio {
     } catch (e) { this._err('_swell', e); }
   }
 
-  /** Ceramic chip clink: inharmonic partials + noise tick. */
+  /** Chip accent for composite SFX / distant casino clinks: short noise crack + tiny damped body (no bell tones). */
   _clink(t, gain = 0.1, base = 2350, dest = null) {
     const g = Math.max(0.004, gain);
-    this._tone(t, { type: 'sine', f: base, dur: 0.06, gain: g, attack: 0.001, dest });
-    this._tone(t, { type: 'sine', f: base * 1.483, dur: 0.045, gain: g * 0.6, attack: 0.001, dest });
-    this._tone(t, { type: 'triangle', f: base * 0.52, dur: 0.035, gain: g * 0.5, attack: 0.001, dest });
-    this._noise(t, { dur: 0.016, gain: g * 0.65, type: 'bandpass', freq: base * 1.6, q: 2.4, attack: 0.001, dest });
+    const b = Math.max(900, base);
+    this._noise(t, { dur: 0.042, gain: g * 1.5, type: 'bandpass', freq: b, f1: b * 0.8, q: 0.85, attack: 0.0008, dest });
+    this._noise(t, { dur: 0.016, gain: g * 0.7, type: 'highpass', freq: Math.min(6500, Math.max(2400, b * 1.9)), q: 0.7, attack: 0.0006, dest });
+    this._tone(t, { type: 'sine', f: b * 0.98, dur: 0.032, gain: g * 0.32, attack: 0.001, dest });
+    this._tone(t, { type: 'triangle', f: b * 0.46, dur: 0.028, gain: g * 0.28, attack: 0.001, dest });
+    this._tone(t, { type: 'sine', f: Math.max(160, b * 0.19), dur: 0.05, gain: g * 0.5, attack: 0.002, dest });
   }
 
   /** Knuckle knock on a padded table. */

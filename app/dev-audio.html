@@ -77,6 +77,22 @@
   .voicerow select:focus, .voicerow input:focus { border-color: var(--accent); }
   .lbl2 { color: var(--muted); font-size: 10.5px; letter-spacing: .14em; text-transform: uppercase; margin: 2px 0 6px; }
   .btn.vox { padding: 7px 9px; font-size: 11.5px; letter-spacing: .03em; text-transform: capitalize; background: rgba(11, 46, 58, .85); }
+  .btn.chipbtn { padding: 8px 10px; font-size: 12px; letter-spacing: .04em; min-width: 62px; }
+  .btn.chip2 { background: rgba(16, 52, 46, .85); border-color: #2a6b5c; }
+  .btn.chip10 { background: rgba(14, 56, 68, .88); border-color: #2a7d92; }
+  .btn.chip100 { background: rgba(48, 40, 18, .82); border-color: #8a6f32; color: #f3e3bb; }
+  .btn.chip2:hover { background: rgba(28, 82, 70, .92); }
+  .btn.chip10:hover { background: rgba(26, 86, 104, .94); }
+  .btn.chip100:hover { background: rgba(76, 62, 26, .92); }
+  .panel.board.inactive .btn.chip2:hover { background: rgba(16, 52, 46, .85); }
+  .panel.board.inactive .btn.chip10:hover { background: rgba(14, 56, 68, .88); }
+  .panel.board.inactive .btn.chip100:hover { background: rgba(48, 40, 18, .82); }
+  .btn.chipdyn { background: rgba(52, 30, 62, .86); border-color: #8b4ea8; color: #f0dcff; }
+  .btn.chipdyn:hover { background: rgba(74, 44, 88, .94); }
+  .panel.board.inactive .btn.chipdyn:hover { background: rgba(52, 30, 62, .86); }
+  .dynwrap { display: inline-flex; gap: 6px; align-items: center; margin-left: 6px; }
+  .dynwrap input { width: 74px; padding: 7px 8px; border-radius: 8px; border: 1px solid #4b3a5e; background: #1a1424; color: #ece6f5; font-size: 12px; }
+  .dynwrap input::placeholder { color: #7d6f92; }
   .btn.vox:hover { background: rgba(26, 86, 102, .92); }
   .panel.board.inactive .btn.vox:hover { background: rgba(11, 46, 58, .85); }
   h2 .sub2 { text-transform: none; letter-spacing: .02em; font-weight: 400; color: var(--muted); }
@@ -112,7 +128,7 @@
     <img class="logo" src="assets/pkr-logo.svg" alt="PKR">
     <div class="ttl">
       <h1>Audio engine check</h1>
-      <span class="sub">PKRAudio — synthesised SFX / ambient / music + 17-voice ElevenLabs pack (design.md §7 + §14.3) · dev page</span>
+      <span class="sub">PKRAudio — synthesised SFX / ambient / music + 17-voice ElevenLabs pack + chip sounds (reference cuts + grain synth 1…1000) (design.md §7 + §14.3) · dev page</span>
     </div>
     <div id="badge" class="badge">RUNNING</div>
   </header>
@@ -125,6 +141,8 @@
     <section class="panel board">
       <h2>Sound effects <span style="text-transform:none;letter-spacing:.02em;font-weight:400">— click to play</span></h2>
       <div id="sfx" class="grid"></div>
+      <h2>Chip sounds <span class="sub2">— reference-cut 2/10-chip WAVs + fixed 100-chip clips + dynamic grain synth (1…1000 chips: duration saturates, mass/vibrato grow) · 'chip', 'chips_push', 'chips_win' map here</span></h2>
+      <div id="chips" class="rowb"></div>
       <h2>Voices <span class="sub2">— 17 voices (dealer + 16 players) · ElevenLabs Ogg Vorbis .vox</span></h2>
       <div class="voicerow">
         <select id="voiceSel" title="Voice (loads the manifest on first use)"><option value="">voices load on first use…</option></select>

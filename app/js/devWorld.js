@@ -20,7 +20,7 @@ const scenes = sceneParam.split(',').map((s) => s.trim()).filter(Boolean);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sounds = [];
 const stubAudio = {
-  play(n) { sounds.push(n); }, startAmbient() {}, stopAmbient() {}, startMusic() {}, stopMusic() {},
+  play(n) { sounds.push(n); }, playChips(n, opts) { sounds.push(['chips', n, opts || null]); }, startAmbient() {}, stopAmbient() {}, startMusic() {}, stopMusic() {},
 };
 
 const canvas = document.getElementById('gl');
@@ -526,6 +526,47 @@ const SCENES = {
     world.setDynamicCamera(true);
     await sleep(22000);
     world.setDynamicCamera(false);
+  },
+
+  // pot-award strip: chips fly from the pot to the winner's stack origin, sound length == animation length.
+  // Captures at ~0.1/0.4/0.8/1.15/1.5/2.0 s for a bot win, a hero win (dynamic win-cam on) and a split pot.
+  async winaward() {
+    const runStrip = async (seats, prefix, marks) => {
+      sounds.length = 0;
+      const t0 = performance.now();
+      const p = world.awardPot(seats);
+      let logged = false; let k = 0;
+      for (const m of marks) {
+        const waitMs = m * 1000 - (performance.now() - t0);
+        if (waitMs > 0) await sleep(waitMs);
+        const el = ((performance.now() - t0) / 1000).toFixed(2);
+        if (!logged && world.winInfo) {
+          const snd = sounds.filter((x) => Array.isArray(x) && x[0] === 'chips').pop();
+          log(`WINAWARD ${prefix} amount=${world.winInfo.amount} winners=${world.winInfo.winners.join('+')} piles=${world.winInfo.piles} chipCount=${world.winInfo.chipCount} D=${world.winInfo.D}s audio=${JSON.stringify(snd)} allSounds=${JSON.stringify(sounds)}`);
+          logged = true;
+        }
+        await shot(`${prefix}-${k}-${el}s`); k++;
+      }
+      await p;
+      log(`WINAWARD ${prefix} done at ${((performance.now() - t0) / 1000).toFixed(2)}s winStacks=${world._winStacks.length} pot=${world.potAmount} handActive=${world._handActive}`);
+    };
+    await stageTable({ room: 'casino', seats: 6, seed: 5, boardCount: 5, bets: [[1, 150], [2, 150], [0, 100]], pot: 420, active: 1, revealed: [1], dealerOn: true });
+    await sleep(400);
+    await runStrip([1], 'winaward-bot', [0.1, 0.4, 0.8, 1.15, 1.5, 2.0]);
+    // hero win with the dynamic win-cam
+    await stageTable({ room: 'casino', seats: 6, seed: 9, boardCount: 5, bets: [[0, 600], [2, 600], [3, 600]], pot: 2140, active: 0, revealed: [0], dealerOn: true });
+    world.setDynamicCamera(true); await sleep(500);
+    await runStrip([0], 'winaward-hero', [0.1, 0.4, 0.8, 1.15, 1.5, 2.0, 2.6, 3.2]);
+    world.setDynamicCamera(false);
+    // split pot: two winners alternate
+    await stageTable({ room: 'lounge', seats: 6, seed: 12, boardCount: 5, bets: [[1, 900], [4, 900], [0, 700], [0, 700]], pot: 8500, active: 1, revealed: [1, 4], dealerOn: true });
+    await sleep(500);
+    await runStrip([0, 4], 'winaward-split', [0.1, 0.4, 0.8, 1.15, 1.5, 1.9, 2.3]);
+    // timing table across pot sizes (deterministic values logged)
+    for (const [amt, nw] of [[0.05, 1], [2, 1], [40, 1], [420, 1], [2140, 1], [8500, 1], [8500, 2], [30000, 1], [120000, 3]]) {
+      const t = world._winTiming(amt, nw);
+      log(`WINTIME amount=${amt} winners=${nw} piles=${t.piles} chipCount=${t.chipCount} D=${t.D}s`);
+    }
   },
 
   // perf with the seat-avatar package: 6+dealer (lounge) and 10+dealer (casino), hero preset, hair 'table'

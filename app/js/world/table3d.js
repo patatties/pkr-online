@@ -378,6 +378,7 @@ export class Table3D {
     // name plates are ~20% smaller than before so every seat fits comfortably in the HUD-safe area
     const o = this._makeSprite(c, 0.70, 0.20);
     o.sprite.renderOrder = 12;
+    o.mat.depthTest = false;   // plates always stay readable in front of avatars/rail
     // The hero's own 3D plate is hidden (the HUD shows the hero's stack in its bottom panel).
     o.hidden = i === 0;
     o.baseY = 1.07;

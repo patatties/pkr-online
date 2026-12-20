@@ -3,6 +3,7 @@
 // logs AUDIO-TEST lines via pkrAPI.log, captures work/audio-shots/audio-dev-check.png, quits.
 // Manual mode: interactive soundboard (unlocks audio on first click).
 import { PKRAudio, SFX_NAMES } from './audio/audio.js';
+import { chipMovePlan, scheduleChipMove, chipRmsTarget, chipMoveDuration } from './audio/chipsynth.js';
 
 const info = await window.pkrAPI.info();
 const $ = (s) => document.querySelector(s);
@@ -138,6 +139,21 @@ async function runSuite() {
     && mvd.loaded === false && mvd.decoded === 0 && mvd.buffered === 0 && mvd.pending === 0 && mvd.active === 0
     && m.voiceLog.length === 0 && m.listVoices().length === 0,
     `loadVoices()=${mvLoad} dealer=${mvDealer} player=${mvPlayer} preview=${mvPreview} loaded=${mvd.loaded} decoded=${mvd.decoded} buffered=${mvd.buffered} voiceLog=${m.voiceLog.length}`);
+  let mc1 = null, mc2 = null, mc3 = null, mc4 = null, mc5 = null, mcThrew = false;
+  try {
+    mc1 = m.playChips(10);
+    mc2 = m.play('chip');
+    mc3 = m.play('chips_win');
+    m.playChips(2, { variant: 'b' });
+    mc4 = m.playChips(100, { duration: 0.9 });
+    mc5 = m.playChips(1000);
+  } catch (_) { mcThrew = true; }
+  await sleep(150);
+  const mcd = m.getDebugInfo().chips;
+  record('muted/chips silent no-op', mc1 === false && mc2 === false && mc3 === false && mc4 === false && mc5 === false && !mcThrew
+    && mcd.buffered === 0 && mcd.pending === 0 && mcd.active === 0 && mcd.played === 0 && mcd.dynPlayed === 0 && mcd.grains === 0
+    && mcd.grainsFailed === 0 && m.chipLog.length === 0,
+    `playChips(10)=${mc1} play('chip')=${mc2} play('chips_win')=${mc3} dyn=${mc4}/${mc5} buffered=${mcd.buffered} grains=${mcd.grains} played=${mcd.played} chipLog=${m.chipLog.length}`);
   record('muted/no errors', m.errors.length === 0 && m.playCount === 0,
     `errors=${m.errors.length}${m.lastError ? ' last=' + m.lastError : ''}`);
 
@@ -240,6 +256,7 @@ async function runSuite() {
     `muted masterGain=${mg0} play()=${playWhileMuted} unmuted masterGain=${mg1}`);
 
   let voicesSummary = null;
+  let chipsSummary = null;
 
   // ---------- 3) level probe: output amplitude at masterGain, extrapolated to default volumes ----------
   try {
@@ -510,6 +527,194 @@ async function runSuite() {
     record('voices/suite', false, 'threw ' + (e && e.stack || e));
   }
 
+  // ---------- 5) chip sounds: 10 WAVs decode, playChips buckets, SFX remap (inaudible sink) ----------
+  try {
+    const cs = new PKRAudio({ muted: false });
+    await cs.unlock();
+    cs.setVolumes({ master: 0.001, sfx: 0.001, music: 0.001 }); // 1e-6 sink -> inaudible
+    await sleep(350);
+    const csr = cs.ctx.sampleRate;
+    const NAMES = ['chip2_a', 'chip2_b', 'chip2_c', 'chip10_a', 'chip10_b', 'chip10_c', 'chip10_d', 'chip100_a', 'chip100_b', 'chip100_c'];
+    const t0c = performance.now();
+    let loadedN = 0;
+    try { loadedN = await cs.loadChipSounds(); } catch (_) { loadedN = -1; }
+    const loadMsC = Math.round(performance.now() - t0c);
+    const cd0 = cs.getDebugInfo().chips;
+    record('chips/load 10 WAVs + 8 grains', loadedN === 10 && cd0.buffered === 10 && cd0.failed === 0 && cd0.grains === 8 && cd0.grainsFailed === 0 && loadMsC < 5000,
+      `loadChipSounds()=${loadedN}/10 clips + ${cd0.grains}/8 grains decoded in ${loadMsC} ms; buffered=${cd0.buffered} failed=${cd0.failed} grainsFailed=${cd0.grainsFailed}`);
+
+    const chipsIdle = async (timeout = 3000) => {
+      const t = performance.now();
+      while (performance.now() - t < timeout) {
+        if (cs.getDebugInfo().chips.active === 0) return true;
+        await sleep(35);
+      }
+      return false;
+    };
+    const lastChip = () => cs.chipLog[cs.chipLog.length - 1] || null;
+    // chipLog is capped at 24 entries, so detect a new play via the monotonic `played` counter instead of log length
+    const chipCount = () => cs.getDebugInfo().chips.played;
+
+    // play all 10 variants explicitly (one after the other) -> chipLog carries decodeAudioData duration + sampleRate
+    const seen = [];
+    for (const [bucket, letters] of [[2, ['a', 'b', 'c']], [10, ['a', 'b', 'c', 'd']], [100, ['a', 'b', 'c']]]) {
+      for (const L of letters) {
+        await chipsIdle();
+        const p0 = chipCount();
+        cs.playChips(bucket, { variant: L, tag: 'variant' });
+        await sleep(35);
+        const e = lastChip();
+        if (e && chipCount() > p0) seen.push(e);
+      }
+    }
+    await chipsIdle();
+    const seenNames = seen.map((e) => e.name);
+    const allTen = seen.length === 10 && NAMES.every((n) => seenNames.includes(n));
+    const dursOk = seen.every((e) => e.dur >= 0.07 && e.dur <= 1.1 && e.sr === csr);
+    const dyn100 = seen.filter((e) => e.bucket === 100).every((e) => e.dyn === true && e.events === 38 && e.vibrato > 0.3);
+    const meanDur = (b) => {
+      const xs = seen.filter((e) => e.bucket === b).map((e) => e.dur);
+      return xs.reduce((a, b2) => a + b2, 0) / Math.max(1, xs.length);
+    };
+    record('chips/10 variants decode + play', allTen && dursOk && dyn100 && new Set(seenNames).size === 10,
+      seen.map((e) => `${e.name}:${e.dur}s${e.dyn ? '(dyn ' + e.events + 'ev vib ' + e.vibrato + ')' : ''}`).join(' ') + ` | mean 2ch=${meanDur(2).toFixed(2)}s 10ch=${meanDur(10).toFixed(2)}s 100ch=${meanDur(100).toFixed(2)}s @ ${csr} Hz`);
+
+    // buckets by count
+    const bucketOf = async (count, opts) => {
+      await chipsIdle();
+      const p0 = chipCount();
+      const ok = cs.playChips(count, opts);
+      await sleep(30);
+      const e = chipCount() > p0 ? lastChip() : null;
+      return { ok, name: e ? e.name : null, bucket: e ? e.bucket : null, tag: e ? e.tag : null, dur: e ? e.dur : null, dyn: !!(e && e.dyn), count: e ? e.count : null, events: e ? e.events : null };
+    };
+    const b1 = await bucketOf(2);
+    const b2 = await bucketOf(9);
+    const b3 = await bucketOf(25);
+    const b4 = await bucketOf(1200);
+    const b5 = await bucketOf();
+    record('chips/playChips buckets', b1.ok && b1.bucket === 2 && !b1.dyn && b2.ok && b2.bucket === 10 && !b2.dyn && b3.ok && b3.bucket === 100 && b3.dyn && b3.count === 25
+      && b4.ok && b4.bucket === 100 && b4.dyn && b4.count === 1200 && b5.ok && b5.bucket === 10,
+      `2→${b1.name}, 9→${b2.name}, 25→${b3.name} (dyn, ${b3.dur}s), 1200→${b4.name} (dyn, clamp ${b4.count}, ${b4.dur}s), undefined→${b5.name}`);
+
+    // variant pinning (index / letter / full name / mod 3 for the dynamic synth)
+    const v1 = await bucketOf(10, { variant: 3 });
+    const v2 = await bucketOf(2, { variant: 'b' });
+    const v3 = await bucketOf(100, { variant: 'chip100_c' });
+    const v4 = await bucketOf(100, { variant: 5 });
+    const v5 = await bucketOf(100, { variant: 'a' });
+    record('chips/variant select', v1.name === 'chip10_d' && v2.name === 'chip2_b' && v3.name === 'chip100_c' && v4.name === 'chip100_c' && v5.name === 'chip100_a',
+      `${v1.name}, ${v2.name}, ${v3.name} (dyn ${v3.dur}s), ${v4.name}, ${v5.name}`);
+
+    // SFX names remapped onto the WAV buckets (no more tonal _clink / sine chimes)
+    const sfxBucket = async (nm) => {
+      await chipsIdle();
+      const p0 = chipCount();
+      const ok = cs.play(nm);
+      await sleep(30);
+      const e = chipCount() > p0 ? lastChip() : null;
+      return { ok, name: e ? e.name : null, bucket: e ? e.bucket : null, tag: e ? e.tag : null, dyn: !!(e && e.dyn) };
+    };
+    const s1 = await sfxBucket('chip');
+    const s2 = await sfxBucket('chips_push');
+    const s3 = await sfxBucket('chips_win');
+    record("chips/SFX remap 'chip' 'chips_push' 'chips_win'", s1.ok && s1.bucket === 2 && s1.tag === 'sfx' && s2.ok && s2.bucket === 10 && s3.ok && s3.bucket === 100 && s3.dyn,
+      `'chip'→${s1.name} (${s1.bucket}), 'chips_push'→${s2.name} (${s2.bucket}), 'chips_win'→${s3.name} (${s3.bucket}, dyn)`);
+
+    // random variants differ
+    const seen2 = new Set();
+    for (let i = 0; i < 12; i++) { const r = await bucketOf(2); if (r.name) seen2.add(r.name); }
+    record('chips/random variants differ', seen2.size >= 2 && [...seen2].every((n) => NAMES.includes(n)), '2-chip set over 12 calls: ' + [...seen2].sort().join(', '));
+    // dynamic synth: random 100-chip takes vary as well (3 concurrent calls fit under the 6-voice cap)
+    const seenD = new Set();
+    for (let i = 0; i < 5; i++) { await chipsIdle(); const r = await bucketOf(100); if (r.name) seenD.add(r.name); }
+    record('chips/random dyn variants differ', seenD.size >= 2 && [...seenD].every((n) => ['chip100_a', 'chip100_b', 'chip100_c'].includes(n)), '100-chip dyn set over 5 calls: ' + [...seenD].sort().join(', '));
+    await chipsIdle();
+
+    // levels at default volumes (WAV peaks -11.3..-10 dBFS -> master .7 x sfx .8)
+    const anC = cs.ctx.createAnalyser();
+    anC.fftSize = 2048;
+    cs.masterGain.connect(anC);
+    const cb = new Float32Array(anC.fftSize);
+    let cpk = 0;
+    const cprobe = () => { anC.getFloatTimeDomainData(cb); for (let i = 0; i < cb.length; i++) { const x = Math.abs(cb[i]); if (x > cpk) cpk = x; } };
+    const cTimer = setInterval(cprobe, 16);
+    await chipsIdle(); cpk = 0;
+    cs.playChips(100, { variant: 'c' }); await sleep(950); cprobe();
+    const dB100 = Math.round(20 * Math.log10(Math.max(1e-9, cpk * 5.6e5)) * 10) / 10;
+    await chipsIdle(); await sleep(60); cpk = 0;
+    cs.playChips(2, { variant: 'a' }); await sleep(300); cprobe();
+    const dB2 = Math.round(20 * Math.log10(Math.max(1e-9, cpk * 5.6e5)) * 10) / 10;
+    clearInterval(cTimer);
+    record('chips/levels at default volumes', dB100 < -6 && dB100 > -24 && dB2 < -6 && dB2 > -26,
+      `100-chip dyn (variant c, 0.86 s) peak ${dB100} dBFS, chip2_a peak ${dB2} dBFS (master .7 x sfx .8, no clipping)`);
+
+    // ---- dynamic grain synth: render every key count offline with the real grains and check the scaling law
+    // (duration saturates, RMS/mass rises with the stack, peaks never clip thanks to the soft limiter)
+    const dynTable = [];
+    try {
+      const grains = cs.getChipGrains();
+      const sr = csr;
+      const KEYC = [1, 2, 5, 10, 25, 50, 100, 250, 500, 1000];
+      for (const cnt of KEYC) {
+        const plan = chipMovePlan(cnt);
+        const len = Math.ceil(sr * (plan.duration + 0.6));
+        const oc = new OfflineAudioContext(1, len, sr);
+        const t0 = 0.02;
+        scheduleChipMove(oc, oc.destination, grains, cnt, t0);
+        const buf = await oc.startRendering();
+        const x = buf.getChannelData(0);
+        let pk = 0, sq = 0, lastLoud = 0;
+        const i0 = Math.floor(t0 * sr), i1 = Math.min(x.length, Math.floor((t0 + plan.duration) * sr));
+        for (let i = 0; i < x.length; i++) { const a = Math.abs(x[i]); if (a > pk) pk = a; if (a > 0.003) lastLoud = i; }
+        for (let i = i0; i < i1; i++) sq += x[i] * x[i];
+        const rms = Math.sqrt(sq / Math.max(1, i1 - i0));
+        dynTable.push({
+          count: plan.count, dur: plan.duration, events: plan.events.length, vib: plan.vibrato.depth,
+          peakDb: Math.round(20 * Math.log10(pk + 1e-12) * 10) / 10,
+          rmsDb: Math.round(20 * Math.log10(rms + 1e-12) * 10) / 10,
+          targetDb: Math.round(chipRmsTarget(plan.count) * 10) / 10,
+          loudSec: Math.round((lastLoud / sr - t0) * 100) / 100,
+        });
+      }
+      const byC = Object.fromEntries(dynTable.map((r) => [r.count, r]));
+      const rmsOk = dynTable.every((r) => Math.abs(r.rmsDb - r.targetDb) <= 1.5);
+      const rmsRising = dynTable.every((r, i) => i === 0 || r.rmsDb > dynTable[i - 1].rmsDb - 0.2) && byC[1000].rmsDb > byC[100].rmsDb + 3 && byC[100].rmsDb > byC[2].rmsDb + 6;
+      const rmsAnchors = byC[2].rmsDb <= -30 && byC[2].rmsDb >= -32 && byC[10].rmsDb <= -26 && byC[10].rmsDb >= -28.2 && byC[100].rmsDb <= -22 && byC[100].rmsDb >= -24.2 && byC[1000].rmsDb <= -17.4 && byC[1000].rmsDb >= -19.6;
+      const peakOk = dynTable.every((r) => r.peakDb <= -2.4) && byC[1000].peakDb >= -4.2 && byC[100].peakDb >= -7.5 && byC[100].peakDb <= -4.5 && byC[2].peakDb <= -9;
+      const durOk = dynTable.every((r) => Math.abs(r.dur - chipMoveDuration(r.count)) < 0.002) && dynTable.every((r, i) => i === 0 || r.dur > dynTable[i - 1].dur);
+      record('chips/dyn synth scales (OfflineAudioContext, real grains)', rmsOk && rmsRising && rmsAnchors && peakOk && durOk,
+        dynTable.map((r) => `${r.count}ch:${r.dur}s ${r.events}ev rms ${r.rmsDb} (tgt ${r.targetDb}) pk ${r.peakDb}`).join(' | '));
+    } catch (e) {
+      record('chips/dyn synth scales (OfflineAudioContext, real grains)', false, 'threw ' + (e && e.stack || e));
+    }
+
+    // ---- forced duration: playChips(300, {duration: 1.2}) -> the timeline is scaled to fit 1.2 s
+    await chipsIdle();
+    const fp0 = chipCount();
+    const fdOk = cs.playChips(300, { duration: 1.2, variant: 'b', tag: 'forced' });
+    await sleep(30);
+    const fe = chipCount() > fp0 ? lastChip() : null;
+    const fPlan = chipMovePlan(300, { duration: 1.2 });
+    const fLast = fPlan.events[fPlan.events.length - 1].t;
+    const fBedEnd = Math.max(...fPlan.beds.map((b) => b.t + b.dur));
+    const fShort = cs.playChips(300, { duration: 0.65, tag: 'forced' });
+    await sleep(30);
+    const fe2 = lastChip();
+    record('chips/dyn forced duration', fdOk === true && !!fe && fe.dyn === true && fe.dur === 1.2 && fe.count === 300 && fe.name === 'chip100_b'
+      && fLast <= 1.2 + 1e-9 && fBedEnd <= 1.2 + 1e-6 && fe.events === fPlan.events.length && fShort === true && !!fe2 && fe2.dur === 0.65,
+      `playChips(300,{duration:1.2}) → ${fe ? fe.name + ' dyn ' + fe.dur + 's ' + fe.events + ' clacks' : 'none'}; plan last clack ${fLast}s, beds end ${fBedEnd.toFixed(3)}s; forced 0.65 → ${fe2 ? fe2.dur + 's' : 'none'}`);
+    await chipsIdle();
+
+    const cdf = cs.getDebugInfo().chips;
+    record('chips/no errors', cs.errors.length === 0 && cdf.failed === 0 && cdf.grainsFailed === 0 && cdf.dynPlayed >= 10,
+      `errors=${cs.errors.length} failed=${cdf.failed} grainsFailed=${cdf.grainsFailed} decoded=${cdf.buffered} grains=${cdf.grains} played=${cdf.played} dyn=${cdf.dynPlayed}${cdf.lastError ? ' last=' + cdf.lastError : ''}`);
+    chipsSummary = { debug: cdf, log: cs.chipLog.slice(-14), dynTable };
+    try { await cs.ctx.close(); } catch (_) { /* ignore */ }
+  } catch (e) {
+    record('chips/suite', false, 'threw ' + (e && e.stack || e));
+  }
+
   await sleep(120);
   d = u.getDebugInfo();
   record('live/no errors', u.errors.length === 0, `errors=${u.errors.length}${u.lastError ? ' last=' + u.lastError : ''} plays=${u.playCount}`);
@@ -523,6 +728,7 @@ async function runSuite() {
     mutedInstance: m.getDebugInfo(),
     liveInstance: u.getDebugInfo(),
     voices: voicesSummary,
+    chips: chipsSummary,
     winErrors,
     results,
   };
@@ -565,6 +771,34 @@ function buildBoard(interactive = true) {
     a.play(name);
     setStatus('play("' + name + '") → ' + JSON.stringify({ plays: a.playCount, ctx: a.ctx && a.ctx.state }));
   }));
+
+  // ---- chip sounds: 10 WAV variants (2 / 10 / 100 chips)
+  const chipRow = $('#chips');
+  const CHIP_BTNS = [[2, 'a'], [2, 'b'], [2, 'c'], [10, 'a'], [10, 'b'], [10, 'c'], [10, 'd'], [100, 'a'], [100, 'b'], [100, 'c']];
+  if (chipRow) {
+    CHIP_BTNS.forEach(([bucket, letter]) => makeButton(chipRow, `${bucket} · ${letter.toUpperCase()}`, async () => {
+      const a = await getAudio();
+      const ok = a.playChips(bucket, { variant: letter, tag: 'board' });
+      const last = a.chipLog[a.chipLog.length - 1];
+      setStatus(`playChips(${bucket}, {variant:'${letter}'}) → ${ok}${last ? ' — ' + last.name + ' ' + last.dur + 's' + (last.dyn ? ' (dyn ' + last.events + ' clacks, analog mass)' : '') : ''}`);
+    }, 'chipbtn chip' + bucket));
+    // dynamic grain synth: any chip count 1..1000 (+ optional forced duration) scales duration / mass / vibrato
+    const dynWrap = document.createElement('span');
+    dynWrap.className = 'dynwrap';
+    dynWrap.innerHTML = '<input id="chipDynCount" type="number" min="1" max="1000" step="1" value="100" title="chip count (1..1000)">'
+      + '<input id="chipDynDur" type="number" min="0.05" max="8" step="0.05" placeholder="auto" title="optional forced duration (s)">';
+    chipRow.appendChild(dynWrap);
+    makeButton(chipRow, 'PLAY n chips', async () => {
+      const a = await getAudio();
+      const cnt = Number(($('#chipDynCount') || {}).value) || 100;
+      const dv = Number(($('#chipDynDur') || {}).value);
+      const opts = { tag: 'board' };
+      if (Number.isFinite(dv) && dv > 0) opts.duration = dv;
+      const ok = a.playChips(cnt, opts);
+      const last = a.chipLog[a.chipLog.length - 1];
+      setStatus(`playChips(${cnt}${opts.duration ? ', {duration:' + opts.duration + '}' : ''}) → ${ok}${last ? ' — ' + last.name + ' ' + last.dur + 's, ' + last.events + ' clacks, vib ' + last.vibrato : ''}`);
+    }, 'chipbtn chipdyn');
+  }
 
   let ambBtn = {};
   ROOMS.forEach((room) => {
@@ -709,6 +943,8 @@ if (info.isTest && forceManual) {
   // test-mode check of the interactive soundboard layout (no sound is triggered automatically)
   const counts = {
     sfx: document.querySelectorAll('#sfx .btn').length,
+    chips: document.querySelectorAll('#chips .btn').length,
+    chipDynInputs: document.querySelectorAll('#chips .dynwrap input').length,
     voiceBase: document.querySelectorAll('#voiceBase .btn').length,
     voiceDealer: document.querySelectorAll('#voiceDealer .btn').length,
     voiceNum: document.querySelectorAll('#voiceNum .btn').length,
@@ -718,7 +954,7 @@ if (info.isTest && forceManual) {
     enabled: document.querySelectorAll('.panel.board .btn:not(:disabled)').length,
     total: document.querySelectorAll('.panel.board .btn').length,
   };
-  record('manual board built', counts.sfx === SFX_NAMES.length && counts.voiceBase === 17 && counts.voiceDealer === 18 && counts.voiceNum === 8
+  record('manual board built', counts.sfx === SFX_NAMES.length && counts.chips === 11 && counts.chipDynInputs === 2 && counts.voiceBase === 17 && counts.voiceDealer === 18 && counts.voiceNum === 8
     && counts.ambient === 3 && counts.music === 3 && counts.sliders === 3 && counts.enabled === counts.total,
     JSON.stringify(counts));
   logLine('AUDIO-DEV manual board ready ' + JSON.stringify(counts));

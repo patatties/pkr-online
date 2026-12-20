@@ -5,7 +5,7 @@ import { buildRoom } from './rooms.js';
 import { preloadLogos } from './textures.js';
 import { Table3D, TABLE, seatPos, seatFacing, seatAngle, formatChips } from './table3d.js';
 import { Cards3D, CARD_T } from './cards3d.js';
-import { Chips3D } from './chips3d.js';
+import { Chips3D, chipBreakdown, CHIP_H } from './chips3d.js';
 import { Avatar } from './avatar.js';
 import { validateAvatarConfig, defaultAvatarConfig, EMOTE_BY_ID } from './avatarData.js';
 import { ensureAvatarAssets, avatarAssets } from './seat/avatarAssets.js';
@@ -164,6 +164,14 @@ export class PKRWorld {
   _sfx(name) {
     if (!name) return;
     try { if (this.audio && typeof this.audio.play === 'function') this.audio.play(name); } catch (_) {}
+  }
+
+  // chip movement sound sized by chip count (<=3 -> 2 chips, 4-24 -> 10 chips, >=25 -> 100 chips)
+  _chips(count) {
+    try {
+      if (this.audio && typeof this.audio.playChips === 'function') { this.audio.playChips(count); return; }
+    } catch (_) { /* fall through to the mapped SFX name */ }
+    this._sfx('chips_push');
   }
 
   _applyQualitySettings() {
@@ -649,10 +657,12 @@ export class PKRWorld {
       this.scene.remove(this.roomGroup);
       disposeRoomGroup(this.roomGroup);
     }
+    this._clearWinStacks();
     this.room = null; this.roomGroup = null; this.table = null; this.cards = null; this.chips = null;
     this.avatars = []; this.seats = []; this.stacks = [];
     this.holeCards = []; this.holeFaceUp = []; this.holeCount = [];
     this.board = []; this.boardMeshes = []; this.bets = []; this.potStack = null; this.potAmount = 0;
+    this._winStacks = []; this.winInfo = null;
     this.dealer = -1; this.activeSeat = -1; this.dynamic = false; this._dynPlateSeat = null;
     this.tw.items.length = 0;
   }
@@ -896,6 +906,7 @@ export class PKRWorld {
     this._clearSeatCards(i);
     if (!this._handActive) {
       // a new hand is being dealt: the view starts (and stays for the deal) at the hero preset
+      this._clearWinStacks();
       this._handActive = true; this._actedThisHand = 0;
       if (this.dynamic && !this._eventCam) { this._returnHero(5.0); this.dynTimer = 3.8; }
     } else if (this.dynamic && !this._eventCam) {
@@ -1126,13 +1137,13 @@ export class PKRWorld {
     this.chips.group.add(st);
     this.bets[i] = { stack: st, amount: amt };
     this.table.setBetLabel(i, null);
-    this._sfx('chips_push');
+    this._chips(amt);
     await this.tw.add({
       dur: 360, ease: easeOut,
       onUpdate: (p) => {
         st.position.set(lerp(og.x, bp.x, p), TABLE.feltY + 0.002 + Math.sin(Math.PI * p) * 0.035, lerp(og.z, bp.z, p));
       },
-      onComplete: () => { st.position.set(bp.x, TABLE.feltY + 0.002, bp.z); this._sfx('chip'); },
+      onComplete: () => { st.position.set(bp.x, TABLE.feltY + 0.002, bp.z); this._chips(1); },
     });
     if (this.bets[i] && this.bets[i].stack === st) this.table.setBetLabel(i, formatChips(amt));
   }
@@ -1156,12 +1167,32 @@ export class PKRWorld {
       }));
     }
     if (!any) return;
-    this._sfx('chips_push');
+    this._chips(total);
     if (this.dealerOn) this.dealerSpeak('collect');
     await Promise.all(jobs);
     this.potAmount += total;
     this._syncPot();
-    this._sfx('chip');
+    this._chips(2);
+  }
+
+  // Clean up the chip piles that landed on the winners' stack origins in the previous awardPot.
+  _clearWinStacks() {
+    if (!this._winStacks) { this._winStacks = []; return; }
+    for (const g of this._winStacks) { if (g && g.parent) g.parent.remove(g); }
+    this._winStacks.length = 0;
+  }
+
+  // Deterministic timing for the pot-award sweep (seconds). The chip sound gets exactly this length:
+  // small pots ~0.75-0.9 s, big or split pots up to 2.0 s. Driven by the pot's chip breakdown.
+  _winTiming(amount, winnerCount) {
+    const winners = Math.max(1, winnerCount | 0);
+    const share = amount / winners;
+    const parts = chipBreakdown(share, 14);         // denomination piles of one winner's share (largest first)
+    const piles = parts.length * winners;           // one flying pile per group per winner
+    const visual = parts.reduce((sum, p) => sum + p.count, 0) * winners;
+    const chipCount = Math.max(1, Math.min(1000, Math.round(visual + amount / 100)));   // "mass" for the sound + D
+    const D = Math.round(Math.max(0.65, Math.min(2.0, 0.65 + 0.085 * Math.min(piles, 8) + 0.10 * Math.log2(1 + chipCount / 3))) * 100) / 100;
+    return { winners, share, parts, piles, chipCount, D };
   }
 
   async awardPot(winnerSeats) {
@@ -1176,41 +1207,76 @@ export class PKRWorld {
       return;
     }
     const pp = this.table.potPos();
-    const per = amount / winners.length;
-    const stacks = [];
+    const T = this._winTiming(amount, winners.length);
+    const D = T.D, chipCount = T.chipCount;
+    this.winInfo = { amount: Math.round(amount * 100) / 100, winners: winners.slice(), piles: T.piles, chipCount, D };
     if (this.potStack) { this.chips.group.remove(this.potStack); this.potStack = null; }
-    winners.forEach((w, k) => {
-      const st = this.chips.createStack(per, { seed: 11 + k });
-      st.position.set(pp.x, TABLE.feltY + 0.002, pp.z);
-      this.chips.group.add(st);
-      stacks.push({ st, w });
-    });
     this.table.setPotLabel(null);
     this.potAmount = 0;
-    this._sfx('chips_win');
+    this._clearWinStacks();
+
+    // ---- build the flying piles (one per breakdown group per winner, round-robin so split pots alternate) ----
+    const baseY = TABLE.feltY + 0.002;
+    // every pile must land within D: single-pile sweep nearly fills D, multi-pile sweeps stagger and the last lands at D
+    let flight = Math.max(0.34, Math.min(0.95, 0.42 * D + 0.28));
+    if (T.piles === 1) flight = Math.max(0.34, D * 0.93);
+    flight = Math.min(flight, D * 0.92);
+    const step = T.piles > 1 ? Math.max(0.03, Math.min(0.34, (D - flight) / (T.piles - 1))) : 0;   // per-pile stagger (s)
+    const landY = new Map();
+    const flights = []; let order = 0, lastLand = flight;
+    for (let pi = 0; pi < T.parts.length; pi++) {
+      for (let wi = 0; wi < winners.length; wi++) {
+        const w = winners[wi], part = T.parts[pi];
+        const og = this._chipOrigin(w);
+        const g = this.chips._denomStack(part.denom, part.count, 11 + wi * 5 + pi * 3);
+        const yOff = landY.get(w) || 0;
+        landY.set(w, yOff + part.count * CHIP_H + 0.0006);
+        const lx = og.x + Math.sin(pi * 2.1 + wi * 3.3) * 0.004, lz = og.z + Math.cos(pi * 1.7 + wi * 2.9) * 0.004;
+        const sx = pp.x + (wi - (winners.length - 1) / 2) * 0.03, sz = pp.z + (pi % 2 ? 0.02 : -0.02);
+        const delay = order * step;
+        const spin = (wi % 2 ? -1 : 1) * (2.2 + 0.35 * pi);
+        const arc = 0.20 + Math.min(0.34, 0.12 + Math.hypot(lx - sx, lz - sz) * 0.07);
+        g.position.set(sx, baseY, sz);
+        this.chips.group.add(g); this._winStacks.push(g);
+        lastLand = Math.max(lastLand, delay + flight);
+        order++;
+        flights.push(this.tw.add({
+          dur: flight * 1000, delay: delay * 1000, ease: easeInOut,
+          onUpdate: (p) => {
+            const a = Math.sin(Math.PI * p);
+            g.position.set(sx + (lx - sx) * p, baseY + Math.sin(Math.PI * p) * arc + yOff * p * p, sz + (lz - sz) * p);
+            g.rotation.set(a * 0.26, spin * p, a * 0.2 * (spin > 0 ? 1 : -1));
+            const sc = 0.82 + 0.18 * Math.min(1, p * 1.25) + 0.06 * a;
+            g.scale.set(sc, 0.9 + 0.1 * Math.min(1, p * 1.25), sc);
+          },
+          onComplete: () => { g.position.set(lx, baseY + yOff, lz); g.rotation.set(0, 0, 0); g.scale.setScalar(1); },
+        }));
+      }
+    }
+
+    // ---- sound: exactly D seconds, sized by the pot's chip count (feature-detected chipsynth; name fallback) ----
+    let sndOk = false;
+    try {
+      if (this.audio && typeof this.audio.playChips === 'function') { this.audio.playChips(chipCount, { duration: D, tag: 'win' }); sndOk = true; }
+    } catch (_) { sndOk = false; }
+    if (!sndOk) this._sfx('chips_win');
     if (this.dealerOn) this.dealerSpeak('push');
+
+    // ---- win close-up starts right away (arrives ~0.6 s) while the chips fly ----
     const useCam = this.dynamic && this.mode === 'table' && !this._eventCam && !!this.avatars[winners[0]];
     if (useCam) { this._eventCam = true; this._hideLabels(); this._dynPlate(winners[0]); this._setHair('wide', winners[0], 'close'); }
     const camP = useCam ? this._camGo(this._bustGoal(winners[0]), 6.2, 600) : null;
-    const jobs = stacks.map(({ st, w }, idx) => {
-      const og = this._chipOrigin(w);
-      return this.tw.add({
-        dur: 620, delay: idx * 40, ease: easeInOut,
-        onUpdate: (p) => {
-          st.position.set(lerp(pp.x, og.x, p), TABLE.feltY + 0.002 + Math.sin(Math.PI * p) * 0.09, lerp(pp.z, og.z, p));
-          st.scale.setScalar(1 + 0.1 * Math.sin(Math.PI * p));
-        },
-        onComplete: () => { this.chips.group.remove(st); },
-      });
-    });
+
+    await Promise.all(flights);
+    const padMs = Math.round((D - lastLand) * 1000);            // make the presentation last exactly D
+    if (padMs > 16) await this.tw.wait(padMs);
     if (camP) {
-      await Promise.all(jobs); await camP;
-      await this.tw.wait(Math.max(300, 1650 - 700)); // hold the winner close-up ~1.6 s in total
+      await camP;
+      await this.tw.wait(430);                                  // hold the winner close-up ~0.4 s after the last pile lands
       await this._camGo(this._heroGoal(), 5.0, 950);
       this._showLabels(); this._dynPlate(null); this._presetHair('hero'); this._eventCam = false;
-    } else {
-      await Promise.all(jobs);
-      if (this.dynamic && this.mode === 'table') { this._returnHero(4.4); this._presetHair('hero'); }
+    } else if (this.dynamic && this.mode === 'table') {
+      this._returnHero(4.4); this._presetHair('hero');
     }
     this._handActive = false;
     this.dynTimer = Math.max(this.dynTimer, 5.0); // idle on the hero view until the next hand is dealt
@@ -1319,7 +1385,7 @@ export class PKRWorld {
       mode: this.mode, roomId: this.roomId, seatCount: this.seatCount, ready: !!this.ready,
       avatars, fps: this.fps, quality: this.quality, dynamic: this.dynamic, speed: this.speed,
       drawCalls: this.renderer.info.render.calls, triangles: this.renderer.info.render.triangles,
-      fourColor: this.fourColor, pot: this.potAmount, potVisible: !!(this.potStack && this.potStack.parent), preset: this.preset || null,
+      fourColor: this.fourColor, pot: this.potAmount, potVisible: !!(this.potStack && this.potStack.parent), preset: this.preset || null, win: this.winInfo || null,
       dealer: !!this.dealerOn, dealerReady: !!this._dealerAvatar, post: this.postStatus, postActive: this._postActive(), eventCam: !!this._eventCam,
       avatar: this._avatarAssetsReady ? 'seat-v2' : 'loading', avatarError: this._avatarError || null, hair: this._hairState ? `${this._hairState.mode}${this._hairState.focus !== -1 ? ':' + this._hairState.focus : ''}` : null, camera: { yaw: +this.camState.yaw.toFixed(2), pitch: +this.camState.pitch.toFixed(2), dist: +this.camState.dist.toFixed(2), fov: +this.camState.fov.toFixed(1) },
     };
