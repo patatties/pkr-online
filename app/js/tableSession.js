@@ -2,7 +2,7 @@
 // async animation queue → PKRWorld animations → TableHud, plus bankroll/stats/hand-history,
 // cash add-chips, Sit & Go and MTT flows.
 import {
-  store, emit, saveProfile, saveSettings, appendHand, getBankroll, addBankroll, log, normalizeVoice,
+  store, emit, saveProfile, saveSettings, appendHand, getBankroll, addBankroll, log, normalizeVoice, normalizeAvatar, avatarGender,
 } from './store.js';
 import {
   fmtMoney, fmtMoney2, fmtChips, fmtNum, fmtStakes, cardToStr, cardText, delay, clamp, toast, openModal, confirmDialog,
@@ -71,13 +71,13 @@ export class TableSession {
       if (!this.seatVoice) this.seatVoice = new Map();
       for (const c of this.lan.clients) {
         if (!c || c.seat == null) continue;
-        const rec = { clientId: c.clientId, seat: Number(c.seat), name: c.name || 'Player', flag: c.flag || 'gb', avatar: c.avatar || null };
+        const rec = { clientId: c.clientId, seat: Number(c.seat), name: c.name || 'Player', flag: c.flag || 'gb', avatar: c.avatar ? normalizeAvatar(c.avatar) : null };
         this.clientBySeat.set(rec.seat, rec);
         this.clientById.set(rec.clientId, rec);
         this.seatNames[rec.seat] = rec.name;
         this.seatFlags[rec.seat] = rec.flag;
         // a LAN player brings their own voice with their avatar (fallback: deterministic)
-        if (rec.avatar && rec.avatar.voice) this.seatVoice.set(rec.seat, normalizeVoice(rec.avatar.voice, rec.avatar.gender));
+        if (rec.avatar && rec.avatar.voice) this.seatVoice.set(rec.seat, normalizeVoice(rec.avatar.voice, avatarGender(rec.avatar)));
         else if (this.seatVoice && !this.seatVoice.has(rec.seat)) this.seatVoice.set(rec.seat, botVoiceFor(rec.seat, {}));
       }
     }
@@ -1296,8 +1296,8 @@ export class TableSession {
       const nm = String(persona.name || 'Player') + (added ? ' ' + (added + 1) : '');
       let bot = null;
       try { if (ENG && ENG.Bot) bot = new ENG.Bot(persona, nm, mulberry32(((Number((store.info || {}).seed) || 12345) ^ 0xb07) + i * 131 + this.handNo)); } catch (e) { log('Bot ctor: ' + (e && e.message)); }
-      if (this.replaceSeat(i, { name: nm, stack: Math.round(100 * bb * 100) / 100, avatar: persona.avatar || null, flag: persona.flag || 'gb', botId: idx })) {
-        this.bots.set(i, { bot, persona, name: nm, flag: persona.flag || 'gb', avatar: persona.avatar || null, botId: idx });
+      if (this.replaceSeat(i, { name: nm, stack: Math.round(100 * bb * 100) / 100, avatar: persona.avatar ? normalizeAvatar(persona.avatar) : null, flag: persona.flag || 'gb', botId: idx })) {
+        this.bots.set(i, { bot, persona, name: nm, flag: persona.flag || 'gb', avatar: persona.avatar ? normalizeAvatar(persona.avatar) : null, botId: idx });
         if (this.seatVoice) this.seatVoice.set(i, botVoiceFor(i, persona));
         this.seatNames[i] = nm;
         this.seatFlags[i] = persona.flag || 'gb';
@@ -1426,11 +1426,11 @@ export class TableSession {
       const persona = bots[Math.floor(this.rng() * bots.length)] || {};
       let bot = null;
       try { if (ENG && ENG.Bot) bot = new ENG.Bot(persona, nm); } catch (e) { log('Bot ctor: ' + (e && e.message)); }
-      const ok = this.replaceSeat(i, { name: nm, stack: this.startStack, avatar: persona.avatar || null, flag: persona.flag || 'gb' });
+      const ok = this.replaceSeat(i, { name: nm, stack: this.startStack, avatar: persona.avatar ? normalizeAvatar(persona.avatar) : null, flag: persona.flag || 'gb' });
       if (ok) {
         this.mttRemaining -= 1;
         this.refills += 1;
-        this.bots.set(i, { bot, persona, name: nm, flag: persona.flag || 'gb', avatar: persona.avatar || null });
+        this.bots.set(i, { bot, persona, name: nm, flag: persona.flag || 'gb', avatar: persona.avatar ? normalizeAvatar(persona.avatar) : null });
         this.seatFlags[i] = persona.flag || 'gb';
         this.seatNames[i] = nm;
         this.hud.chatLine('sys', '', `${nm} joins the table.`);
@@ -1741,8 +1741,8 @@ export class TableSession {
           const nm = String(persona.name || 'Player') + (added ? ' ' + (added + 1) : '');
           let bot = null;
           try { if (ENG && ENG.Bot) bot = new ENG.Bot(persona, nm); } catch (e) { /* ignore */ }
-          if (this.replaceSeat(i, { name: nm, stack: Math.max(20 * this.bb(), 100 * this.bb()), avatar: persona.avatar || null, flag: persona.flag || 'gb' })) {
-            this.bots.set(i, { bot, persona, name: nm, flag: persona.flag || 'gb', avatar: persona.avatar || null });
+          if (this.replaceSeat(i, { name: nm, stack: Math.max(20 * this.bb(), 100 * this.bb()), avatar: persona.avatar ? normalizeAvatar(persona.avatar) : null, flag: persona.flag || 'gb' })) {
+            this.bots.set(i, { bot, persona, name: nm, flag: persona.flag || 'gb', avatar: persona.avatar ? normalizeAvatar(persona.avatar) : null });
             this.seatFlags[i] = persona.flag || 'gb';
             this.seatNames[i] = nm;
             added += 1;
@@ -1923,13 +1923,13 @@ export async function startTableSession(cfg) {
   const botMap = new Map();
   const mkBot = (i, pick) => {
     const persona = pick.persona || {};
-    engineSeats[i] = { name: pick.name, stack: startStack, avatar: persona.avatar || null, flag: persona.flag || 'gb', botId: pick.idx };
+    engineSeats[i] = { name: pick.name, stack: startStack, avatar: persona.avatar ? normalizeAvatar(persona.avatar) : null, flag: persona.flag || 'gb', botId: pick.idx };
     seatFlags[i] = persona.flag || 'gb'; seatNames[i] = pick.name;
     let bot = null;
     try { bot = new eng.Bot(persona, pick.name, mulberry32((seed ^ 0xb07) + i * 131)); } catch (e) { log('Bot ctor: ' + (e && e.message)); }
-    botMap.set(i, { bot, persona, name: pick.name, flag: persona.flag || 'gb', avatar: persona.avatar || null, botId: pick.idx });
+    botMap.set(i, { bot, persona, name: pick.name, flag: persona.flag || 'gb', avatar: persona.avatar ? normalizeAvatar(persona.avatar) : null, botId: pick.idx });
   };
-  engineSeats[0] = { name: profile.name, stack: startStack, isHero: true, avatar: profile.avatar, flag: profile.flag };
+  engineSeats[0] = { name: profile.name, stack: startStack, isHero: true, avatar: normalizeAvatar(profile.avatar), flag: profile.flag };
   seatFlags[0] = profile.flag || 'gb'; seatNames[0] = profile.name;
   if (kind === 'lan') {
     // humans at their assigned seats; bots fill the rest only when "fill empty seats with bots" is on
@@ -1938,7 +1938,7 @@ export async function startTableSession(cfg) {
       const seat = Number(c && c.seat);
       if (!(seat > 0 && seat < maxSeats) || engineSeats[seat]) continue;
       const nm = String(c.name || 'Player').slice(0, 16) || 'Player';
-      engineSeats[seat] = { name: nm, stack: startStack, avatar: c.avatar || null, flag: c.flag || 'gb' };
+      engineSeats[seat] = { name: nm, stack: startStack, avatar: c.avatar ? normalizeAvatar(c.avatar) : null, flag: c.flag || 'gb' };
       seatFlags[seat] = c.flag || 'gb'; seatNames[seat] = nm;
     }
     if (lanHost.fillBots) {

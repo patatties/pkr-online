@@ -320,32 +320,36 @@ export class Table3D {
     mkBox(back, 0.065, 0.7, 0.065, cWood, -0.28, 0.35, 0); mkBox(back, 0.065, 0.7, 0.065, cWood, 0.28, 0.35, 0);
     mkBox(back, 0.64, 0.1, 0.075, cWood, 0, 0.7, 0); mkBox(back, 0.5, 0.6, 0.085, cSeat, 0, 0.37, 0.03);
     mkBox(back, 0.58, 0.1, 0.08, cWood, 0, 0.74, 0);
-    // chip tray resting on the table edge right in front of the dealer (two rows x six denominations)
-    const tray = new THREE.Group(); tray.position.set(0, 0, 0.33); g.add(tray);
-    mkBox(tray, 0.68, 0.055, 0.24, woodD, 0, T.railTop + 0.026, 0);
-    const liner = new THREE.Mesh(new THREE.PlaneGeometry(0.64, 0.2), new THREE.MeshStandardMaterial({ color: S.railTop, roughness: 0.95 }));
-    liner.rotation.x = -Math.PI / 2; liner.position.set(0, T.railTop + 0.056, 0); tray.add(liner);
-    for (let c = 0; c <= 6; c++) { const r = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.04, 0.2), pipM); r.position.set(-0.32 + c * (0.64 / 6), T.railTop + 0.04, 0); r.castShadow = false; tray.add(r); }
-    for (const lz of [-0.048, 0.048]) { const r = new THREE.Mesh(new THREE.BoxGeometry(0.64, 0.036, 0.012), pipM); r.position.set(0, T.railTop + 0.038, lz - Math.sign(lz) * 0.052); r.castShadow = false; tray.add(r); }
-    if (this.chips && this.chips._denomStack) {
-      const denoms = [1000, 500, 100, 25, 5, 1];
-      for (let c = 0; c < 6; c++) for (let r = 0; r < 2; r++) {
-        const st = this.chips._denomStack(denoms[c], 4 + ((c + r) % 3), c * 2.7 + r + 5);
-        st.position.set(-0.32 + (c + 0.5) * (0.64 / 6), T.railTop + 0.058, r ? 0.048 : -0.048);
-        tray.add(st);
-      }
-    }
-    // card shoe at the dealer's right hand + drop box at his left, both on the padded rail
-    const shoe = new THREE.Group(); shoe.position.set(0.48, T.railTop + 0.005, 0.34); shoe.rotation.y = -0.34; g.add(shoe);
-    mkBox(shoe, 0.17, 0.09, 0.24, woodD, 0, 0.045, 0);
+    // Card-only dealer station (a dealer deals cards, he has NO chip tray / chip stacks):
+    // card shoe on the dealer's side + a small discard rack on the other side, both on the padded rail
+    // well outside the dealer's forearms (hands rest at |x| <= 0.25, z_local 0.49..0.62).
+    const PAD_Y = 0.878;                                  // padded rail top
+    const mkRiser = (parent, w, d) => mkBox(parent, w, 0.022, d, woodD, 0, PAD_Y - 0.007, 0);
+    // card shoe (dealer's side): wooden body with a sloped card-back deck and the dealt-card lip
+    const shoe = new THREE.Group(); shoe.position.set(0.52, PAD_Y + 0.004, 0.305); shoe.rotation.y = -0.30; g.add(shoe);
+    mkRiser(shoe, 0.21, 0.30);
+    mkBox(shoe, 0.17, 0.085, 0.24, woodD, 0, 0.044, 0);
     const backTex = cardBackTexture();
     const cardMat = new THREE.MeshStandardMaterial({ map: backTex, roughness: 0.42 });
-    const ct = new THREE.Mesh(new THREE.PlaneGeometry(0.13, 0.2), cardMat); ct.rotation.x = -Math.PI / 2 - 0.16; ct.position.set(0, 0.098, -0.005); shoe.add(ct);
-    const cf = new THREE.Mesh(new THREE.PlaneGeometry(0.13, 0.06), cardMat); cf.position.set(0, 0.062, 0.122); cf.rotation.x = -0.12; shoe.add(cf);
-    const drop = new THREE.Group(); drop.position.set(-0.48, T.railTop + 0.005, 0.34); drop.rotation.y = 0.26; g.add(drop);
-    mkBox(drop, 0.15, 0.085, 0.19, woodD, 0, 0.043, 0);
-    const slot = new THREE.Mesh(new THREE.PlaneGeometry(0.022, 0.12), new THREE.MeshStandardMaterial({ color: '#050505', roughness: 0.9 }));
-    slot.rotation.x = -Math.PI / 2; slot.position.set(0, 0.088, 0); drop.add(slot);
+    const ct = new THREE.Mesh(new THREE.PlaneGeometry(0.13, 0.2), cardMat); ct.rotation.x = -Math.PI / 2 - 0.16; ct.position.set(0, 0.094, -0.005); shoe.add(ct);
+    const cf = new THREE.Mesh(new THREE.PlaneGeometry(0.13, 0.06), cardMat); cf.position.set(0, 0.060, 0.122); cf.rotation.x = -0.12; shoe.add(cf);
+    const shoeEdge = mkBox(shoe, 0.14, 0.018, 0.03, new THREE.MeshStandardMaterial({ color: S.pip, roughness: 0.3, metalness: 0.82 }), 0, 0.093, 0.115); shoeEdge.castShadow = false;
+    // discard rack (other side): shallow wooden tray with a few face-down mucked cards and a cut card
+    const drop = new THREE.Group(); drop.position.set(-0.52, PAD_Y + 0.004, 0.305); drop.rotation.y = 0.28; g.add(drop);
+    mkRiser(drop, 0.19, 0.26);
+    mkBox(drop, 0.16, 0.016, 0.22, woodD, 0, 0.008, 0);
+    mkBox(drop, 0.16, 0.026, 0.014, woodD, 0, 0.026, 0.103); mkBox(drop, 0.16, 0.026, 0.014, woodD, 0, 0.026, -0.103);
+    mkBox(drop, 0.014, 0.026, 0.22, woodD, 0.073, 0.026, 0); mkBox(drop, 0.014, 0.026, 0.22, woodD, -0.073, 0.026, 0);
+    const liner2 = new THREE.Mesh(new THREE.PlaneGeometry(0.132, 0.192), new THREE.MeshStandardMaterial({ color: S.railTop, roughness: 0.95 }));
+    liner2.rotation.x = -Math.PI / 2; liner2.position.set(0, 0.017, 0); drop.add(liner2);
+    const discMat = new THREE.MeshStandardMaterial({ map: backTex, roughness: 0.42, color: '#d9d6cf' });
+    for (let k = 0; k < 4; k++) {
+      const card = new THREE.Mesh(new THREE.PlaneGeometry(0.105, 0.152), discMat);
+      card.rotation.x = -Math.PI / 2 + (k % 2 ? 0.035 : -0.02); card.rotation.z = (k - 1.5) * 0.16;
+      card.position.set((k - 1.5) * 0.008, 0.021 + k * 0.0022, (k - 1.5) * 0.006); drop.add(card);
+    }
+    const cut = new THREE.Mesh(new THREE.PlaneGeometry(0.105, 0.036), new THREE.MeshStandardMaterial({ color: '#f1e2a8', roughness: 0.7 }));
+    cut.rotation.x = -Math.PI / 2; cut.rotation.z = 0.5; cut.position.set(0.012, 0.0335, -0.004); drop.add(cut);
     // contact shadow under the dealer chair
     const blob = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: makeTex(contactShadowTexture()), transparent: true, opacity: 0.55, depthWrite: false, color: '#000000' }));
     blob.rotation.x = -Math.PI / 2; blob.scale.set(1.3, 1.3, 1); blob.position.set(0, 0.019, 0.02); blob.renderOrder = 1; g.add(blob);

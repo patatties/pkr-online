@@ -1,11 +1,16 @@
-// PKR — AVATAR editor (wardrobe UI): categories, items with prices, colour swatches, Buy / owned,
-// Reset / Undo / Save, unsaved-change tracking. Drives world.showWardrobe / updateWardrobeAvatar.
-import { store, saveProfile, emit, getBankroll, addBankroll, log, normalizeVoice, normalizeTrick, normalizeRoomPref } from '../store.js';
-import { $, $$, h, esc, fmtMoney2, toast, openModal, confirmDialog } from './widgets.js';
-import {
-  loadAvatarData, avatarDataSync, paletteOf, getPath, setPath, avatarSVG, wardrobeBackdropSVG,
-} from './avatarArt.js';
+// PKR — AVATAR editor (wardrobe UI), data-driven from the asset catalog (design.md §16).
+// LOOK tab renders purely from AVATAR_CATALOG.categories (+ catalogItemsFor): model cards, item cards,
+// colour swatches from the catalog — a new catalog item shows up here without any UI code change.
+// Plus VOICES | TRICKS | ROOMS sub-tabs. Reset / Undo / Save with unsaved-change tracking; live preview
+// through world.showWardrobe / world.updateWardrobeAvatar(validateAvatarConfig(...)).
+import { store, saveProfile, emit, log, normalizeVoice, normalizeTrick, normalizeRoomPref } from '../store.js';
+import { $, $$, h, toast } from './widgets.js';
+import { loadAvatarData, avatarSVG, wardrobeBackdropSVG } from './avatarArt.js';
 import { listVoiceDefs, previewVoice, ensureVoicesLoaded, voicesAvailable, TRICK_DEFS, ROOM_DEFS } from './voice.js';
+import {
+  CATALOG, MODELS, categoriesFor, catalogItemsFor, colorsFor, colorHex, itemById, itemAllows, itemName,
+  validateAvatarConfig, legacyViewOf, modelOf, modelGender, lookSummary, HAIR_COLORS,
+} from './lookCatalog.js';
 
 const st = {
   bound: false,
@@ -13,7 +18,6 @@ const st = {
   working: null,
   saved: null,
   history: [],
-  catId: null,
   tab: 'look',
   liveScheduled: false,
   opened: false,
@@ -22,125 +26,85 @@ const st = {
 function clone(o) { return JSON.parse(JSON.stringify(o)); }
 function eq(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
 
-// ── tiny item glyphs (48×48) ─────────────────────────────────────────────────
-function glyph(cat, item, cfg, pal) {
-  const skin = pal.skin[cfg.skin] || '#d9a37d';
-  const hair = pal.hair[cfg.hairColor] || '#3a2a1c';
-  const shirt = pal.clothes[cfg.shirt.color] || '#2f6fb0';
-  const pants = pal.pants[cfg.pants.color] || '#2a3340';
-  const shoes = pal.shoes[cfg.shoes.color] || '#2a2622';
-  const eye = pal.eye[cfg.eyeColor] || '#3d6b8f';
-  const v = item.value;
-  let inner = '';
-  switch (cat) {
-    case 'face': {
-      const rx = v === 1 ? 12 : v === 2 ? 13 : v === 3 ? 10 : 11;
-      const ry = v === 1 ? 12 : v === 2 ? 11 : v === 3 ? 13.5 : 12.5;
-      inner = `<ellipse cx="24" cy="22" rx="${rx}" ry="${ry}" fill="${skin}"/><ellipse cx="19.5" cy="21" rx="1.8" ry="1.4" fill="#fff"/><ellipse cx="28.5" cy="21" rx="1.8" ry="1.4" fill="#fff"/><circle cx="19.5" cy="21" r=".9" fill="${eye}"/><circle cx="28.5" cy="21" r=".9" fill="${eye}"/><path d="M20 28 Q24 31 28 28" fill="none" stroke="#6d2e2a" stroke-width="1.4" stroke-linecap="round"/>`;
-      break;
-    }
-    case 'hairStyle': {
-      const caps = [
-        '',
-        `<path d="M12 22 Q13 10 24 10 Q35 10 36 22 Q31 15 24 15 Q17 15 12 22 Z" fill="${hair}"/>`,
-        `<path d="M12 22 Q12 9 24 9 Q36 9 36 22 Q33 15 26 13 Q19 11 15 17 Z" fill="${hair}"/>`,
-        `<path d="M12 21 L14 10 L18 15 L21 7 L24 14 L27 6 L30 14 L33 9 L36 21 Q31 15 24 15 Q17 15 12 21 Z" fill="${hair}"/>`,
-        `<path d="M11 22 Q10 9 24 9 Q38 9 37 22 L39 40 Q34 38 34 26 Q34 16 24 15 Q14 16 14 26 Q14 38 9 40 Z" fill="${hair}"/>`,
-        `<path d="M12 21 Q13 9 24 9 Q35 9 36 21 Q31 15 24 15 Q17 15 12 21 Z" fill="${hair}"/><circle cx="24" cy="6" r="4.2" fill="${hair}"/>`,
-        `<g fill="${hair}"><circle cx="17" cy="12" r="6"/><circle cx="24" cy="9" r="6.5"/><circle cx="31" cy="12" r="6"/><circle cx="12" cy="19" r="4.5"/><circle cx="36" cy="19" r="4.5"/></g>`,
-        `<path d="M19 14 L21 5 L24 11 L26 5 L29 14 Z" fill="${hair}"/><rect x="18" y="13" width="12" height="4" fill="${hair}"/>`,
-      ];
-      inner = `<ellipse cx="24" cy="24" rx="10.5" ry="12" fill="${skin}"/>${caps[v] || ''}`;
-      break;
-    }
-    case 'facialHair': {
-      const beards = [
-        '',
-        `<ellipse cx="24" cy="29" rx="8" ry="6" fill="${hair}" opacity=".28"/>`,
-        `<path d="M18 27 Q24 23 30 27 Q24 30 18 27 Z" fill="${hair}"/>`,
-        `<path d="M20 28 L24 26 L28 28 L27 34 Q24 37 21 34 Z" fill="${hair}"/>`,
-        `<path d="M14 24 Q15 36 24 36 Q33 36 34 24 Q30 30 24 30 Q18 30 14 24 Z" fill="${hair}"/>`,
-      ];
-      inner = `<ellipse cx="24" cy="22" rx="11" ry="12" fill="${skin}"/><ellipse cx="19.5" cy="20" rx="1.7" ry="1.2" fill="#fff"/><ellipse cx="28.5" cy="20" rx="1.7" ry="1.2" fill="#fff"/><circle cx="19.5" cy="20" r=".8" fill="${eye}"/><circle cx="28.5" cy="20" r=".8" fill="${eye}"/>${beards[v] || ''}`;
-      break;
-    }
-    case 'glasses': {
-      const gs = [
-        '',
-        `<g fill="none" stroke="#1d2226" stroke-width="1.8"><circle cx="19" cy="23" r="5"/><circle cx="29" cy="23" r="5"/><path d="M24 23 Q24 21 24 23"/><path d="M14 22 L11 21"/><path d="M34 22 L37 21"/></g>`,
-        `<g fill="#10161a"><rect x="13" y="18.5" width="10" height="8" rx="3"/><rect x="25" y="18.5" width="10" height="8" rx="3"/><path d="M23 22 H25" stroke="#10161a" stroke-width="1.6"/></g>`,
-      ];
-      inner = `<ellipse cx="24" cy="22" rx="11" ry="12" fill="${skin}"/>${gs[v] || ''}`;
-      break;
-    }
-    case 'hat': {
-      const hats = [
-        '',
-        `<path d="M12 22 Q13 8 24 8 Q35 8 36 22 Z" fill="#2a6fb0"/><path d="M36 20 Q45 21 46 25 Q37 26 33 23 Z" fill="#1f558a"/>`,
-        `<path d="M12 24 Q12 8 24 8 Q36 8 36 24 Z" fill="#b23b3b"/><rect x="11.5" y="20" width="25" height="5" rx="2.5" fill="#8f2c2c"/><circle cx="24" cy="7" r="3.2" fill="#d5d5d5"/>`,
-        `<ellipse cx="24" cy="22" rx="21" ry="4.6" fill="#7a5a34"/><path d="M16 22 Q15 7 24 7 Q33 7 32 22 Z" fill="#8a683c"/><path d="M15 19 Q24 16 33 19 L32.5 22 Q24 19 15.5 22 Z" fill="#3a2a18"/>`,
-        `<ellipse cx="24" cy="20" rx="17" ry="3" fill="#15181c"/><rect x="15" y="3" width="18" height="17" rx="2" fill="#1c2026"/><rect x="15" y="15" width="18" height="3.6" fill="#b23b3b"/>`,
-      ];
-      inner = `<ellipse cx="24" cy="26" rx="10" ry="11" fill="${skin}"/>${hats[v] || ''}`;
-      break;
-    }
-    case 'shirtStyle': {
-      const sleeve = [``, `<path d="M13 20 L8 30 L12 32 L16 24 Z" fill="${shirt}"/><path d="M35 20 L40 30 L36 32 L32 24 Z" fill="${shirt}"/>`, `<path d="M13 20 L8 36 L12 37 L16 25 Z" fill="${shirt}"/><path d="M35 20 L40 36 L36 37 L32 25 Z" fill="${shirt}"/>`, `<path d="M13 20 L8 36 L12 37 L16 25 Z" fill="${shirt}"/><path d="M35 20 L40 36 L36 37 L32 25 Z" fill="${shirt}"/><path d="M17 18 Q24 23 31 18" fill="none" stroke="${shirt}" stroke-width="3.4"/>`, `<path d="M13 20 L8 36 L12 37 L16 25 Z" fill="${shirt}"/><path d="M35 20 L40 36 L36 37 L32 25 Z" fill="${shirt}"/><path d="M24 24 V42" stroke="rgba(0,0,0,.35)" stroke-width="1.6"/>`, ``][v] || '';
-      const body = v === 5
-        ? `<path d="M15 19 L24 36 L33 19 L30 17 L24 28 L18 17 Z" fill="${shirt}"/>`
-        : `<path d="M15 18 Q24 13 33 18 L35 42 H13 Z" fill="${shirt}"/>`;
-      inner = `${sleeve}${body}${v === 1 ? `<path d="M21 17 L24 23 L27 17 Z" fill="rgba(0,0,0,.3)"/>` : ''}`;
-      break;
-    }
-    case 'pantsStyle': {
-      if (v === 3) inner = `<path d="M15 12 H33 L36 42 H12 Z" fill="${pants}"/>`;
-      else if (v === 2) inner = `<rect x="15" y="12" width="18" height="14" rx="2" fill="${pants}"/><rect x="16.5" y="26" width="6" height="14" rx="2" fill="${skin}"/><rect x="25.5" y="26" width="6" height="14" rx="2" fill="${skin}"/>`;
-      else inner = `<path d="M15 12 H33 L34 42 H26 L24 22 L22 42 H14 Z" fill="${pants}"/>`;
-      break;
-    }
-    case 'shoesStyle': {
-      if (v === 1) inner = `<rect x="14" y="12" width="9" height="28" rx="3" fill="${shoes}"/><rect x="25" y="12" width="9" height="28" rx="3" fill="${shoes}"/><rect x="13" y="35" width="11" height="5" rx="2" fill="rgba(0,0,0,.4)"/><rect x="24" y="35" width="11" height="5" rx="2" fill="rgba(0,0,0,.4)"/>`;
-      else if (v === 2) inner = `<path d="M12 30 Q11 24 18 24 L22 30 L22 36 H13 Z" fill="${shoes}"/><path d="M36 30 Q37 24 30 24 L26 30 L26 36 H35 Z" fill="${shoes}"/><path d="M14 29 H20 M28 29 H34" stroke="rgba(255,255,255,.4)" stroke-width="1.6"/>`;
-      else inner = `<path d="M12 24 H22 V32 Q22 37 16 37 H13 Q11 37 11 34 Z" fill="${shoes}"/><path d="M36 24 H26 V32 Q26 37 32 37 H35 Q37 37 37 34 Z" fill="${shoes}"/><path d="M12 34 H22 M26 34 H36" stroke="rgba(0,0,0,.45)" stroke-width="2.4"/>`;
-      break;
-    }
-    case 'accessory': {
-      if (v === 1) inner = `<path d="M15 14 Q24 32 33 14" fill="none" stroke="#e6bb5c" stroke-width="3" stroke-linecap="round"/><circle cx="24" cy="28" r="3.4" fill="#e6bb5c"/>`;
-      else if (v === 2) inner = `<circle cx="24" cy="24" r="10" fill="none" stroke="#c9a24a" stroke-width="4"/><circle cx="24" cy="24" r="6" fill="#0e1a20" stroke="#e6bb5c" stroke-width="1.6"/><path d="M24 20 V24 L27 26" stroke="#e6bb5c" stroke-width="1.4" fill="none"/>`;
-      else inner = `<circle cx="24" cy="24" r="14" fill="none" stroke="rgba(255,255,255,.18)" stroke-width="2" stroke-dasharray="3 3"/><path d="M18 24 H30" stroke="rgba(255,255,255,.3)" stroke-width="2"/>`;
-      break;
-    }
-    default: inner = `<circle cx="24" cy="24" r="12" fill="${skin}"/>`;
+// ── catalog glyphs (48×48) — chosen from the item's asset descriptor ─────────
+function modelGlyph(m) {
+  const head = '<ellipse cx="24" cy="15" rx="7.6" ry="8.6" fill="#e2b48f"/>';
+  if (m && m.gender === 'f') {
+    // Nora — patterned dress, wavy bob
+    return `<svg viewBox="0 0 48 48" aria-hidden="true">${head}
+      <path d="M15 14 Q14 5 24 5 Q34 5 33 14 L34 21 Q30 18 30 13 Q24 15 18 13 Q18 18 14 21 Z" fill="#6a3f24"/>
+      <path d="M17 26 Q24 22 31 26 L35 42 H13 Z" fill="#c2465a"/>
+      <g fill="#ffe3c2" opacity=".85"><circle cx="19" cy="31" r="1.4"/><circle cx="25" cy="29" r="1.4"/><circle cx="30" cy="32" r="1.4"/><circle cx="22" cy="36" r="1.4"/><circle cx="28" cy="38" r="1.4"/><circle cx="17" cy="39" r="1.4"/></g>
+      <path d="M20 24 L24 29 L28 24" fill="none" stroke="#8f2c40" stroke-width="1.6"/>
+    </svg>`;
   }
-  return `<svg viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">${inner}</svg>`;
+  // Lars — shirt & waistcoat, short crop
+  return `<svg viewBox="0 0 48 48" aria-hidden="true">${head}
+    <path d="M16 13 Q15 6 24 6 Q33 6 32 13 Q28 9 24 9 Q20 9 16 13 Z" fill="#33221a"/>
+    <path d="M15 26 Q24 22 33 26 L35 42 H13 Z" fill="#1d3f4c"/>
+    <path d="M20 24 L24 30 L28 24 Z" fill="#e9f2f4"/>
+    <path d="M24 28 L24 42" stroke="#0f2730" stroke-width="1.6"/>
+    <path d="M21 27 L24 31 L27 27 L24 33 Z" fill="#39c9d8"/>
+  </svg>`;
+}
+
+function hairGlyph(style, colorHexVal) {
+  const c = colorHexVal || '#33221a';
+  const face = '<ellipse cx="24" cy="26" rx="10" ry="12" fill="#e2b48f"/><circle cx="18.6" cy="26" r="1.1" fill="#2a1d14"/><circle cx="29.4" cy="26" r="1.1" fill="#2a1d14"/><path d="M21 33 Q24 35.4 27 33" fill="none" stroke="#8a4a3a" stroke-width="1.3" stroke-linecap="round"/>';
+  const cap = `<path d="M13 24 Q13 10 24 10 Q35 10 35 24 Q31 17 24 17 Q17 17 13 24 Z" fill="${c}"/>`;
+  const shapes = {
+    wave: `<path d="M12 30 Q10 12 24 11 Q38 12 36 30 Q38 38 34 40 Q36 32 33 26 Q34 18 24 17 Q14 18 15 26 Q12 32 14 40 Q10 38 12 30 Z" fill="${c}"/>`,
+    crop: cap,
+    knot: `${cap}<circle cx="24" cy="7.6" r="4.6" fill="${c}"/>`,
+    none: '<path d="M15 18 Q19 13 24 13 Q29 13 33 18" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width="1.6" stroke-linecap="round"/>',
+  };
+  return `<svg viewBox="0 0 48 48" aria-hidden="true">${face}${shapes[style] || shapes.crop}</svg>`;
+}
+
+function glassesGlyph(variant, tint) {
+  const face = '<ellipse cx="24" cy="24" rx="11" ry="12.5" fill="#e2b48f"/><circle cx="19.5" cy="23" r="1.2" fill="#2a1d14"/><circle cx="28.5" cy="23" r="1.2" fill="#2a1d14"/>';
+  let g = '';
+  const v = String(variant || 'none');
+  if (v === 'classic' || v === 'round') {
+    // classic wire frame; an optional tint fills the lenses (catalog params)
+    const lens = tint ? `fill="${tint}" fill-opacity=".55"` : 'fill="rgba(210,240,255,.18)"';
+    g = `<g stroke="#1d2226" stroke-width="1.8">${tint ? '' : 'fill="none"'}`
+      + `<circle cx="19.5" cy="23.5" r="4.6" ${lens}/><circle cx="28.5" cy="23.5" r="4.6" ${lens}/>`
+      + '<path d="M24.1 23.5 H23.9 M15 22.6 L12.5 21.6 M33 22.6 L35.5 21.6" fill="none"/></g>';
+  } else if (v === 'sunglasses') {
+    const lens = tint || '#0e1418';
+    g = `<g fill="${lens}"><rect x="13.4" y="19" width="9.4" height="7.6" rx="2.6"/><rect x="25.2" y="19" width="9.4" height="7.6" rx="2.6"/><path d="M22.8 22.4 H25.2" stroke="${lens}" stroke-width="1.8"/></g>`
+      + '<g fill="#fff" opacity=".22"><rect x="15" y="20.4" width="3.4" height="1.6" rx=".8"/><rect x="26.8" y="20.4" width="3.4" height="1.6" rx=".8"/></g>';
+  }
+  return `<svg viewBox="0 0 48 48" aria-hidden="true">${face}${g}</svg>`;
+}
+
+function genericGlyph() {
+  return '<svg viewBox="0 0 48 48" aria-hidden="true"><rect x="10" y="10" width="28" height="28" rx="6" fill="none" stroke="#7fe3ee" stroke-width="2" stroke-dasharray="4 3"/><circle cx="24" cy="24" r="5" fill="#7fe3ee" fill-opacity=".5"/></svg>';
+}
+
+/** Pick the right glyph for a catalog item from its slot + asset descriptor. */
+function itemGlyph(item, colorId) {
+  const slot = item.slot || '';
+  const a = item.asset || null;
+  if (a && a.kind === 'hair') return hairGlyph(a.style, colorHex(item.colors || 'hair', colorId));
+  if (slot === 'hair' && !a) return hairGlyph('crop', colorHex('hair', colorId));
+  if (slot === 'glasses' || (a && a.kind === 'glasses')) {
+    if (!a) return glassesGlyph('none');
+    return glassesGlyph(a.variant || 'classic', a.tint || null);
+  }
+  return genericGlyph();
 }
 
 // ── init / bind ──────────────────────────────────────────────────────────────
 export function initAvatarEditor() {
   if (st.bound) return;
   st.bound = true;
-  const gender = $('#av-gender');
-  if (gender) gender.addEventListener('click', (e) => {
-    const b = e.target.closest('[data-gender]');
-    if (!b || !st.working) return;
-    if (st.working.gender === b.dataset.gender) return;
-    pushHistory();
-    st.working.gender = b.dataset.gender;
-    applyChange();
-  });
-  const cats = $('#av-cats');
-  if (cats) cats.addEventListener('click', (e) => {
-    const b = e.target.closest('.av-cat');
-    if (!b) return;
-    st.catId = b.dataset.cat;
-    renderCats(); renderItems();
-  });
-  const items = $('#av-items');
-  if (items) items.addEventListener('click', (e) => {
-    const sw = e.target.closest('.av-swatch');
-    if (sw) { pickSwatch(Number(sw.dataset.i)); return; }
-    const it = e.target.closest('.av-item');
-    if (it) pickItem(it.dataset.id);
+  const look = $('#av-look');
+  if (look) look.addEventListener('click', (e) => {
+    const mb = e.target.closest('.av-model'); if (mb && mb.dataset.model) { pickModel(mb.dataset.model); return; }
+    const cb = e.target.closest('.av-color'); if (cb && cb.dataset.set && cb.dataset.color) { pickColor(cb.dataset.set, cb.dataset.color); return; }
+    const ib = e.target.closest('.av-opt'); if (ib && ib.dataset.item) { pickItem(ib.dataset.item); return; }
   });
   const reset = $('#av-reset'); if (reset) reset.addEventListener('click', doReset);
   const undo = $('#av-undo'); if (undo) undo.addEventListener('click', doUndo);
@@ -176,7 +140,8 @@ export function setAvatarTab(tab) {
   st.tab = t;
   $$('.av-tab').forEach((b) => b.classList.toggle('on', b.dataset.avtab === t));
   $$('.av-sub').forEach((p) => p.classList.toggle('hidden', p.dataset.avpane !== t));
-  if (t === 'voices') renderVoices();
+  if (t === 'look') renderLook();
+  else if (t === 'voices') renderVoices();
   else if (t === 'tricks') renderTricks();
   else if (t === 'rooms') renderRooms();
 }
@@ -209,7 +174,7 @@ function renderVoices() {
   const wrap = $('#av-voices');
   if (!wrap || !st.working) return;
   const defs = listVoiceDefs();
-  const cur = normalizeVoice(st.working.voice, st.working.gender);
+  const cur = normalizeVoice(st.working.voice, modelGender(st.working.model));
   wrap.innerHTML = '';
   for (const v of defs) {
     const on = v.id === cur;
@@ -237,7 +202,7 @@ function renderVoices() {
 
 function pickVoice(id) {
   if (!st.working) return;
-  const nid = normalizeVoice(id, st.working.gender);
+  const nid = normalizeVoice(id, modelGender(st.working.model));
   if (st.working.voice === nid) return;
   pushHistory();
   st.working.voice = nid;
@@ -317,25 +282,153 @@ function pickRoom(id) {
   applyChange();
 }
 
-function currentCat() {
-  const d = avatarDataSync();
-  return d.categories.find((c) => c.id === st.catId) || d.categories[0];
+// ── LOOK tab: rendered purely from AVATAR_CATALOG.categories ────────────────
+function renderModelCards(av) {
+  const wrap = h('div', { class: 'av-models' });
+  for (const m of MODELS) {
+    const on = av.model === m.id;
+    const card = h('button', { class: 'av-model' + (on ? ' on' : ''), dataset: { model: m.id }, title: `${m.name} — ${m.desc || ''}` });
+    card.append(
+      h('div', { class: 'av-model-thumb', html: modelGlyph(m) }),
+      h('div', { class: 'av-model-info' },
+        h('b', { text: m.name }),
+        h('small', { text: m.desc || '' }),
+        h('em', { text: m.gender === 'f' ? 'Female' : 'Male' }),
+      ),
+    );
+    if (on) card.append(h('span', { class: 'av-voice-tag', text: 'Selected' }));
+    wrap.append(card);
+  }
+  return wrap;
+}
+
+function renderItemCards(slot, items, cur, colorId) {
+  const row = h('div', { class: 'av-item-row' });
+  for (const it of items) {
+    const on = cur.id === it.id;
+    const card = h('button', { class: 'av-opt' + (on ? ' on' : ''), dataset: { item: it.id, slot }, title: it.name || it.id });
+    card.append(
+      h('div', { class: 'av-opt-thumb', html: itemGlyph(it, on ? (cur.color || colorId) : null) }),
+      h('span', { class: 'av-opt-name', text: it.name || it.id }),
+    );
+    if (on) card.append(h('span', { class: 'av-opt-on', text: 'Selected' }));
+    row.append(card);
+  }
+  return row;
+}
+
+function renderSwatches(setName, colors, curColor) {
+  const wrap = h('div', { class: 'av-colors' });
+  for (const c of colors) {
+    const on = c.id === curColor;
+    const hex = colorHex(setName, c.id);
+    const b = h('button', { class: 'av-color' + (on ? ' on' : ''), dataset: { set: setName, color: c.id }, title: c.name });
+    b.append(
+      h('span', { class: 'av-color-chip', style: { background: `linear-gradient(155deg, ${hex} 0%, ${hex} 55%, rgba(255,255,255,.28) 100%)` } }),
+      h('span', { class: 'av-color-name', text: c.name }),
+    );
+    wrap.append(b);
+  }
+  return wrap;
+}
+
+function renderLook() {
+  const wrap = $('#av-look');
+  if (!wrap || !st.working) return;
+  const av = validateAvatarConfig(st.working);
+  const scrollTop = wrap.scrollTop;
+  wrap.innerHTML = '';
+  for (const cat of categoriesFor(av.model)) {
+    const type = cat.type || (cat.slot === 'model' ? 'model' : 'items');
+    const block = h('div', { class: 'av-block', dataset: { block: cat.id, type } });
+    const head = h('div', { class: 'av-block-head' }, h('span', { text: cat.label || cat.id }));
+    if (type === 'model') {
+      head.append(h('span', { class: 'muted', text: cat.hint || 'Base character' }));
+      block.append(head, renderModelCards(av));
+      wrap.append(block);
+      continue;
+    }
+    const slot = cat.slot || cat.id;
+    const items = catalogItemsFor(slot, av.model);
+    if (!items.length) continue;                       // never show empty categories
+    const cur = av.slots[slot] || { id: items[0].id };
+    const curItem = itemById(cur.id) || (items.find((i) => i.id === cur.id)) || items[0];
+    const setName = cat.colors || (curItem && curItem.colors) || null;
+    const colors = setName ? colorsFor(setName) : [];
+    const hasColors = !!(curItem && curItem.colors && colors.length);
+    if (hasColors) {
+      const cname = (colors.find((c) => c.id === cur.color) || {}).name || curItem.defaultColor || '';
+      head.append(h('span', { class: 'muted', text: `${curItem.name || ''}${cname ? ' · ' + cname : ''}` }));
+    } else if (cat.hint) {
+      head.append(h('span', { class: 'muted', text: cat.hint }));
+    }
+    block.append(head, renderItemCards(slot, items, cur, cur.color));
+    if (hasColors) block.append(renderSwatches(setName, colors, cur.color));
+    wrap.append(block);
+  }
+  wrap.scrollTop = scrollTop;
+}
+
+/** Re-run validateAvatarConfig on the working avatar (keeps voice/trick/roomPref, fills/falls back per catalog). */
+function sanitizeWorking() {
+  if (!st.working) return;
+  const v = validateAvatarConfig(st.working);
+  for (const k of Object.keys(st.working)) delete st.working[k];
+  Object.assign(st.working, v);
+}
+
+function setSlot(slot, next) {
+  if (!st.working.slots || typeof st.working.slots !== 'object') st.working.slots = {};
+  st.working.slots[slot] = next;
+}
+
+function pickModel(id) {
+  if (!st.working || !MODELS.some((m) => m.id === id)) return;
+  if (st.working.model === id) return;
+  pushHistory();
+  st.working.model = id;
+  // items not allowed for the new model fall back per catalog (e.g. Bald → Wavy bob for Nora)
+  sanitizeWorking();
+  applyChange();
+}
+
+function pickItem(itemId) {
+  if (!st.working) return;
+  const it = itemById(itemId);
+  if (!it || !it.slot || !itemAllows(itemId, st.working.model)) return;
+  const cur = (st.working.slots && st.working.slots[it.slot]) || {};
+  if (cur.id === itemId) return;
+  pushHistory();
+  const next = { id: itemId };
+  if (it.colors && cur.color && colorsFor(it.colors).some((c) => c.id === cur.color)) next.color = cur.color;
+  setSlot(it.slot, next);
+  sanitizeWorking();
+  applyChange();
+}
+
+function pickColor(setName, colorId) {
+  if (!st.working || !st.working.slots) return;
+  const colors = colorsFor(setName);
+  if (!colors.some((c) => c.id === colorId)) return;
+  // find the slot whose current item accepts this colour set
+  let slot = null;
+  for (const [k, s] of Object.entries(st.working.slots)) {
+    if (!s || !s.id) continue;
+    const it = itemById(s.id);
+    if (it && it.colors === setName) { slot = k; break; }
+  }
+  if (!slot) return;
+  if (st.working.slots[slot].color === colorId) return;
+  pushHistory();
+  st.working.slots[slot].color = colorId;
+  sanitizeWorking();
+  applyChange();
 }
 
 function pushHistory() {
   if (!st.working) return;
   st.history.push(clone(st.working));
   if (st.history.length > 40) st.history.shift();
-}
-
-function isOwned(item) {
-  if (!item) return true;
-  if (!item.price || item.price <= 0) return true;
-  const p = store.profile;
-  if (!p) return true;
-  if (item.id && (p.owned || []).includes(item.id)) return true;
-  // legacy/saved configs: an equipped item counts as owned
-  return false;
 }
 
 // ── open / close ─────────────────────────────────────────────────────────────
@@ -345,25 +438,18 @@ export async function openAvatarEditor(opts = {}) {
   const p = store.profile;
   if (!p) return;
   st.firstRun = !!opts.firstRun;
-  st.working = clone(p.avatar);
-  // migrate: older saved profiles may lack voice / trick / roomPref
-  st.working.voice = normalizeVoice(st.working.voice, st.working.gender);
+  st.working = validateAvatarConfig(clone(p.avatar));
+  st.working.voice = normalizeVoice(st.working.voice, modelGender(st.working.model));
   st.working.trick = normalizeTrick(st.working.trick);
   st.working.roomPref = normalizeRoomPref(st.working.roomPref);
-  st.saved = clone(p.avatar);
-  st.saved.voice = st.working.voice; st.saved.trick = st.working.trick; st.saved.roomPref = st.working.roomPref;
+  st.saved = clone(st.working);
   st.history = [];
-  const d = avatarDataSync();
-  if (!st.catId || !d.categories.some((c) => c.id === st.catId)) {
-    st.catId = (d.categories.find((c) => c.id === 'hairStyle') || d.categories[0]).id;
-  }
   st.opened = true;
   const save = $('#av-save'); if (save) save.textContent = st.firstRun ? 'Save & enter lobby' : 'Save';
   const savedMsg = $('#av-saved-msg'); if (savedMsg) savedMsg.classList.remove('show');
   renderAll();
   setAvatarTab(st.tab);
   mountBackdrop();
-  updateWallet();
   applyLive(true);
   // load the real voice list in the background; re-render the cards when it arrives
   ensureVoicesLoaded().then(() => { if (st.opened) renderVoices(); }).catch(() => {});
@@ -383,12 +469,13 @@ export function discardAvatar() {
   if (st.saved) st.working = clone(st.saved);
   st.history = [];
   renderAll();
+  applyLive(true);
 }
 
 /** Save working avatar into the profile + disk. Returns true when saved. */
 export async function saveAvatarEditor() {
   if (!st.working || !store.profile) return false;
-  store.profile.avatar = clone(st.working);
+  store.profile.avatar = validateAvatarConfig(clone(st.working));
   st.saved = clone(st.working);
   st.history = [];
   await saveProfile();
@@ -400,7 +487,7 @@ export async function saveAvatarEditor() {
 async function doSave(enterLobby) {
   if (st.firstRun) {
     // first run always saves and enters the lobby
-    store.profile.avatar = clone(st.working);
+    store.profile.avatar = validateAvatarConfig(clone(st.working));
     st.saved = clone(st.working);
     st.history = [];
     await saveProfile();
@@ -427,17 +514,12 @@ function mountBackdrop() {
   const fb = $('#av-fallback');
   if (!fb) return;
   if (!store.worldAvailable) {
-    fb.innerHTML = wardrobeBackdropSVG() + `<div class="av-figure">${avatarSVG(st.working)}</div>`;
+    fb.innerHTML = wardrobeBackdropSVG() + `<div class="av-figure">${avatarSVG(legacyViewOf(st.working))}</div>`;
     fb.classList.remove('hidden');
   } else {
     fb.classList.add('hidden');
     fb.innerHTML = '';
   }
-}
-
-function updateWallet() {
-  const el = $('#av-bankroll');
-  if (el) el.textContent = fmtMoney2(getBankroll());
 }
 
 // ── changes ──────────────────────────────────────────────────────────────────
@@ -454,65 +536,21 @@ function applyLive(force = false) {
     requestAnimationFrame(() => {
       st.liveScheduled = false;
       const w = store.world;
+      const cfg = validateAvatarConfig(clone(st.working));
       if (w && typeof w.updateWardrobeAvatar === 'function' && store.worldAvailable) {
-        try { w.updateWardrobeAvatar(clone(st.working)); } catch (e) { log('updateWardrobeAvatar: ' + e.message); }
+        try {
+          const p = w.updateWardrobeAvatar(cfg);
+          if (p && typeof p.catch === 'function') p.catch((e) => log('updateWardrobeAvatar: ' + (e && e.message)));
+          // close-up hair detail in the wardrobe if the world exposes it
+          if (typeof w.setHairDetail === 'function') { try { w.setHairDetail('close'); } catch (e) { /* optional */ } }
+          else if (typeof w.setWardrobeHairDetail === 'function') { try { w.setWardrobeHairDetail('close'); } catch (e) { /* optional */ } }
+        } catch (e) { log('updateWardrobeAvatar: ' + e.message); }
       } else if (!store.worldAvailable) {
         const fig = $('#av-fallback .av-figure');
-        if (fig) fig.innerHTML = avatarSVG(st.working);
+        if (fig) fig.innerHTML = avatarSVG(legacyViewOf(cfg));
       }
     });
   }
-}
-
-function pickSwatch(index) {
-  const cat = currentCat();
-  if (!cat || cat.type !== 'swatch' || !st.working) return;
-  if (getPath(st.working, cat.field) === index) return;
-  pushHistory();
-  setPath(st.working, cat.field, index);
-  applyChange();
-}
-
-function pickItem(id) {
-  const cat = currentCat();
-  if (!cat || cat.type !== 'options' || !st.working) return;
-  const item = (cat.items || []).find((i) => i.id === id);
-  if (!item) return;
-  if (!isOwned(item)) {
-    buyItem(cat, item);
-    return;
-  }
-  if (getPath(st.working, cat.field) === item.value) return;
-  pushHistory();
-  setPath(st.working, cat.field, item.value);
-  applyChange();
-}
-
-async function buyItem(cat, item) {
-  const price = Number(item.price) || 0;
-  const bank = getBankroll();
-  if (bank < price) {
-    toast(`Not enough chips for ${item.name} (${fmtMoney2(price)}).`, 'err');
-    return;
-  }
-  const ok = await confirmDialog({
-    title: 'Buy item',
-    text: `Buy <b>${esc(item.name)}</b> for <b>${fmtMoney2(price)}</b>?<br><span class="muted">Your bankroll: ${fmtMoney2(bank)} → ${fmtMoney2(bank - price)}</span>`,
-    okLabel: 'Buy',
-    cancelLabel: 'Cancel',
-  });
-  if (!ok) return;
-  if (getBankroll() < price) { toast('Not enough chips.', 'err'); return; }
-  addBankroll(-price);
-  if (!store.profile.owned) store.profile.owned = [];
-  if (!store.profile.owned.includes(item.id)) store.profile.owned.push(item.id);
-  await saveProfile();
-  pushHistory();
-  setPath(st.working, cat.field, item.value);
-  updateWallet();
-  toast(`Purchased ${item.name}`, 'ok');
-  applyChange();
-  emit('bankroll', getBankroll());
 }
 
 function doReset() {
@@ -542,63 +580,16 @@ function updateDirty() {
 }
 
 function renderAll() {
-  const g = $('#av-gender');
-  if (g && st.working) $$('.seg', g).forEach((b) => b.classList.toggle('on', b.dataset.gender === st.working.gender));
-  renderCats();
-  renderItems();
+  renderLook();
   if (st.tab === 'voices') renderVoices();
   else if (st.tab === 'tricks') renderTricks();
   else if (st.tab === 'rooms') renderRooms();
   updateDirty();
 }
 
-function renderCats() {
-  const wrap = $('#av-cats');
-  if (!wrap) return;
-  const d = avatarDataSync();
-  wrap.innerHTML = '';
-  for (const c of d.categories) {
-    wrap.append(h('button', { class: 'av-cat' + (c.id === st.catId ? ' on' : ''), dataset: { cat: c.id }, text: c.label }));
-  }
-}
-
-function renderItems() {
-  const wrap = $('#av-items');
-  if (!wrap || !st.working) return;
-  const cat = currentCat();
-  const title = $('#av-cat-title'); if (title) title.textContent = cat.label;
-  wrap.innerHTML = '';
-  if (cat.type === 'swatch') {
-    const hint = $('#av-cat-hint'); if (hint) hint.textContent = 'Colours are always free';
-    const colors = paletteOf(cat.palette);
-    const row = h('div', { class: 'av-swatch-row' });
-    const cur = getPath(st.working, cat.field);
-    colors.forEach((col, i) => {
-      const b = h('button', { class: 'av-swatch' + (cur === i ? ' on' : ''), dataset: { i }, title: col, style: { background: col } });
-      row.append(b);
-    });
-    wrap.append(row);
-    return;
-  }
-  const hint = $('#av-cat-hint'); if (hint) hint.textContent = 'Unlock items with your bankroll';
-  const d = avatarDataSync();
-  const pal = d.palette;
-  const curVal = getPath(st.working, cat.field);
-  for (const item of cat.items || []) {
-    const owned = isOwned(item);
-    const eqp = curVal === item.value;
-    const el = h('button', {
-      class: 'av-item' + (eqp ? ' eq' : '') + (!owned ? ' locked' : ''),
-      dataset: { id: item.id },
-      title: owned ? item.name : `Buy ${item.name} — ${fmtMoney2(item.price)}`,
-    });
-    el.append(
-      h('div', { class: 'thumb', html: glyph(cat.id, item, st.working, pal) }),
-      h('div', { class: 'nm', text: item.name }),
-    );
-    if (!owned) el.append(h('div', { class: 'buy', text: 'Buy ' + fmtMoney2(item.price) }));
-    else if (item.price > 0) el.append(h('div', { class: 'owned', text: 'Owned' }));
-    else el.append(h('div', { class: 'tag', text: eqp ? 'Equipped' : 'Free' }));
-    wrap.append(el);
-  }
+// ── debug/helpful exports for the harness ────────────────────────────────────
+export function getAvatarEditorDebug() {
+  if (!st.working) return null;
+  const av = validateAvatarConfig(st.working);
+  return { working: av, dirty: isAvatarDirty(), summary: lookSummary(av), categories: categoriesFor(av.model).map((c) => c.id), tab: st.tab };
 }

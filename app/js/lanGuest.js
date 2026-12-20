@@ -1,6 +1,6 @@
 // PKR — LAN guest session. Joins a host game over pkrAPI.lan and renders the table from the
 // host's sanitised `ev` stream (own hole cards only, turn legal only for its own seat).
-import { store, emit, log, appendHand, saveProfile, saveSettings, normalizeVoice } from './store.js';
+import { store, emit, log, appendHand, saveProfile, saveSettings, normalizeVoice, normalizeAvatar, avatarGender } from './store.js';
 import { fmtMoney, fmtMoney2, fmtChips, fmtNum, fmtStakes, cardText, delay, clamp, toast, openModal, cardToStr } from './ui/widgets.js';
 import { TableHud, EMOTES } from './ui/tableHud.js';
 import { heroStrength, loadEvaluator } from './ui/strength.js';
@@ -115,9 +115,11 @@ export class LanGuestSession {
     for (let i = 0; i < this.maxSeats; i++) {
       const m = cfg.seatMeta ? cfg.seatMeta[i] : null;
       if (m) {
-        this.seatMeta[i] = { seat: i, name: m.name || 'Player', flag: m.flag || 'gb', avatar: m.avatar || null, voice: m.voice || null, isHero: i === this.seat };
-        const v = i === this.seat ? normalizeVoice(prof.avatar && prof.avatar.voice, prof.avatar && prof.avatar.gender)
-          : (m.voice ? normalizeVoice(m.voice, m.avatar && m.avatar.gender) : botVoiceFor(i, {}));
+        // only validated catalog configs (AvatarConfig v2) cross the wire and reach the world
+        const av = m.avatar ? normalizeAvatar(m.avatar) : null;
+        this.seatMeta[i] = { seat: i, name: m.name || 'Player', flag: m.flag || 'gb', avatar: av, voice: m.voice || null, isHero: i === this.seat };
+        const v = i === this.seat ? normalizeVoice(prof.avatar && prof.avatar.voice, avatarGender(prof.avatar))
+          : (m.voice ? normalizeVoice(m.voice, av ? avatarGender(av) : 'm') : botVoiceFor(i, {}));
         this.seatVoice.set(i, v);
       }
       this.stacks[i] = cfg.stacks && cfg.stacks[i] != null ? Number(cfg.stacks[i]) : null;
@@ -172,7 +174,7 @@ export class LanGuestSession {
   bb() { return this.blinds.bb; }
   isCash() { return true; }
   // ── fidelity: voices ─────────────────────────────────────────────────────
-  voiceOf(seat) { return this.seatVoice.get(seat) || (Number(seat) === this.seat ? normalizeVoice((store.profile && store.profile.avatar && store.profile.avatar.voice), store.profile && store.profile.avatar && store.profile.avatar.gender) : botVoiceFor(seat, {})); }
+  voiceOf(seat) { return this.seatVoice.get(seat) || (Number(seat) === this.seat ? normalizeVoice((store.profile && store.profile.avatar && store.profile.avatar.voice), avatarGender(store.profile && store.profile.avatar)) : botVoiceFor(seat, {})); }
   dealer(line) { if (line) dealerVoice(line); }
   sayVoice(seat, base) { if (base) playerVoice(this.voiceOf(seat), base); }
   // logical engine seat → visual chair index: the guest always sits at the bottom-centre chair
@@ -309,8 +311,9 @@ export class LanGuestSession {
         const s = seats[i] || null;
         if (s) {
           const prev = this.seatMeta[i] || {};
-          this.seatMeta[i] = { seat: i, name: s.name || prev.name || 'Player', flag: s.flag || prev.flag || 'gb', avatar: s.avatar || prev.avatar || null, voice: s.voice || prev.voice || null, isHero: i === this.seat };
-          if (s.voice) this.seatVoice.set(i, normalizeVoice(s.voice, s.avatar && s.avatar.gender));
+          const nav = s.avatar ? normalizeAvatar(s.avatar) : (prev.avatar || null);
+          this.seatMeta[i] = { seat: i, name: s.name || prev.name || 'Player', flag: s.flag || prev.flag || 'gb', avatar: nav, voice: s.voice || prev.voice || null, isHero: i === this.seat };
+          if (s.voice) this.seatVoice.set(i, normalizeVoice(s.voice, nav ? avatarGender(nav) : 'm'));
           if (s.stack != null) this.stacks[i] = Number(s.stack) || 0;
           this.status[i] = s.status === 'folded' ? 'folded' : (this.status[i] === 'winner' ? '' : this.status[i] || '');
           if (s.status === 'folded') this.folded.add(i);

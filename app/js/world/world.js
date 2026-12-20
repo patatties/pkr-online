@@ -7,7 +7,8 @@ import { Table3D, TABLE, seatPos, seatFacing, seatAngle, formatChips } from './t
 import { Cards3D, CARD_T } from './cards3d.js';
 import { Chips3D } from './chips3d.js';
 import { Avatar } from './avatar.js';
-import { normalizeAvatarConfig, defaultAvatarConfig, EMOTE_BY_ID } from './avatarData.js';
+import { validateAvatarConfig, defaultAvatarConfig, EMOTE_BY_ID } from './avatarData.js';
+import { ensureAvatarAssets, avatarAssets } from './seat/avatarAssets.js';
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const easeInOut = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
@@ -44,18 +45,16 @@ function presetFor(name, seatCount) {
   if (!p) return null;
   return p[seatCount > 6 ? 10 : 6] || p[6];
 }
-const WARDROBE_CAM = { tx: 0.36, ty: 0.95, tz: 0.0, yaw: 0.0, pitch: 0.05, dist: 3.05, fov: 36 };
+const WARDROBE_CAM = { tx: 0.608, ty: 0.944, tz: 0.0, yaw: 0.0, pitch: 0.045, dist: 2.964, fov: 39.2 };
 
 // Dealer sits at the top-centre of the table on the far long side, directly opposite the hero
 // camera (the seat layout keeps the top-centre slot free for him). Verified inside the HUD-safe framing.
 const DEALER_SPOT = { x: 0, z: -1.16 };
 function dealerConfig(n) {
-  // distinctive croupier outfit: dark suit jacket, white shirt collar, black chinos, dress shoes, watch
-  return normalizeAvatarConfig(n > 6
-    ? { gender: 'f', skin: 1, face: 0, hairStyle: 4, hairColor: 2, facialHair: 0, eyeColor: 1, glasses: 0, hat: 0,
-        shirt: { style: 4, color: 7 }, pants: { style: 1, color: 2 }, shoes: { style: 1, color: 1 }, accessory: 2 }
-    : { gender: 'm', skin: 1, face: 0, hairStyle: 1, hairColor: 1, facialHair: 1, eyeColor: 1, glasses: 0, hat: 0,
-        shirt: { style: 4, color: 7 }, pants: { style: 1, color: 2 }, shoes: { style: 1, color: 1 }, accessory: 2 });
+  // dealer look from the catalog: Lars (bm04) short crop / espresso for 6 seats, Nora (fp02) high knot / chestnut for 10
+  return validateAvatarConfig(n > 6
+    ? { v: 2, model: 'fp02', slots: { hair: { id: 'hair.knot', color: 'chestnut' }, glasses: { id: 'glasses.none' } }, voice: 'f2', trick: 'shuffle', roomPref: 'auto' }
+    : { v: 2, model: 'bm04', slots: { hair: { id: 'hair.crop', color: 'espresso' }, glasses: { id: 'glasses.none' } }, voice: 'm2', trick: 'shuffle', roomPref: 'auto' });
 }
 
 class TweenRunner {
@@ -145,11 +144,16 @@ export class PKRWorld {
     this.dynamic = false; this.dynTimer = 0; this.dynLastKind = ''; this.dynLastSeat = -1;
     this.wardrobe = null; this.wardrobeYaw = 0.16;
     this.dealerOn = false; this._dealerAvatar = null; this._dealerSeatCount = 0;
+    this._avatarAssetsReady = false; this._avatarError = null; this._hairState = null;
     this._eventCam = false; this._handActive = false; this.composer = null; this._Post = null; this.postStatus = 'pending'; this._postTried = false;
     this._composerKey = ''; this.bloomPass = null; this.vignettePass = null;
 
     this._applyQualitySettings();
     this._kickPost();
+    // soft portrait fill that rides with the camera (keeps faces readable in close-ups without flattening the rooms)
+    this.camFill = new THREE.PointLight('#ffeede', 0, 7, 1.45); this.camFill.castShadow = false; this.scene.add(this.camFill);
+    // preload the seat-avatar package (GLB rigs + hair library) in the background
+    this.ensureAvatarAssets().catch((e) => { this._avatarError = String((e && e.message) || e); });
     this._bindPointer();
     this._last = performance.now();
     this._tick = this._tick.bind(this);
@@ -255,6 +259,7 @@ export class PKRWorld {
       if (this.dealerOn) this.enableDealer(true);
       this._setCamGoal(goal, true);
       this.setDynamicCamera(dyn);
+      this._refreshHair();
     } else if (this.mode === 'wardrobe') {
       const cfg = this.wardrobe ? this.wardrobe.avatar.cfg : defaultAvatarConfig();
       this._removeWardrobe();
@@ -262,6 +267,7 @@ export class PKRWorld {
       this.updateWardrobeAvatar(cfg);
       this._setCamGoal(WARDROBE_CAM, true);
     }
+    this._refreshHair();
     this.resize();
   }
 
@@ -298,6 +304,42 @@ export class PKRWorld {
     this.camera.updateProjectionMatrix();
   }
 
+  // --------------------------------------------------- seat-avatar assets ----
+  // One shared set of GLB templates + hair library for the whole world (loaded once).
+  async ensureAvatarAssets() {
+    if (this._avatarAssetsReady) return true;
+    try { await ensureAvatarAssets(); this._avatarAssetsReady = true; this._avatarError = null; return true; }
+    catch (e) { this._avatarError = String((e && e.message) || e); throw e; }
+  }
+  get avatarAssetsInfo() {
+    if (!this._avatarAssetsReady) return { ready: false, error: this._avatarError || null };
+    const A = avatarAssets();
+    return { ready: true, models: Object.keys(A.templates), hairStyles: A.hairLibrary.available.slice(), hairInstances: A.hairLibrary.instanceCount, hairDetail: this._hairState ? { ...this._hairState } : null };
+  }
+
+  // Hair detail per camera (design §15.4/§16): wide/top -> 'wide' for everyone; hero/table views -> 'table';
+  // event close-ups (peek / deal-cam / win-cam / director cuts) -> 'close' for the framed seat, light for the rest.
+  _setHair(mode, focus = -1, focusMode = 'close') {
+    const low = this.quality === 'low';
+    const m = low ? 'wide' : mode; const fm = low ? 'wide' : focusMode;
+    this._hairState = { mode: m, focus, focusMode: fm };
+    if (this.avatars) for (let i = 0; i < this.avatars.length; i++) { const av = this.avatars[i]; if (av) av.setHairDetail(i === focus ? fm : m); }
+    if (this._dealerAvatar) this._dealerAvatar.setHairDetail(focus === 'dealer' ? fm : m);
+  }
+  _refreshHair() {
+    const h = this._hairState || (this.preset === 'wide' || this.preset === 'top' ? { mode: 'wide', focus: -1, focusMode: 'close' } : { mode: 'table', focus: -1, focusMode: 'close' });
+    // re-apply to (possibly new) avatars without changing the stored state
+    const low = this.quality === 'low';
+    const m = low ? 'wide' : h.mode; const fm = low ? 'wide' : h.focusMode;
+    this._hairState = { mode: m, focus: h.focus, focusMode: fm };
+    if (this.avatars) for (let i = 0; i < this.avatars.length; i++) { const av = this.avatars[i]; if (av) av.setHairDetail(i === h.focus ? fm : m); }
+    if (this._dealerAvatar) this._dealerAvatar.setHairDetail(h.focus === 'dealer' ? fm : m);
+  }
+  _presetHair(preset) {
+    const wide = preset === 'wide' || preset === 'top';
+    this._setHair(wide ? 'wide' : 'table', -1);
+  }
+
   // ------------------------------------------------------------- camera ------
   _setCamGoal(preset, instant = false) {
     const p = typeof preset === 'string' ? presetFor(preset, this.seatCount) : preset;
@@ -313,6 +355,7 @@ export class PKRWorld {
     this.camK = 4.0;
     this._setCamGoal(name);
     this.preset = name;
+    this._presetHair(name);
   }
 
   setDynamicCamera(on) {
@@ -322,7 +365,7 @@ export class PKRWorld {
       this.dynTimer = this._handActive ? 0.9 : 4.0; this.camK = 2.2;
     } else {
       this.camK = 4.0; this._dynPlate(null);
-      if (!this._eventCam && this._handActive) this._returnHero(4.0);
+      if (!this._eventCam) { this._presetHair(this.preset || 'hero'); if (this._handActive) this._returnHero(4.0); }
     }
   }
   _returnHero(k = 4.2) { const p = presetFor('hero', this.seatCount); if (p) { this.camGoal = { ...p }; this.camK = k; } }
@@ -367,19 +410,24 @@ export class PKRWorld {
       const dist = 1.34 + this._rand() * 0.3;
       const yaw = Math.atan2(dx, dz) + side * (0.20 + this._rand() * 0.2);
       goal = { tx: h.x + dx * 0.05, ty: h.y + 0.045, tz: h.z + dz * 0.05, yaw, pitch: 0.11 + this._rand() * 0.12, dist, fov: 30 };
+      this._setHair('wide', s, 'close');
     } else if (kind === 'low') {
+      this._setHair('table', -1);
       goal = { tx: 0, ty: 0.88, tz: -0.05, yaw: (this._rand() - 0.5) * 1.9, pitch: 0.08 + this._rand() * 0.12, dist: 3.0 + this._rand() * 0.9, fov: 42 };
     } else if (kind === 'overshoulder') {
       const s = 1 + Math.floor(this._rand() * Math.max(1, n - 1)); // never straight behind the hero's head
       const th = seatAngle(Math.min(s, n - 1), n);
       const side = this._rand() < 0.5 ? -1 : 1;
       goal = { tx: -Math.sin(th) * 0.45, ty: 0.88, tz: -Math.cos(th) * 0.45, yaw: th + side * (0.34 + this._rand() * 0.3), pitch: 0.5 + this._rand() * 0.12, dist: 3.3 + this._rand() * 0.5, fov: 36 };
+      this._setHair('table', Math.min(s, n - 1), 'close');
     } else if (kind === 'tableclose') {
+      this._setHair('table', -1);
       goal = { tx: 0, ty: 0.82, tz: -0.12, yaw: (this._rand() - 0.5) * 1.1, pitch: 0.95 + this._rand() * 0.2, dist: 2.05 + this._rand() * 0.4, fov: 40 };
     } else if (kind === 'pot') {
       goal = { tx: 0.0, ty: 0.88, tz: 0.02, yaw: 0.22 + (this._rand() - 0.5) * 0.5, pitch: 0.55 + this._rand() * 0.15, dist: 1.3 + this._rand() * 0.25, fov: 34 };
     } else {
       goal = { tx: 0, ty: 0.92, tz: -0.05, yaw: (this._rand() - 0.5) * 1.6, pitch: 0.36 + this._rand() * 0.12, dist: 4.6 + this._rand() * 0.8, fov: 44 };
+      this._setHair('wide', -1);
     }
     // keep camera inside the room walls
     const cp = Math.cos(goal.pitch);
@@ -486,13 +534,13 @@ export class PKRWorld {
     const actMs = Math.max(650, this._safeAction(av, 'peek') || 0) || 900;
     if (!this.dynamic || this.mode !== 'table') { this._sfx('flip'); await this.tw.wait(actMs); return; }
     if (this._eventCam) { await this.tw.wait(actMs); return; }
-    this._eventCam = true; this._dynPlate(null); this._hideLabels();
+    this._eventCam = true; this._dynPlate(null); this._hideLabels(); this._setHair('wide', i, 'close');
     const goal = this._peekGoal(i);
     await this._camGo(goal, 7.5, 620);
     this._sfx('flip');
     await this.tw.wait(Math.max(1200, actMs));
     await this._camGo(this._heroGoal(), 5.2, 950);
-    this._showLabels(); this._dynPlate(null);
+    this._showLabels(); this._dynPlate(null); this._presetHair('hero');
     this._eventCam = false; this.dynTimer = Math.max(this.dynTimer, 3.4);
   }
 
@@ -500,6 +548,7 @@ export class PKRWorld {
   enableDealer(on = true) {
     this.dealerOn = !!on;
     if (!this.table) return;
+    if (!this._avatarAssetsReady) { this.ensureAvatarAssets().then(() => { if (this.dealerOn && this.table) this.enableDealer(true); }).catch(() => {}); return; }
     const n = this.seatCount;
     if (!this.dealerOn) {
       if (this._dealerAvatar) { this.scene.remove(this._dealerAvatar.root); this._dealerAvatar.dispose(); this._dealerAvatar = null; }
@@ -511,7 +560,7 @@ export class PKRWorld {
     if (!this._dealerAvatar || this._dealerSeatCount !== n) {
       if (this._dealerAvatar) { this.scene.remove(this._dealerAvatar.root); this._dealerAvatar.dispose(); }
       const cfg = dealerConfig(n);
-      const av = new Avatar(cfg, { pose: 'sit', dealer: true });
+      const av = new Avatar(cfg, { pose: 'sit', dealer: true, seatIndex: -1, phase: 0.29 });
       av.root.position.set(sp.x, 0, sp.z); av.root.rotation.y = facing;
       try { av.setExpression('smile'); } catch (_) {}
       this.scene.add(av.root);
@@ -519,7 +568,8 @@ export class PKRWorld {
     } else {
       this._dealerAvatar.root.position.set(sp.x, 0, sp.z); this._dealerAvatar.root.rotation.y = facing;
     }
-    // dealer chair + chip tray / card shoe / drop box on the table edge right in front of the dealer
+    this._refreshHair();
+    // dealer chair + card-only props on the rail (card shoe + discard rack; no chip tray — the dealer has no chips)
     this.table.setDealerStation(true, sp.x, sp.z, facing);
   }
 
@@ -533,7 +583,7 @@ export class PKRWorld {
 
   _dealOrigin() {
     if (this.dealerOn && this._dealerAvatar) {
-      // cards leave from the dealer's hands at the far table edge (just over the felt in front of his tray)
+      // cards leave from the dealer's hands at the far table edge (just over the felt in front of the dealer)
       const p = this._dealerAvatar.root.position, ry = this._dealerAvatar.root.rotation.y;
       return new THREE.Vector3(p.x + Math.sin(ry) * 0.5, 0.9, p.z + Math.cos(ry) * 0.5);
     }
@@ -616,6 +666,7 @@ export class PKRWorld {
   }
 
   showTable(roomId, seatCount) {
+    if (!this._avatarAssetsReady) return this.ensureAvatarAssets().then(() => this.showTable(roomId, seatCount));
     roomId = ['apartment', 'lounge', 'casino'].includes(roomId) ? roomId : 'lounge';
     const n = Number(seatCount) > 6 ? 10 : 6;
     this._viewKey = '';
@@ -647,8 +698,11 @@ export class PKRWorld {
     this.camK = 4.2;
     this._setCamGoal('hero', true);
     this.ready = true;
+    this._hairState = null;
+    this._presetHair('hero');
     this.resize();
     if (this.dealerOn) this.enableDealer(true);
+    return Promise.resolve(true);
   }
 
   hideAll() {
@@ -677,6 +731,7 @@ export class PKRWorld {
   _removeWardrobe() { this._hideWardrobe(); }
 
   showWardrobe(avatarConfig) {
+    if (!this._avatarAssetsReady) return this.ensureAvatarAssets().then(() => this.showWardrobe(avatarConfig));
     if (this.mode === 'table' || this.table) this._clearTable();
     if (this.wardrobe) this._hideWardrobe();
     this.mode = 'wardrobe'; this.roomId = 'wardrobe'; this.seatCount = 0;
@@ -689,26 +744,48 @@ export class PKRWorld {
     this._setCamGoal(WARDROBE_CAM, true);
     this.ready = true;
     this.resize();
+    return Promise.resolve(true);
   }
 
+  // public hair-detail hook for the wardrobe editor (ui/avatarEditor calls it optionally)
+  setHairDetail(level) {
+    const lv = (level === 'wide' || level === 'table' || level === 'close') ? level : 'close';
+    if (this.mode === 'wardrobe') { if (this.wardrobe && this.wardrobe.avatar) this.wardrobe.avatar.setHairDetail(lv); }
+    else this._setHair(lv === 'close' ? 'table' : lv, -1);
+  }
+
+  // wardrobe avatar: the seated GLB rig sitting on the stool prop (no standing primitive figure);
+  // full hair detail ('close') since this is the portrait/edit view.
   _makeWardrobeAvatar(cfg) {
-    const av = new Avatar(cfg, { pose: 'stand' });
+    const av = new Avatar(cfg, { pose: 'sit', detail: 'close', forward: 0, phase: 0.21 });
     av.root.position.set(0, 0, 0);
     av.root.rotation.y = this.wardrobeYaw;
     av.setExpression('smile');
     this.scene.add(av.root);
     this.wardrobe.avatar = av;
+    this.wardrobe.cfg = av.cfg;
   }
 
   updateWardrobeAvatar(avatarConfig) {
-    if (!this.wardrobe) return;
-    if (this.wardrobe.avatar) { this.scene.remove(this.wardrobe.avatar.root); this.wardrobe.avatar.dispose(); }
-    this._makeWardrobeAvatar(avatarConfig || (this.wardrobe.avatar && this.wardrobe.avatar.cfg) || defaultAvatarConfig());
+    if (!this.wardrobe) return Promise.resolve(false);
+    const apply = () => {
+      if (!this.wardrobe) return false;
+      const cfg = validateAvatarConfig(avatarConfig || (this.wardrobe.avatar && this.wardrobe.avatar.cfg) || defaultAvatarConfig());
+      const av = this.wardrobe.avatar;
+      // live slot diff when the base model stays the same (hair.set / glasses rebuild); model change rebuilds the actor only
+      if (av && av.cfg && av.cfg.model === cfg.model && av.updateLook(cfg)) { this.wardrobe.cfg = av.cfg; return true; }
+      if (av) { this.scene.remove(av.root); av.dispose(); this.wardrobe.avatar = null; }
+      this._makeWardrobeAvatar(cfg);
+      return true;
+    };
+    if (!this._avatarAssetsReady) return this.ensureAvatarAssets().then(apply);
+    return Promise.resolve(apply());
   }
 
   // ------------------------------------------------------------- seats -------
   setSeats(seats) {
-    if (!this.table) return;
+    if (!this.table) return Promise.resolve();
+    if (!this._avatarAssetsReady) return this.ensureAvatarAssets().then(() => this.setSeats(seats));
     const n = this.seatCount;
     for (let i = 0; i < n; i++) {
       const info = seats && seats[i] ? seats[i] : null;
@@ -721,7 +798,7 @@ export class PKRWorld {
         if (this.bets[i]) { this.chips.group.remove(this.bets[i].stack); this.bets[i] = null; this.table.setBetLabel(i, null); }
         continue;
       }
-      const cfg = normalizeAvatarConfig(info.avatarConfig || info.avatar || (prev && prev._cfg) || defaultAvatarConfig());
+      const cfg = validateAvatarConfig(info.avatarConfig || info.avatar || (prev && prev._cfg) || defaultAvatarConfig());
       info._cfg = cfg;
       const key = JSON.stringify(cfg);
       const prevKey = prev && prev._cfg ? JSON.stringify(prev._cfg) : null;
@@ -737,6 +814,8 @@ export class PKRWorld {
       }
       this.table.setSeatInfo(i, info);
     }
+    this._refreshHair();
+    return Promise.resolve(true);
   }
 
   setStacks(stacks) {
@@ -766,7 +845,7 @@ export class PKRWorld {
     }
     // the hero's turn: the director always shows the hero (table) view
     if (this.dynamic && this.activeSeat === 0 && !this._eventCam && this.mode === 'table') {
-      this._returnHero(4.6); this.dynTimer = Math.max(this.dynTimer, 4.6);
+      this._returnHero(4.6); this.dynTimer = Math.max(this.dynTimer, 4.6); this._presetHair('hero');
     }
   }
 
@@ -930,7 +1009,7 @@ export class PKRWorld {
     if (!newCards.length) { this.board = boardCards.slice(); return; }
     const deck = this._dealOrigin(); const fy = TABLE.feltY;
     const useCam = this.dynamic && this.mode === 'table' && !this._eventCam;
-    if (useCam) { this._eventCam = true; this._dynPlate(null); this._hideLabels(); }
+    if (useCam) { this._eventCam = true; this._dynPlate(null); this._hideLabels(); this._setHair('wide', this.dealerOn ? 'dealer' : -1, 'close'); }
     if (this.dealerOn) this.dealerSpeak('deal');
     if (useCam) await this._camGo(this._boardCamGoal(), 8.5, 520);
     const jobs = [];
@@ -976,7 +1055,7 @@ export class PKRWorld {
     if (useCam) {
       await this.tw.wait(260);
       await this._camGo(this._heroGoal(), 5.2, 950);
-      this._showLabels();
+      this._showLabels(); this._presetHair('hero');
       this._eventCam = false; this.dynTimer = Math.max(this.dynTimer, 3.2);
     }
   }
@@ -1093,7 +1172,7 @@ export class PKRWorld {
       if (this.potStack) { this.chips.group.remove(this.potStack); this.potStack = null; }
       this.potAmount = 0; this.table.setPotLabel(null);
       this._handActive = false;
-      if (this.dynamic && !this._eventCam) { this._returnHero(4.4); this.dynTimer = 5; }
+      if (this.dynamic && !this._eventCam) { this._returnHero(4.4); this._presetHair('hero'); this.dynTimer = 5; }
       return;
     }
     const pp = this.table.potPos();
@@ -1111,7 +1190,7 @@ export class PKRWorld {
     this._sfx('chips_win');
     if (this.dealerOn) this.dealerSpeak('push');
     const useCam = this.dynamic && this.mode === 'table' && !this._eventCam && !!this.avatars[winners[0]];
-    if (useCam) { this._eventCam = true; this._hideLabels(); this._dynPlate(winners[0]); }
+    if (useCam) { this._eventCam = true; this._hideLabels(); this._dynPlate(winners[0]); this._setHair('wide', winners[0], 'close'); }
     const camP = useCam ? this._camGo(this._bustGoal(winners[0]), 6.2, 600) : null;
     const jobs = stacks.map(({ st, w }, idx) => {
       const og = this._chipOrigin(w);
@@ -1128,10 +1207,10 @@ export class PKRWorld {
       await Promise.all(jobs); await camP;
       await this.tw.wait(Math.max(300, 1650 - 700)); // hold the winner close-up ~1.6 s in total
       await this._camGo(this._heroGoal(), 5.0, 950);
-      this._showLabels(); this._dynPlate(null); this._eventCam = false;
+      this._showLabels(); this._dynPlate(null); this._presetHair('hero'); this._eventCam = false;
     } else {
       await Promise.all(jobs);
-      if (this.dynamic && this.mode === 'table') this._returnHero(4.4);
+      if (this.dynamic && this.mode === 'table') { this._returnHero(4.4); this._presetHair('hero'); }
     }
     this._handActive = false;
     this.dynTimer = Math.max(this.dynTimer, 5.0); // idle on the hero view until the next hand is dealt
@@ -1155,7 +1234,7 @@ export class PKRWorld {
       const dxp = -p.x / r, dzp = -p.z / r, side = (i % 2 ? -1 : 1);
       const yaw = Math.atan2(dxp, dzp) + side * (0.20 + this._rand() * 0.18);
       this.camGoal = { tx: h.x + dxp * 0.05, ty: h.y + 0.05, tz: h.z + dzp * 0.05, yaw, pitch: 0.11 + this._rand() * 0.10, dist: 1.5 + this._rand() * 0.3, fov: 31 };
-      this.camK = 2.6; this._dynPlate(i); this.dynLastKind = 'avatar'; this.dynLastSeat = i;
+      this.camK = 2.6; this._dynPlate(i); this.dynLastKind = 'avatar'; this.dynLastSeat = i; this._setHair('wide', i, 'close');
       this.dynTimer = 2.6 + Math.random() * 1.6;
     }
     await this.tw.wait(ms);
@@ -1195,6 +1274,11 @@ export class PKRWorld {
 
     this.tw.update(simDt * 1000);
 
+    if (this.camFill) {
+      const fi = this.mode === 'table' ? (this._eventCam || (this.camGoal && this.camGoal.dist < 3.2) ? 1.15 : 0.85) : this.mode === 'wardrobe' ? 0.55 : 0;
+      this.camFill.intensity = fi;
+      if (fi > 0) { const c = this.camera.position; this.camFill.position.set(c.x + 0.22, c.y + 0.42, c.z - 0.15); }
+    }
     if (this.mode === 'table' && this.table) {
       if (this.room) this.room.update(simDt, dtReal);
       this.table.update(simDt);
@@ -1236,7 +1320,8 @@ export class PKRWorld {
       avatars, fps: this.fps, quality: this.quality, dynamic: this.dynamic, speed: this.speed,
       drawCalls: this.renderer.info.render.calls, triangles: this.renderer.info.render.triangles,
       fourColor: this.fourColor, pot: this.potAmount, potVisible: !!(this.potStack && this.potStack.parent), preset: this.preset || null,
-      dealer: !!this.dealerOn, dealerReady: !!this._dealerAvatar, post: this.postStatus, postActive: this._postActive(), eventCam: !!this._eventCam, camera: { yaw: +this.camState.yaw.toFixed(2), pitch: +this.camState.pitch.toFixed(2), dist: +this.camState.dist.toFixed(2), fov: +this.camState.fov.toFixed(1) },
+      dealer: !!this.dealerOn, dealerReady: !!this._dealerAvatar, post: this.postStatus, postActive: this._postActive(), eventCam: !!this._eventCam,
+      avatar: this._avatarAssetsReady ? 'seat-v2' : 'loading', avatarError: this._avatarError || null, hair: this._hairState ? `${this._hairState.mode}${this._hairState.focus !== -1 ? ':' + this._hairState.focus : ''}` : null, camera: { yaw: +this.camState.yaw.toFixed(2), pitch: +this.camState.pitch.toFixed(2), dist: +this.camState.dist.toFixed(2), fov: +this.camState.fov.toFixed(1) },
     };
   }
 

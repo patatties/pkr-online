@@ -1062,6 +1062,63 @@ body[data-screen="table"] #table-root{ display:block; }
 .lan-msg.err{ color:#ffb4a6; }
 .lan-msg.ok{ color:#8df1c0; }
 
+/* ═══════════════════════════ AVATAR LOOK CATALOG (§15) ═══════════════════════════ */
+.av-look{ flex:1 1 auto; min-height:0; overflow-y:auto; display:flex; flex-direction:column; gap:.6rem; padding:.02rem .12rem .12rem .02rem; }
+.av-block{ flex:0 0 auto; }
+.av-block-head{ display:flex; align-items:baseline; gap:.5rem; margin-bottom:.3rem; }
+.av-block-head span:first-child{ font-size:.62rem; letter-spacing:.16em; text-transform:uppercase; color:var(--teal); font-weight:800; white-space:nowrap; }
+.av-block-head .muted{ font-size:.6rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.av-models{ display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:.5rem; }
+.av-model{
+  position:relative; display:flex; align-items:center; gap:.55rem; padding:.5rem .55rem; border-radius:.7rem;
+  border:1px solid var(--line-soft); background:linear-gradient(180deg, rgba(10,40,49,.55), rgba(3,19,25,.66));
+  color:var(--text); text-align:left; cursor:pointer; transition:all .12s;
+}
+.av-model:hover{ border-color:var(--line-bright); transform:translateY(-1px); box-shadow:0 .3rem .8rem rgba(0,0,0,.35); }
+.av-model.on{
+  border-color:var(--teal); background:linear-gradient(180deg, rgba(57,201,216,.22), rgba(6,30,38,.76));
+  box-shadow:0 0 .9rem rgba(57,201,216,.32), inset 0 0 1.2rem rgba(57,201,216,.1);
+}
+.av-model-thumb{ width:3.7rem; height:3.7rem; flex:0 0 auto; }
+.av-model-thumb svg{ width:100%; height:100%; display:block; filter:drop-shadow(0 .2rem .45rem rgba(0,0,0,.42)); }
+.av-model-info{ display:flex; flex-direction:column; gap:.06rem; min-width:0; }
+.av-model-info b{ font-size:.95rem; font-weight:800; letter-spacing:.02em; }
+.av-model-info small{ font-size:.62rem; color:var(--muted); line-height:1.25; }
+.av-model-info em{ font-style:normal; font-size:.52rem; letter-spacing:.14em; text-transform:uppercase; color:var(--teal); margin-top:.12rem; }
+.av-item-row{ display:grid; grid-template-columns:repeat(auto-fit, minmax(4.9rem, 1fr)); gap:.42rem; }
+.av-opt-on{ font-size:.46rem; letter-spacing:.1em; text-transform:uppercase; color:var(--teal); font-weight:800; min-height:.72rem; }
+.av-opt{
+  position:relative; display:flex; flex-direction:column; align-items:center; justify-content:flex-start; gap:.22rem;
+  padding:.45rem .28rem .42rem; border-radius:.62rem; border:1px solid var(--line-soft);
+  background:linear-gradient(180deg, rgba(10,40,49,.55), rgba(3,19,25,.66)); color:var(--text);
+  cursor:pointer; transition:all .12s;
+}
+.av-opt:hover:not(.locked){ border-color:var(--line-bright); transform:translateY(-1px); box-shadow:0 .25rem .7rem rgba(0,0,0,.32); }
+.av-opt.on{
+  border-color:var(--teal); background:linear-gradient(180deg, rgba(57,201,216,.22), rgba(6,30,38,.78));
+  box-shadow:0 0 .8rem rgba(57,201,216,.3), inset 0 0 1rem rgba(57,201,216,.1);
+}
+.av-opt.locked{ opacity:.36; cursor:not-allowed; filter:grayscale(.55); }
+.av-opt-thumb{ width:2.9rem; height:2.9rem; }
+.av-opt-thumb svg{ width:100%; height:100%; display:block; filter:drop-shadow(0 .15rem .35rem rgba(0,0,0,.4)); }
+.av-opt-name{ font-size:.66rem; font-weight:700; text-align:center; line-height:1.15; }
+.av-opt-lock{ font-size:.46rem; letter-spacing:.1em; text-transform:uppercase; color:#ffd27a; font-weight:800; }
+.av-colors{ display:grid; grid-template-columns:repeat(auto-fit, minmax(3.1rem, 1fr)); gap:.36rem; }
+.av-color{
+  display:flex; flex-direction:column; align-items:center; gap:.26rem; padding:.34rem .15rem .3rem; border-radius:.6rem;
+  border:1px solid transparent; background:rgba(4,22,28,.32); cursor:pointer; transition:all .12s; color:var(--text);
+}
+.av-color:hover{ border-color:var(--line-bright); background:rgba(20,60,72,.45); }
+.av-color.on{ border-color:var(--teal); background:rgba(57,201,216,.14); box-shadow:0 0 .7rem rgba(57,201,216,.3); }
+.av-color-chip{
+  width:2.05rem; height:2.05rem; border-radius:50%; display:block;
+  box-shadow:inset 0 0 0 2px rgba(255,255,255,.18), inset 0 -.35rem .5rem rgba(0,0,0,.35), 0 .2rem .45rem rgba(0,0,0,.5);
+}
+.av-color.on .av-color-chip{ box-shadow:inset 0 0 0 2px rgba(255,255,255,.4), 0 0 .7rem rgba(57,201,216,.55), 0 .2rem .45rem rgba(0,0,0,.5); }
+.av-color-name{ font-size:.58rem; font-weight:700; letter-spacing:.01em; text-align:center; line-height:1.1; color:#cfe2e6; }
+.av-color.on .av-color-name{ color:#fff; }
+.av-glasses{ display:grid; grid-template-columns:repeat(3, minmax(0,1fr)); gap:.42rem; }
+
 /* ═══════════════════════════ BRAND MARK (POKER) ═══════════════════════════ */
 .logo-emblem{ display:inline-flex; align-items:center; justify-content:center; flex:0 0 auto; line-height:0; }
 .logo-emblem .emblem-img, img.emblem-img{ width:100%; height:100%; object-fit:contain; display:block; user-select:none; -webkit-user-drag:none; }

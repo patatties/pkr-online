@@ -1,6 +1,6 @@
 // PKR — test-mode driver. Snapshots + restores the player's real state files around a run,
 // records window errors, captures screenshots and writes logs/report-<script>.json.
-import { store, createProfile, saveProfile, log } from './store.js';
+import { store, createProfile, saveProfile, log, normalizeAvatar } from './store.js';
 import { $, $$, delay, nextFrame } from './ui/widgets.js';
 import { mulberry32, lobby as lobbyData, findCashTable, findSnG, findMtt } from './ui/lobbyData.js';
 
@@ -168,12 +168,6 @@ function dispatchKey(key) {
 
 function modalButton(re) {
   return Array.from(document.querySelectorAll('.modal-foot .btn')).find((b) => re.test(b.textContent || '')) || null;
-}
-
-async function avClickCat(id) {
-  const b = document.querySelector(`#av-cats .av-cat[data-cat="${id}"]`);
-  if (b) { b.click(); await delay(90); }
-  return !!b;
 }
 
 function handleBustModal() {
@@ -417,51 +411,153 @@ async function runTournament(ctx, kind) {
   return { handsPlayed: st.handNo || 0, kind, place: st.place || null };
 }
 
+// ── avatar editor: the dynamic, catalog-driven LOOK tab (design.md §16) ──────
 async function runAvatar(ctx) {
-  const { app, shot, waitFor, errors } = ctx;
+  const { app, shot, errors, pending } = ctx;
   app.dismissSplash();
   await delay(200);
   await ensureProfile(ctx);
+  const LC = await import('./ui/lookCatalog.js');
+  const ED = await import('./ui/avatarEditor.js');
   await app.navigate('avatar', {}, { force: true });
-  await delay(900);
+  await delay(1200);
   await shot('avatar-before', 400);
   const before = JSON.parse(JSON.stringify(app.store.profile.avatar));
+  const dbg = () => ED.getAvatarEditorDebug();
+  const q = (s) => document.querySelector(s);
+  const qa = (s) => Array.from(document.querySelectorAll(s));
+  const out = {
+    catalogFromLibrary: LC.CATALOG_FROM_LIBRARY,
+    blocks: qa('#av-look .av-block').map((b) => b.dataset.block),
+    models: qa('#av-look .av-model').map((b) => b.dataset.model),
+    hair: qa('#av-look .av-opt[data-slot="hair"]').map((b) => b.dataset.item),
+    glasses: qa('#av-look .av-opt[data-slot="glasses"]').map((b) => b.dataset.item),
+    colors: qa('#av-look .av-color').map((b) => b.dataset.color),
+    steps: [],
+  };
+  const wantCats = LC.categoriesFor(before.model).map((c) => c.id);
+  if (JSON.stringify(out.blocks) !== JSON.stringify(wantCats)) errors.push('avatar: LOOK blocks ' + JSON.stringify(out.blocks) + ' != catalog categories ' + JSON.stringify(wantCats));
+  if (out.models.length !== LC.MODELS.length) errors.push('avatar: model cards ' + out.models.length + ' != catalog models ' + LC.MODELS.length);
+  const hairCat = LC.catalogItemsFor('hair', before.model).map((i) => i.id);
+  if (JSON.stringify(out.hair) !== JSON.stringify(hairCat)) errors.push('avatar: hair items ' + JSON.stringify(out.hair) + ' != catalog ' + JSON.stringify(hairCat));
+  const glCat = LC.catalogItemsFor('glasses', before.model).map((i) => i.id);
+  if (JSON.stringify(out.glasses) !== JSON.stringify(glCat)) errors.push('avatar: glasses items ' + JSON.stringify(out.glasses) + ' != catalog ' + JSON.stringify(glCat));
+  out.amberFromCatalog = glCat.includes('glasses.amber');
 
-  // hairStyle: pick another (free/owned) item
-  const catBtn = document.querySelector('#av-cats .av-cat[data-cat="hairStyle"]');
-  if (catBtn) catBtn.click();
-  await delay(120);
-  let item = document.querySelector('#av-items .av-item:not(.locked):not(.eq)');
-  if (item) item.click();
-  await delay(150);
-  // face
-  const faceBtn = document.querySelector('#av-cats .av-cat[data-cat="face"]');
-  if (faceBtn) faceBtn.click();
-  await delay(120);
-  const faceItem = document.querySelector('#av-items .av-item:not(.locked):not(.eq)');
-  if (faceItem) faceItem.click();
-  await delay(150);
-  // shirt colour swatch
-  const colBtn = document.querySelector('#av-cats .av-cat[data-cat="shirtColor"]');
-  if (colBtn) colBtn.click();
-  await delay(120);
-  const sw = document.querySelector('#av-items .av-swatch:not(.on)');
-  if (sw) sw.click();
-  await delay(250);
+  // wrap world.updateWardrobeAvatar to prove the live preview gets the validated v2 config
+  const live = { calls: 0, last: null };
+  try {
+    const w = app.store.world;
+    if (w && typeof w.updateWardrobeAvatar === 'function' && app.store.worldAvailable) {
+      const orig = w.updateWardrobeAvatar.bind(w);
+      w.updateWardrobeAvatar = (cfg) => { live.calls += 1; live.last = cfg; return orig(cfg); };
+    }
+  } catch (e) { /* ignore */ }
+
+  // 1) hair change → dirty → Undo → back to the saved hair
+  const h0 = dbg().working.slots.hair.id;
+  const otherHair = out.hair.find((id) => id !== h0) || out.hair[0];
+  if (otherHair) { const el = q(`#av-look .av-opt[data-item="${otherHair}"]`); if (el) { el.click(); out.steps.push('hair:' + otherHair); } }
+  await delay(220);
+  const h1 = dbg().working.slots.hair.id; const dirty1 = app.isAvatarDirty(); const unsaved1 = document.getElementById('av-unsaved').classList.contains('show');
+  document.getElementById('av-undo').click();
+  await delay(220);
+  const h2 = dbg().working.slots.hair.id; const dirty2 = app.isAvatarDirty();
+  out.undo = { h0, h1, h2, dirty1, unsaved1, dirty2 };
+  if (!dirty1 || !unsaved1) errors.push('avatar: hair change did not mark dirty');
+  if (h1 === h0) errors.push('avatar: hair change did not apply');
+  if (dirty2 || h2 !== h0) errors.push('avatar: Undo did not revert the hair change (' + h2 + ' vs ' + h0 + ')');
+
+  // 2) hair + colour + glasses (the new Amber glasses catalog item when present)
+  if (otherHair) { const el = q(`#av-look .av-opt[data-item="${otherHair}"]`); if (el) el.click(); }
+  await delay(180);
+  const otherColor = out.colors.find((c) => c !== before.slots.hair.color) || out.colors[0];
+  { const el = q(`#av-look .av-color[data-color="${otherColor}"]`); if (el) { el.click(); out.steps.push('color:' + otherColor); } }
+  await delay(180);
+  const pickG = out.glasses.includes('glasses.amber') ? 'glasses.amber' : (out.glasses.find((g) => g !== before.slots.glasses.id && g !== 'glasses.none') || out.glasses[0]);
+  { const el = q(`#av-look .av-opt[data-item="${pickG}"]`); if (el) { el.click(); out.steps.push('glasses:' + pickG); } }
+  await delay(450);
+  const w1 = dbg().working;
+  out.live = { calls: live.calls, v: live.last && live.last.v, model: live.last && live.last.model, hair: live.last && live.last.slots && live.last.slots.hair, glasses: live.last && live.last.slots && live.last.slots.glasses };
+  if (live.calls > 0 && (!live.last || live.last.v !== 2)) errors.push('avatar: updateWardrobeAvatar did not receive a v2 config');
+  if (live.calls > 0 && live.last.slots.hair.id !== w1.slots.hair.id) errors.push('avatar: live preview config differs from the working look');
   await shot('avatar-after', 400);
 
-  // save
-  const save = document.getElementById('av-save');
-  if (save) save.click();
+  // 3) save → profile.json holds the v2 config
+  document.getElementById('av-save').click();
   await delay(500);
   const raw = await window.pkrAPI.read('saves/profile.json');
   let saved = null;
-  try { saved = JSON.parse(raw); } catch (e) { errors.push('profile.json unreadable after avatar save'); }
+  try { saved = JSON.parse(raw); } catch (e) { errors.push('avatar: profile.json unreadable after save'); }
   const after = saved && saved.avatar ? saved.avatar : null;
-  if (!after) errors.push('avatar save did not persist profile.json');
-  else if (JSON.stringify(before) === JSON.stringify(after)) errors.push('avatar did not change in profile.json');
-  return { changed: before.hairStyle !== (after && after.hairStyle), before, after };
+  out.saved = after ? { v: after.v, model: after.model, hair: after.slots.hair, glasses: after.slots.glasses, voice: after.voice, trick: after.trick, roomPref: after.roomPref, flatLegacy: after.hairStyle !== undefined || after.gender !== undefined } : null;
+  if (!after) errors.push('avatar: save did not persist profile.json');
+  else {
+    if (after.v !== 2) errors.push('avatar: saved profile.avatar is not v2');
+    if (after.model !== w1.model) errors.push('avatar: saved model differs');
+    if (after.slots.hair.id !== w1.slots.hair.id || after.slots.hair.color !== w1.slots.hair.color) errors.push('avatar: saved hair differs from the editor');
+    if (after.slots.glasses.id !== w1.slots.glasses.id) errors.push('avatar: saved glasses differ from the editor');
+    if (after.voice !== before.voice) errors.push('avatar: voice changed unexpectedly');
+    if (out.saved.flatLegacy) errors.push('avatar: v2 config has flat legacy fields at top level');
+    if (!after.legacy || typeof after.legacy !== 'object') errors.push('avatar: v2 config has no legacy snapshot');
+  }
+
+  // 4) model switch with Bald active → Bald is bm04-only → validate falls back to hair.wave
+  const bald = q('#av-look .av-opt[data-item="hair.none"]');
+  if (bald) { bald.click(); await delay(200); }
+  const nora = q('#av-look .av-model[data-model="fp02"]');
+  if (nora) {
+    nora.click();
+    await delay(500);
+    const w2 = dbg().working;
+    const hairNow = qa('#av-look .av-opt[data-slot="hair"]').map((b) => b.dataset.item);
+    out.nora = { model: w2.model, hair: w2.slots.hair, hairCards: hairNow, baldVisible: hairNow.includes('hair.none'), glassesKept: w2.slots.glasses.id };
+    if (w2.model !== 'fp02') errors.push('avatar: model switch to fp02 failed');
+    if (hairNow.includes('hair.none')) errors.push('avatar: Bald card still shown for Nora');
+    if (out.nora.baldVisible) errors.push('avatar: Bald visible for Nora');
+    if (!['hair.wave', 'hair.crop', 'hair.knot'].includes(w2.slots.hair.id)) errors.push('avatar: hair fallback invalid for Nora (' + w2.slots.hair.id + ')');
+    if (bald && w2.slots.hair.id !== 'hair.wave') errors.push('avatar: Bald→Nora fallback was ' + w2.slots.hair.id + ', expected hair.wave');
+    await shot('avatar-nora', 400);
+    // reset clears dirty and restores the saved (Lars) look
+    document.getElementById('av-reset').click();
+    await delay(250);
+    out.afterReset = { dirty: app.isAvatarDirty(), model: dbg().working.model };
+    if (out.afterReset.dirty) errors.push('avatar: Reset did not clear dirty state');
+    if (out.afterReset.model !== w1.model) errors.push('avatar: Reset did not restore the saved model');
+    // switch to Nora for real and save
+    const nora2 = q('#av-look .av-model[data-model="fp02"]'); if (nora2) nora2.click();
+    await delay(350);
+    document.getElementById('av-save').click();
+    await delay(450);
+    const raw3 = await window.pkrAPI.read('saves/profile.json');
+    const s3 = raw3 ? JSON.parse(raw3) : null; const a3 = s3 && s3.avatar;
+    out.savedNora = a3 ? { model: a3.model, hair: a3.slots.hair, glasses: a3.slots.glasses } : null;
+    if (!a3 || a3.model !== 'fp02') errors.push('avatar: Nora model not saved');
+    else if (out.savedNora.hair.id === 'hair.none') errors.push('avatar: saved Nora with Bald');
+  } else errors.push('avatar: Nora model card missing');
+
+  // 5) dynamic proof: an item injected into the catalog object appears without any UI code change
+  try {
+    const cat = LC.CATALOG.items;
+    cat['glasses.testshade'] = { slot: 'glasses', name: 'Test shades', models: ['bm04', 'fp02'], asset: { kind: 'glasses', variant: 'classic', tint: '#3fd0c8' } };
+    ED.setAvatarTab('look');
+    await delay(250);
+    const injected = !!q('#av-look .av-opt[data-item="glasses.testshade"]');
+    delete cat['glasses.testshade'];
+    ED.setAvatarTab('look');
+    await delay(200);
+    const removed = !q('#av-look .av-opt[data-item="glasses.testshade"]');
+    out.injected = { injected, removed };
+    if (!injected) errors.push('avatar: a catalog-only item did not appear in the editor');
+    if (!removed) pending.push('avatar: injected test item still visible after removal (harmless)');
+  } catch (e) { errors.push('avatar: injection proof failed: ' + ((e && e.message) || e)); }
+
+  if (!out.amberFromCatalog || !out.glasses.includes('glasses.amber')) {
+    pending.push('catalog item glasses.amber (Amber glasses) not in the catalog yet — the dynamic editor proof uses the injected item only');
+  }
+  return out;
 }
+
 
 async function runOptions(ctx) {
   const { app, shot, errors } = ctx;
@@ -874,95 +970,99 @@ async function runChecks(ctx) {
   await delay(200);
   await ensureProfile(ctx);
 
-  // ── A. avatar shop: locked item → Buy ────────────────────────────────────
+  // ── A. avatar look catalog: data-driven editor · validation · undo/reset/save ──
   try {
+    const LC = await import('./ui/lookCatalog.js');
+    const ED = await import('./ui/avatarEditor.js');
+    const V = LC.validateAvatarConfig;
     await app.navigate('avatar', {}, { force: true });
-    await delay(700);
-    const eqId = () => { const e = document.querySelector('#av-items .av-item.eq'); return e ? e.dataset.id : null; };
-    let bought = null;
-    for (const cat of ['hat', 'glasses', 'shirtStyle', 'accessory']) {
-      await avClickCat(cat);
-      const locked = document.querySelector('#av-items .av-item.locked');
-      if (!locked) continue;
-      const id = locked.dataset.id;
-      const priceTxt = (locked.querySelector('.buy') || {}).textContent || '';
-      const price = parseFloat(priceTxt.replace(/[^0-9.]/g, ''));
-      const bankBefore = app.getState().bankroll;
-      locked.click();
-      await delay(260);
-      const okBtn = modalButton(/^Buy$/i);
-      if (!okBtn) { errors.push('checks/avatar: buy confirm modal missing for ' + id); break; }
-      okBtn.click();
-      await delay(450);
-      const raw = await window.pkrAPI.read('saves/profile.json');
-      const saved = raw ? JSON.parse(raw) : null;
-      bought = {
-        cat, id, price, bankBefore, bankAfter: app.getState().bankroll,
-        ownedSaved: saved ? (saved.owned || []) : [],
-        ownedHas: !!(saved && (saved.owned || []).includes(id)),
-        equipped: eqId(), dirty: app.isAvatarDirty(),
-      };
-      if (!bought.ownedHas) errors.push('checks/avatar: bought item not persisted in owned: ' + id);
-      if (Math.abs((bankBefore - bought.bankAfter) - price) > 0.005) errors.push(`checks/avatar: bankroll deduction wrong (${bankBefore} -> ${bought.bankAfter}, price ${price})`);
-      if (bought.equipped !== id) errors.push('checks/avatar: bought item not applied (' + bought.equipped + ')');
-      if (!bought.dirty) errors.push('checks/avatar: buy did not mark the editor dirty');
-      break;
-    }
-    res.avatar.buy = bought;
-    if (!bought) errors.push('checks/avatar: no locked item found to buy');
+    await delay(1000);
+    const dbg = () => ED.getAvatarEditorDebug();
 
-    // Reset → back to saved (hat 0), clean
-    await avClickCat(bought ? bought.cat : 'hat');
-    document.getElementById('av-reset').click();
+    // A1. validation / migration rules (pure)
+    const vrUnknown = V({ v: 2, model: 'nope', slots: { hair: { id: 'hair.x', color: 'pink' }, glasses: { id: 'glasses.nope' } } });
+    const vrBaldNora = V({ v: 2, model: 'fp02', slots: { hair: { id: 'hair.none', color: 'silver' }, glasses: { id: 'glasses.classic' } } });
+    const vrBadCol = V({ v: 2, model: 'bm04', slots: { hair: { id: 'hair.knot', color: 'neon' }, glasses: { id: 'glasses.none' } } });
+    const vrLegacy = V({ gender: 'f', skin: 2, face: 1, hairStyle: 4, hairColor: 3, glasses: 1, shirt: { style: 0, color: 2 } });
+    const vrVoice = V({ v: 2, model: 'bm04', slots: { hair: { id: 'hair.crop', color: 'black' }, glasses: { id: 'glasses.none' } }, voice: 'f5', trick: 'flick', roomPref: 'casino' });
+    const vrAmber = V({ v: 2, model: 'bm04', slots: { hair: { id: 'hair.crop', color: 'black' }, glasses: { id: 'glasses.amber' } } });
+    res.avatar.validate = {
+      unknownModel: vrUnknown.model, unknownHair: vrUnknown.slots.hair.id, unknownGlasses: vrUnknown.slots.glasses.id,
+      baldOnNora: vrBaldNora.slots.hair.id, baldNoraColor: vrBaldNora.slots.hair.color || null,
+      badColor: vrBadCol.slots.hair.color,
+      legacy: { v: vrLegacy.v, model: vrLegacy.model, hair: vrLegacy.slots.hair, glasses: vrLegacy.slots.glasses.id, legacyHair: vrLegacy.legacy && vrLegacy.legacy.hairStyle, flatHair: vrLegacy.hairStyle },
+      keeps: [vrVoice.voice, vrVoice.trick, vrVoice.roomPref].join('/'),
+      amber: vrAmber.slots.glasses.id,
+    };
+    const va = res.avatar.validate;
+    if (va.unknownModel !== 'bm04' || va.unknownHair !== 'hair.crop' || va.unknownGlasses !== 'glasses.none') errors.push('checks/avatar: unknown ids not defaulted (' + JSON.stringify(va) + ')');
+    if (va.baldOnNora !== 'hair.wave') errors.push('checks/avatar: hair.none on Nora did not fall back to hair.wave (' + va.baldOnNora + ')');
+    if (va.badColor !== 'chestnut') errors.push('checks/avatar: invalid hair colour not defaulted to the item default (' + va.badColor + ')');
+    if (vrLegacy.v !== 2 || vrLegacy.model !== 'fp02' || vrLegacy.slots.hair.id !== 'hair.wave' || vrLegacy.slots.hair.color !== 'copper' || vrLegacy.slots.glasses.id !== 'glasses.classic') errors.push('checks/avatar: legacy numeric migration wrong: ' + JSON.stringify(res.avatar.validate.legacy));
+    if (vrLegacy.legacy == null || vrLegacy.legacy.hairStyle !== 4 || vrLegacy.hairStyle !== undefined) errors.push('checks/avatar: legacy snapshot not kept inside config.legacy only');
+    if (va.keeps !== 'f5/flick/casino') errors.push('checks/avatar: voice/trick/roomPref not kept (' + va.keeps + ')');
+    if (LC.catalogItemsFor('glasses', 'bm04').some((i) => i.id === 'glasses.amber') && va.amber !== 'glasses.amber') errors.push('checks/avatar: catalog accessory glasses.amber not accepted (' + va.amber + ')');
+
+    // A2. editor: catalog-driven DOM, change → Undo, change → Reset, change → Save
+    const saved0 = JSON.parse(JSON.stringify(app.store.profile.avatar));
+    res.avatar.dom = {
+      blocks: Array.from(document.querySelectorAll('#av-look .av-block')).map((b) => b.dataset.block),
+      models: Array.from(document.querySelectorAll('#av-look .av-model')).map((b) => b.dataset.model),
+      hair: Array.from(document.querySelectorAll('#av-look .av-opt[data-slot="hair"]')).map((b) => b.dataset.item),
+      glasses: Array.from(document.querySelectorAll('#av-look .av-opt[data-slot="glasses"]')).map((b) => b.dataset.item),
+      colors: Array.from(document.querySelectorAll('#av-look .av-color')).map((b) => b.dataset.color),
+    };
+    const catCats = LC.categoriesFor(saved0.model).map((c) => c.id);
+    if (JSON.stringify(res.avatar.dom.blocks) !== JSON.stringify(catCats)) errors.push('checks/avatar: LOOK blocks != catalog categories');
+    if (JSON.stringify(res.avatar.dom.glasses) !== JSON.stringify(LC.catalogItemsFor('glasses', saved0.model).map((i) => i.id))) errors.push('checks/avatar: glasses cards != catalog items');
+    if (res.avatar.dom.hair.includes('hair.none') !== (saved0.model === 'bm04')) errors.push('checks/avatar: Bald card visibility wrong for ' + saved0.model);
+
+    const h0 = saved0.slots.hair.id;
+    const elHair = document.querySelector('#av-look .av-opt[data-slot="hair"]:not(.on)');
+    if (elHair) elHair.click();
     await delay(160);
-    res.avatar.afterReset = { dirty: app.isAvatarDirty(), equipped: eqId(), unsavedShown: document.getElementById('av-unsaved').classList.contains('show') };
-    if (res.avatar.afterReset.dirty || res.avatar.afterReset.unsavedShown) errors.push('checks/avatar: Reset did not clear dirty state');
-    if (res.avatar.afterReset.equipped === bought?.id) errors.push('checks/avatar: Reset did not restore the saved item');
-
-    // change → Undo → Undo (re-applies bought item) → Reset
-    await avClickCat('face');
-    const face0 = eqId();
-    const fitem = document.querySelector('#av-items .av-item:not(.locked):not(.eq)');
-    if (fitem) fitem.click();
-    await delay(120);
-    const d1 = app.isAvatarDirty(); const face1 = eqId();
+    const h1 = dbg().working.slots.hair.id; const d1 = app.isAvatarDirty(); const b1 = document.getElementById('av-unsaved').classList.contains('show');
     document.getElementById('av-undo').click();
-    await delay(120);
-    const d2 = app.isAvatarDirty(); const face2 = eqId();
-    document.getElementById('av-undo').click();
-    await delay(120);
-    const d3 = app.isAvatarDirty();
-    await avClickCat(bought ? bought.cat : 'hat');
-    const eqAfterUndo2 = eqId();
-    document.getElementById('av-reset').click();
     await delay(160);
-    res.avatar.undo = { face0, face1, face2, dirtyAfterChange: d1, dirtyAfterUndo: d2, dirtyAfterUndo2: d3, eqAfterUndo2, dirtyAfterReset2: app.isAvatarDirty() };
-    if (!d1 || face1 === face0) errors.push('checks/avatar: face change did not apply');
-    if (d2 || face2 !== face0) errors.push('checks/avatar: Undo did not revert the face change');
-    if (!d3) errors.push('checks/avatar: second Undo did not re-apply the bought item');
-    if (bought && eqAfterUndo2 !== bought.id) errors.push('checks/avatar: second Undo did not restore the bought item in the UI');
-    if (res.avatar.undo.dirtyAfterReset2) errors.push('checks/avatar: Reset after Undo did not clean');
+    const h2 = dbg().working.slots.hair.id; const d2 = app.isAvatarDirty();
+    res.avatar.undo = { h0, h1, h2, dirtyAfterChange: d1, badge: b1, dirtyAfterUndo: d2 };
+    if (!d1 || !b1 || h1 === h0) errors.push('checks/avatar: hair change did not apply / mark dirty');
+    if (d2 || h2 !== h0) errors.push('checks/avatar: Undo did not revert the hair change');
 
-    // save: apply bought item again and Save → profile.json
-    await avClickCat(bought ? bought.cat : 'hat');
-    const own = bought ? document.querySelector(`#av-items .av-item[data-id="${bought.id}"]`) : null;
-    if (own) own.click();
-    await delay(150);
+    if (elHair) elHair.click(); await delay(120);
+    const elCol = document.querySelector('#av-look .av-color:not(.on)'); if (elCol) elCol.click(); await delay(120);
+    const elGl = document.querySelector('#av-look .av-opt[data-slot="glasses"]:not(.on)'); if (elGl) elGl.click(); await delay(180);
+    const dirtyNow = app.isAvatarDirty();
+    document.getElementById('av-reset').click();
+    await delay(180);
+    res.avatar.afterReset = { dirtyNow, dirty: app.isAvatarDirty(), shown: document.getElementById('av-unsaved').classList.contains('show'), hair: dbg().working.slots.hair.id, glasses: dbg().working.slots.glasses.id };
+    if (!dirtyNow) errors.push('checks/avatar: changes did not mark dirty');
+    if (res.avatar.afterReset.dirty || res.avatar.afterReset.shown) errors.push('checks/avatar: Reset did not clear dirty state');
+    if (res.avatar.afterReset.hair !== h0 || res.avatar.afterReset.glasses !== saved0.slots.glasses.id) errors.push('checks/avatar: Reset did not restore the saved look');
+
+    if (elHair) elHair.click(); await delay(100);
+    const elCol2 = document.querySelector('#av-look .av-color:not(.on)'); if (elCol2) elCol2.click(); await delay(100);
+    const elGl2 = document.querySelector('#av-look .av-opt[data-slot="glasses"]:not(.on)'); if (elGl2) elGl2.click(); await delay(200);
+    const want = dbg().working;
     document.getElementById('av-save').click();
-    await delay(450);
+    await delay(500);
     const raw2 = await window.pkrAPI.read('saves/profile.json');
     const saved2 = raw2 ? JSON.parse(raw2) : null;
-    res.avatar.save = { dirtyAfterSave: app.isAvatarDirty(), savedConfig: saved2 ? saved2.avatar : null };
+    const av2 = saved2 ? saved2.avatar : null;
+    res.avatar.save = { dirtyAfterSave: app.isAvatarDirty(), v: av2 && av2.v, model: av2 && av2.model, hair: av2 && av2.slots.hair, glasses: av2 && av2.slots.glasses, want: { hair: want.slots.hair, glasses: want.slots.glasses }, voice: av2 && av2.voice, trick: av2 && av2.trick, roomPref: av2 && av2.roomPref };
     if (res.avatar.save.dirtyAfterSave) errors.push('checks/avatar: Save did not clear dirty');
-    if (bought && (!saved2 || !saved2.avatar || saved2.avatar[bought.cat] !== 2)) errors.push('checks/avatar: saved avatar does not contain the bought item value');
+    if (!av2 || av2.v !== 2) errors.push('checks/avatar: saved avatar is not v2');
+    else if (av2.slots.hair.id !== want.slots.hair.id || av2.slots.hair.color !== want.slots.hair.color || av2.slots.glasses.id !== want.slots.glasses.id) errors.push('checks/avatar: saved avatar does not match the editor');
+    if (!av2 || !av2.voice || !av2.trick || !av2.roomPref) errors.push('checks/avatar: saved avatar lost voice/trick/roomPref');
+    if (av2 && (av2.hairStyle !== undefined || av2.gender !== undefined)) errors.push('checks/avatar: v2 config has flat legacy fields at top level');
   } catch (e) { errors.push('checks/avatar: ' + ((e && e.stack) || e)); }
+
 
   // ── B. unsaved-avatar guard ───────────────────────────────────────────────
   try {
     await app.navigate('avatar', {}, { force: true });
     await delay(600);
-    await avClickCat('hairStyle');
-    const it = document.querySelector('#av-items .av-item:not(.locked):not(.eq)');
+    const it = document.querySelector('#av-look .av-opt:not(.on)');
     if (it) it.click();
     await delay(140);
     const dirty = app.isAvatarDirty();
@@ -1007,14 +1107,16 @@ async function runChecks(ctx) {
       confirmOpen, bankBefore: before.bankroll, bankAfter: after.bankroll,
       ownedAfter: saved ? (saved.owned || []).length : -1,
       statsHands: saved && saved.stats ? saved.stats.handsPlayed : null,
-      avatarHat: saved && saved.avatar ? saved.avatar.hat : null,
+      avatarHat: saved && saved.avatar ? (saved.avatar.legacy ? saved.avatar.legacy.hat : 0) : null,
+      avatarLook: saved && saved.avatar && saved.avatar.slots ? { v: saved.avatar.v, model: saved.avatar.model, hair: saved.avatar.slots.hair, glasses: saved.avatar.slots.glasses } : null,
       name: after.profile ? after.profile.name : null, nameBefore: before.profile ? before.profile.name : null,
     };
     if (!confirmOpen) errors.push('checks/options: reset-profile confirm modal missing');
     if (Math.abs(after.bankroll - 10000) > 0.001) errors.push('checks/options: bankroll not reset to 10000 (' + after.bankroll + ')');
     if (res.options.ownedAfter !== 0) errors.push('checks/options: owned items not cleared');
     if (res.options.statsHands !== 0) errors.push('checks/options: stats not reset');
-    if (res.options.avatarHat !== 0) errors.push('checks/options: avatar not reset');
+    const al = res.options.avatarLook;
+    if (!al || al.v !== 2 || al.model !== 'bm04' || al.hair.id !== 'hair.crop' || al.glasses.id !== 'glasses.none') errors.push('checks/options: avatar not reset to the default look (' + JSON.stringify(al) + ')');
     if (res.options.name !== res.options.nameBefore) errors.push('checks/options: nickname changed by reset');
   } catch (e) { errors.push('checks/options: ' + ((e && e.stack) || e)); }
 
@@ -1180,10 +1282,27 @@ async function runFidelity(ctx) {
   const row = document.querySelector('#cash-list .trow'); if (row) row.click();
   await shot('fidelity-lobby', 300);
 
-  // 2) avatar editor: VOICES | TRICKS | ROOMS
+  // 2) avatar editor: LOOK (catalog-driven) | VOICES | TRICKS | ROOMS
   await app.navigate('avatar');
-  await delay(1000);
+  await delay(1100);
   const clickTab = (t) => { const b = document.querySelector(`.av-tab[data-avtab="${t}"]`); if (b) b.click(); };
+  // the LOOK tab is rendered from the catalog: capture it and record what the catalog produced
+  { const LC = await import('./ui/lookCatalog.js'); const ED = await import('./ui/avatarEditor.js');
+    out.look = { fromLibrary: LC.CATALOG_FROM_LIBRARY, blocks: Array.from(document.querySelectorAll('#av-look .av-block')).map((b) => b.dataset.block),
+      models: Array.from(document.querySelectorAll('#av-look .av-model')).map((b) => b.dataset.model),
+      hair: Array.from(document.querySelectorAll('#av-look .av-opt[data-slot="hair"]')).map((b) => b.dataset.item),
+      glasses: Array.from(document.querySelectorAll('#av-look .av-opt[data-slot="glasses"]')).map((b) => b.dataset.item),
+      colors: Array.from(document.querySelectorAll('#av-look .av-color')).map((b) => b.dataset.color),
+      summary: ED.getAvatarEditorDebug() ? ED.getAvatarEditorDebug().summary : null };
+    await shot('fidelity-look', 300);
+    // live hair/colour/glasses switch on the wardrobe avatar
+    const gEl = document.querySelector('#av-look .av-opt[data-item="glasses.amber"]') || document.querySelector('#av-look .av-opt[data-slot="glasses"]:not(.on)');
+    if (gEl) { gEl.click(); await delay(300); }
+    const cEl = document.querySelector('#av-look .av-color:not(.on)'); if (cEl) { cEl.click(); await delay(300); }
+    out.look.live = ED.getAvatarEditorDebug() ? ED.getAvatarEditorDebug().summary : null;
+    await shot('fidelity-look-amber', 300);
+    document.getElementById('av-reset').click(); await delay(250);
+  }
   clickTab('voices');
   await delay(450);
   const voiceCards = document.querySelectorAll('#av-voices .av-voice').length;
@@ -1485,6 +1604,15 @@ async function runLanHost(ctx) {
   out.bots = (d0.bots || []).length;
   out.clientName = ((d0.clients || [])[0] || {}).name || '';
   out.botAvatars = new Set(Array.from(sess.bots.values()).map((b) => JSON.stringify(b.avatar || null))).size;
+  { // LAN wire rule: only catalog-valid AvatarConfig v2 crosses the wire (host seats + welcome)
+    const LC = await import('./ui/lookCatalog.js');
+    const avs = Array.from(sess.bots.values()).map((b) => b.avatar)
+      .concat([store.profile && store.profile.avatar], (sess.lan && sess.lan.clients ? sess.lan.clients.map((c) => c.avatar) : []))
+      .filter(Boolean);
+    const bad = avs.filter((a) => JSON.stringify(LC.validateAvatarConfig(a)) !== JSON.stringify(a)).length;
+    out.wireAvatars = { count: avs.length, bad, canonical: bad === 0 };
+    if (bad) errors.push('lanhost: ' + bad + ' avatar configs are not canonical v2');
+  }
   out.players = (d0.players || []).map((p) => ({ seat: p.seat, name: p.name, hero: p.isHero }));
   if (out.bots && out.botAvatars < 2) errors.push(`lanhost: bot avatars are not varied (${out.botAvatars} distinct)`);
 
@@ -1547,10 +1675,11 @@ async function runLanJoin(ctx) {
   const prof = store.profile;
   if (prof) {
     prof.name = 'LanGuest'; prof.flag = 'de';
-    prof.avatar = {
-      ...prof.avatar, gender: 'f', skin: 4, face: 2, hairStyle: 3, hairColor: 4, glasses: 1,
-      shirt: { style: 1, color: 8 }, pants: { style: 1, color: 6 }, shoes: { style: 1, color: 1 },
-    };
+    prof.avatar = normalizeAvatar({
+      ...prof.avatar, v: 2, model: 'fp02',
+      slots: { ...(prof.avatar.slots || {}), hair: { id: 'hair.knot', color: 'honey' }, glasses: { id: 'glasses.classic' } },
+      voice: 'f3',
+    });
     try { await saveProfile(); } catch (e) { /* ignore */ }
   }
   const out = { transport: lanTransportAvailable(), lanHostFlag: info.lanHost || null, lanPortFlag: info.lanPort || null, viaDiscovery: false };
@@ -1591,7 +1720,14 @@ async function runLanJoin(ctx) {
   out.seatCount = g.seatMeta.filter((m) => m).length;
   out.seatAvatars = g.seatMeta.filter((m) => m && m.avatar).length;
   out.distinctAvatars = new Set(g.seatMeta.filter((m) => m && m.avatar).map((m) => JSON.stringify(m.avatar))).size;
-  out.ownSeatAvatar = !!(g.seatMeta[g.seat] && g.seatMeta[g.seat].avatar && g.seatMeta[g.seat].avatar.gender === 'f');
+  { // LAN wire rule: every avatar received over the wire is a canonical AvatarConfig v2 (catalog-valid ids only)
+    const LC = await import('./ui/lookCatalog.js');
+    const avs = g.seatMeta.filter((m) => m && m.avatar).map((m) => m.avatar);
+    const bad = avs.filter((a) => JSON.stringify(LC.validateAvatarConfig(a)) !== JSON.stringify(a)).length;
+    out.wireAvatars = { count: avs.length, bad, canonical: bad === 0 };
+    if (bad) errors.push('lanjoin: ' + bad + ' avatar configs on the wire are not canonical v2');
+  }
+  out.ownSeatAvatar = !!(g.seatMeta[g.seat] && g.seatMeta[g.seat].avatar && g.seatMeta[g.seat].avatar.model === 'fp02');
   out.heroName = (store.profile && store.profile.name) || '';
   if (out.seatAvatars < out.seatCount) errors.push(`lanjoin: only ${out.seatAvatars}/${out.seatCount} seats have an avatar config`);
   if (out.distinctAvatars < 2) errors.push(`lanjoin: seat avatars are not distinct (${out.distinctAvatars})`);

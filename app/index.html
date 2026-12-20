@@ -455,16 +455,7 @@
             <span class="av-unsaved" id="av-unsaved">Unsaved changes</span>
           </div>
           <div class="av-sub" data-avpane="look">
-            <div class="av-gender" id="av-gender">
-              <button data-gender="m" class="seg on">Male</button>
-              <button data-gender="f" class="seg">Female</button>
-            </div>
-            <div class="av-cats" id="av-cats"></div>
-            <div class="av-items-head">
-              <span id="av-cat-title">Hair</span>
-              <span class="muted" id="av-cat-hint"></span>
-            </div>
-            <div class="av-items" id="av-items"></div>
+            <div class="av-look" id="av-look"></div>
           </div>
           <div class="av-sub hidden" data-avpane="voices">
             <div class="av-items-head">
@@ -627,6 +618,8 @@
   <div id="popover-layer"></div>
   <div id="toast-layer"></div>
 
-  <script type="module" src="js/main.js"></script>
+    <!-- import map: one THREE instance for the app modules and the vendored three/addons (used by the seat avatar package) -->
+  <script type="importmap">{"imports":{"three":"./vendor/three/three.module.js","three/addons/":"./vendor/three/addons/"}}</script>
+<script type="module" src="js/main.js"></script>
 </body>
 </html>

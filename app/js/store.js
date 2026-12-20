@@ -1,5 +1,6 @@
 // PKR — UI state store, persistence helpers & tiny event bus.
 // Durable state lives in Documents\My Games\PKR via window.pkrAPI (never localStorage).
+import { validateAvatarConfig, defaultAvatarConfig, modelGender } from './ui/lookCatalog.js';
 
 export const DEFAULT_SETTINGS = {
   windowMode: 'windowed',
@@ -21,12 +22,26 @@ export const DEFAULT_STATS = {
 export const START_BANKROLL = 10000;
 
 export function makeDefaultAvatar() {
-  return {
-    gender: 'm', skin: 1, face: 0, hairStyle: 1, hairColor: 2, facialHair: 0, eyeColor: 1,
-    glasses: 0, hat: 0, shirt: { style: 0, color: 2 }, pants: { style: 0, color: 1 },
-    shoes: { style: 0, color: 0 }, accessory: 0,
-    voice: 'm1', trick: 'shuffle', roomPref: 'auto',
-  };
+  // AvatarConfig v2 (design.md §16.1) incl. voice / trick / roomPref
+  const av = defaultAvatarConfig();
+  av.voice = normalizeVoice(av.voice, modelGender(av.model));
+  av.trick = normalizeTrick(av.trick);
+  av.roomPref = normalizeRoomPref(av.roomPref);
+  return av;
+}
+
+/** 'f' | 'm' for an avatar config (model drives the gender). */
+export function avatarGender(av) {
+  return modelGender(av && av.model);
+}
+
+/** Normalise any avatar config (old numeric look, flat v1-ish look, v2 or bot persona) into a valid AvatarConfig v2. */
+export function normalizeAvatar(raw) {
+  const av = validateAvatarConfig(raw && typeof raw === 'object' ? raw : {});
+  av.voice = normalizeVoice(av.voice, modelGender(av.model));
+  av.trick = normalizeTrick(av.trick);
+  av.roomPref = normalizeRoomPref(av.roomPref);
+  return av;
 }
 
 /** Voice ids m1..m8 / f1..f8 (defaults by gender when a profile has none yet). */
@@ -92,14 +107,8 @@ export function normalizeSettings(raw) {
 
 export function normalizeProfile(raw) {
   const p = raw && typeof raw === 'object' ? raw : {};
-  const avatar = { ...makeDefaultAvatar(), ...(p.avatar || {}) };
-  avatar.shirt = { ...makeDefaultAvatar().shirt, ...(p.avatar && p.avatar.shirt ? p.avatar.shirt : {}) };
-  avatar.pants = { ...makeDefaultAvatar().pants, ...(p.avatar && p.avatar.pants ? p.avatar.pants : {}) };
-  avatar.shoes = { ...makeDefaultAvatar().shoes, ...(p.avatar && p.avatar.shoes ? p.avatar.shoes : {}) };
-  // migrate older profiles: voice defaults by gender, trick/roomPref defaults
-  avatar.voice = normalizeVoice(p.avatar && p.avatar.voice, avatar.gender);
-  avatar.trick = normalizeTrick(avatar.trick);
-  avatar.roomPref = normalizeRoomPref(avatar.roomPref);
+  // avatar: validateAvatarConfig migration (old numeric look → AvatarConfig v2) + voice/trick/roomPref
+  const avatar = normalizeAvatar(p.avatar);
   return {
     name: String(p.name || 'Player').slice(0, 16),
     flag: String(p.flag || 'gb'),

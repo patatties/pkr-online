@@ -1,6 +1,6 @@
 // PKR — LAN lobby: host room (addresses, seats, start/close), auto-discovery list, join-by-IP,
 // plus the shared LAN event bus (one pkrAPI.lan.on subscription fanned out to lobby + guest session).
-import { store, emit, log, getBankroll } from '../store.js';
+import { store, emit, log, getBankroll, normalizeAvatar } from '../store.js';
 import { $, $$, h, esc, fmtMoney2, fmtMoney, fmtNum, flagBadge, toast, delay } from './widgets.js';
 import { STAKES_LADDER, stakesLabel, VARIANT_INFO, skillLabel, lanTable } from './lobbyData.js';
 
@@ -224,7 +224,7 @@ function handleRoomMessage(clientId, data) {
       clientId, seat, address: lan.pending.get(clientId) || '',
       name: String(data.name || 'Player').slice(0, 16) || 'Player',
       flag: String(data.flag || 'gb').slice(0, 2).toLowerCase(),
-      avatar: data.avatar || null,
+      avatar: data.avatar ? normalizeAvatar(data.avatar) : null,   // only catalog-valid AvatarConfig v2 enters the room
     };
     lan.clients.push(c);
     lan.clients.sort((a, b) => a.seat - b.seat);

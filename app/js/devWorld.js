@@ -42,19 +42,18 @@ async function shot(name) {
 
 const NAMES = ['You', 'Maverick', 'Luna', 'BigSlick', 'Riverman', 'AceHigh', 'Dolly', 'Nutsy', 'Bluffer', 'Quads'];
 
+// AvatarConfig v2 looks (catalog: avatarData.js AVATAR_CATALOG) — models bm04 Lars / fp02 Nora.
+const L = (model, hair, color, glasses = 'glasses.none', extra = {}) => ({ v: 2, model, slots: { hair: { id: hair, ...(color ? { color } : {}) }, glasses: { id: glasses } }, ...extra });
 const CFGS = {
-  hero: { gender: 'm', skin: 2, face: 0, hairStyle: 3, hairColor: 1, facialHair: 1, eyeColor: 1, glasses: 0, hat: 0,
-    shirt: { style: 2, color: 0 }, pants: { style: 0, color: 1 }, shoes: { style: 2, color: 2 }, accessory: 2 },
-  female: { gender: 'f', skin: 1, face: 1, hairStyle: 4, hairColor: 3, facialHair: 0, eyeColor: 2, glasses: 1, hat: 0,
-    shirt: { style: 5, color: 9 }, pants: { style: 0, color: 5 }, shoes: { style: 0, color: 0 }, accessory: 1 },
-  cowboy: { gender: 'm', skin: 4, face: 3, hairStyle: 1, hairColor: 0, facialHair: 4, eyeColor: 0, glasses: 2, hat: 2,
-    shirt: { style: 4, color: 7 }, pants: { style: 1, color: 4 }, shoes: { style: 1, color: 1 }, accessory: 0 },
-  fedora: { gender: 'f', skin: 0, face: 0, hairStyle: 6, hairColor: 4, facialHair: 0, eyeColor: 1, glasses: 0, hat: 4,
-    shirt: { style: 3, color: 1 }, pants: { style: 3, color: 2 }, shoes: { style: 0, color: 3 }, accessory: 0 },
-  beanie: { gender: 'm', skin: 3, face: 2, hairStyle: 5, hairColor: 5, facialHair: 2, eyeColor: 2, glasses: 0, hat: 3,
-    shirt: { style: 1, color: 4 }, pants: { style: 2, color: 0 }, shoes: { style: 0, color: 5 }, accessory: 0 },
-  cap: { gender: 'f', skin: 5, face: 3, hairStyle: 7, hairColor: 0, facialHair: 0, eyeColor: 3, glasses: 0, hat: 1,
-    shirt: { style: 2, color: 6 }, pants: { style: 0, color: 0 }, shoes: { style: 0, color: 4 }, accessory: 0 },
+  hero:    L('bm04', 'hair.crop', 'espresso'),                                   // default hero look (Lars, short crop espresso)
+  nora:    L('fp02', 'hair.wave', 'chestnut'),                                   // Nora, wavy bob chestnut
+  female:  L('fp02', 'hair.wave', 'chestnut', 'glasses.classic'),                // seat 1 in dev scenes
+  noraKnot: L('fp02', 'hair.knot', 'copper', 'glasses.amber'),
+  noraCrop: L('fp02', 'hair.crop', 'honey', 'glasses.sunglasses'),
+  larsKnot: L('bm04', 'hair.knot', 'black', 'glasses.classic'),
+  larsWave: L('bm04', 'hair.wave', 'copper'),
+  larsBald: L('bm04', 'hair.none', null, 'glasses.sunglasses'),
+  larsSilver: L('bm04', 'hair.crop', 'silver'),
 };
 
 function makeSeats(n, seed = 1, heroCfg = CFGS.hero) {
@@ -76,10 +75,10 @@ function pickCards() {
 
 async function stageTable(o) {
   const n = o.seats || 6;
-  world.showTable(o.room, n);
+  await world.showTable(o.room, n);
   world.enableDealer(!!o.dealerOn);
   const seats = makeSeats(n, o.seed || 1, o.heroCfg || CFGS.hero);
-  world.setSeats(seats);
+  await world.setSeats(seats);
   const stacks = [];
   for (let i = 0; i < n; i++) stacks.push(seats[i] ? 950 + ((i * 373 + (o.seed || 1) * 137) % 1900) : null);
   world.setStacks(stacks);
@@ -94,7 +93,7 @@ async function stageTable(o) {
   if (nb > 0) await world.dealBoard(board.slice(0, nb));
   if (o.bets) for (const [s, amt] of o.bets) await world.bet(s, amt);
   if (o.pot) world.setPot(o.pot);
-  log(`staged ${o.room} n=${n} pot=${world.potAmount} potVisible=${!!(world.potStack && world.potStack.parent)} label=${world.table.potLabel.sprite.visible} dealer=${!!world._dealerAvatar} post=${world.postStatus}`);
+  log(`staged ${o.room} n=${n} pot=${world.potAmount} potVisible=${!!(world.potStack && world.potStack.parent)} label=${world.table.potLabel.sprite.visible} dealer=${!!world._dealerAvatar} post=${world.postStatus} avatar=${world.getDebugInfo().avatar} hair=${JSON.stringify(world.getDebugInfo().hair)}`);
   world.setActive(o.active ?? -1);
   return { seats, stacks, board, hole };
 }
@@ -118,15 +117,21 @@ function measureFrame(world) {
   const corners = (name, c, hw, hh) => {
     for (const sx of [-1, 1]) for (const sy of [-1, 1]) cons(name, c.x + right.x * hw * sx + up.x * hh * sy, c.y + right.y * hw * sx + up.y * hh * sy, c.z + right.z * hw * sx + up.z * hh * sy);
   };
+  const V = world.camera.position.constructor;
   for (let i = 0; i < n; i++) {
     const av = world.avatars[i]; if (!av) continue;
     const p = av.root.position, rot = av.root.rotation.y, f = [Math.sin(rot), Math.cos(rot)], sd = [Math.cos(rot), -Math.sin(rot)];
+    const h = av.getHeadWorldPos(new V());
+    const tall = av.modelId === 'bm04';
+    const top = tall ? 0.235 : 0.22, hw = tall ? 0.125 : 0.112;
     const W2 = (lx, y, lz) => [p.x + sd[0] * lx + f[0] * lz, y, p.z + sd[1] * lx + f[1] * lz];
-    cons('av' + i + '-headtop', ...W2(0, 1.50, 0.02));
-    cons('av' + i + '-htopL', ...W2(-0.14, 1.47, 0.02)); cons('av' + i + '-htopR', ...W2(0.14, 1.47, 0.02));
-    cons('av' + i + '-headL', ...W2(-0.21, 1.40, 0.02)); cons('av' + i + '-headR', ...W2(0.21, 1.40, 0.02));
-    cons('av' + i + '-shL', ...W2(-0.36, 1.02, 0.04)); cons('av' + i + '-shR', ...W2(0.36, 1.02, 0.04));
-    if (i === 0) { cons('av0-shLowL', ...W2(-0.38, 0.92, 0.16)); cons('av0-shLowR', ...W2(0.38, 0.92, 0.16)); }
+    cons('av' + i + '-headtop', h.x, h.y + top, h.z);
+    for (const sg of [-1, 1]) {
+      cons('av' + i + '-htop' + sg, h.x + sd[0] * hw * 0.8 * sg, h.y + top - 0.03, h.z + sd[1] * hw * 0.8 * sg);
+      cons('av' + i + '-head' + sg, h.x + sd[0] * hw * sg, h.y + 0.04, h.z + sd[1] * hw * sg);
+      cons('av' + i + '-sh' + sg, ...W2(0.30 * sg, h.y - 0.42, 0.12));
+    }
+    if (i === 0) { cons('av0-lowL', ...W2(-0.33, 0.90, 0.30)); cons('av0-lowR', ...W2(0.33, 0.90, 0.30)); }
     const pl = world.table.plates[i];
     if (i > 0) corners('plate' + i, pl.sprite.position, 0.70 * 0.5, 0.20 * 0.5);
     const bl = world.table.betLabels[i];
@@ -142,8 +147,10 @@ function measureFrame(world) {
   if (world._dealerAvatar) {
     const p = world._dealerAvatar.root.position, rot = world._dealerAvatar.root.rotation.y, sd = [Math.cos(rot), -Math.sin(rot)];
     const D = (lx, y) => cons('dealer', p.x + sd[0] * lx, y, p.z + sd[1] * lx);
-    // seated dealer: head top ~1.58, shoulders ~1.02
-    D(0, 1.58); D(-0.17, 1.54); D(0.17, 1.54); D(-0.34, 1.02); D(0.34, 1.02);
+    // seated dealer (GLB rig, head bone ~1.26/1.35 + 0.23): head top ~1.55, shoulders ~0.92
+    const dh = world._dealerAvatar.getHeadWorldPos(new V());
+    cons('dealer-headtop', dh.x, dh.y + 0.235, dh.z); cons('dealer-hL', dh.x - 0.13, dh.y + 0.04, dh.z); cons('dealer-hR', dh.x + 0.13, dh.y + 0.04, dh.z);
+    D(-0.32, dh.y - 0.42); D(0.32, dh.y - 0.42);
   }
   // HUD-safe area: x 0.02..0.79, y 0.11..0.79
   const viol = Math.max(0.02 - lo[0], hi[0] - 0.79, 0.11 - lo[1], hi[1] - 0.79);
@@ -208,58 +215,118 @@ const SCENES = {
     await shot('hand-top');
   },
 
+  // wardrobe framing probe: projects the seated figure (hair top incl. knot, stool, elbows) through the real
+  // wardrobe camera for both models / hairstyles at the current canvas size (?vw=&vh= for aspect tests).
+  async wframe() {
+    const V = world.camera.position.constructor;
+    const looks = [['larsCrop', CFGS.hero], ['larsKnot', CFGS.larsKnot], ['noraWave', CFGS.nora], ['noraKnot', CFGS.noraKnot]];
+    for (const [name, cfg] of looks) {
+      await world.showWardrobe(cfg);
+      await sleep(450);
+      const cam = world.camera, av = world.wardrobe.avatar;
+      const h = av.getHeadWorldPos(new V());
+      const knot = cfg.slots.hair.id === 'hair.knot', tall = cfg.model === 'bm04';
+      const top = knot ? (tall ? 0.30 : 0.275) : (tall ? 0.235 : 0.22);
+      const pts = [['top', 0, h.y + top, 0], ['bunL', -0.11, h.y + top - 0.06, 0], ['bunR', 0.11, h.y + top - 0.06, 0], ['stoolL', -0.26, 0.02, 0.02], ['stoolR', 0.26, 0.02, 0.02], ['elbL', -0.36, 0.86, 0.1], ['elbR', 0.36, 0.86, 0.1], ['base', 0, 0.0, 0.0]];
+      let x0 = 9, x1 = -9, y0 = 9, y1 = -9, w = ['', '', '', ''];
+      for (const [n, x, y, z] of pts) { const p = new V(x, y, z).project(cam); const sx = (p.x + 1) / 2, sy = (1 - p.y) / 2; if (sx < x0) { x0 = sx; w[0] = n; } if (sx > x1) { x1 = sx; w[1] = n; } if (sy < y0) { y0 = sy; w[2] = n; } if (sy > y1) { y1 = sy; w[3] = n; } }
+      log(`WFRAME ${name} canvas=${world.renderer.domElement.width}x${world.renderer.domElement.height} x=[${x0.toFixed(3)} ${w[0]} .. ${x1.toFixed(3)} ${w[1]}] y=[${y0.toFixed(3)} ${w[2]} .. ${y1.toFixed(3)} ${w[3]}]`);
+      if (name === 'larsKnot' || name === 'noraKnot') await shot('wframe-' + name);
+    }
+  },
+
   async wardrobe() {
-    world.showWardrobe(CFGS.hero);
-    await sleep(600);
+    await world.showWardrobe(CFGS.hero);
+    await sleep(700);
     await shot('wardrobe-male');
-    world.updateWardrobeAvatar(CFGS.female);
-    await sleep(600);
+    await world.updateWardrobeAvatar(CFGS.nora);       // live model swap (bm04 -> fp02)
+    await sleep(700);
     world.dragWardrobe(-40, 0);
     await sleep(300);
     await shot('wardrobe-female');
-    world.updateWardrobeAvatar(CFGS.fedora);
+    await world.updateWardrobeAvatar(CFGS.noraKnot);   // same model: live hair.set + glasses (amber) only
     await sleep(500);
     await shot('wardrobe-fedora');
+    await world.updateWardrobeAvatar(CFGS.noraCrop);
+    await sleep(500);
+    await shot('wardrobe-crop');
+    log(`WARDROBE avatar=${JSON.stringify(world.wardrobe.avatar.look)} hairDetail=${world.wardrobe.avatar.hairDetail} model=${world.wardrobe.avatar.modelId}`);
+  },
+
+  // ONE integrated player (Nora, wave/chestnut) at the hero seat + probe cameras around her.
+  async single() {
+    const room = params.get('room') || 'lounge';
+    await world.showTable(room, 6);
+    world.enableDealer(false);
+    await world.setSeats([{ name: 'Nora', avatarConfig: CFGS.nora, flag: 'gb', isHero: true }]);
+    world.setStacks([1500]);
+    await world.dealHole(0, [51, 46], true);
+    await sleep(300);
+    await shot('single-hero');
+    const av = world.avatars[0], V = world.camera.position.constructor;
+    const h = av.getHeadWorldPos(new V()), R = 1.46;
+    const probe = async (name, tx, ty, tz, yaw, pitch, dist, fov) => {
+      world.camGoal = { tx, ty, tz, yaw, pitch, dist, fov }; world.camK = 8;
+      await sleep(900); await shot(name);
+    };
+    await probe('single-front-full', h.x, 0.98, h.z, Math.PI, 0.12, 2.1, 32);
+    await probe('single-front-close', h.x, h.y + 0.02, h.z, Math.PI, 0.05, 0.82, 30);
+    await probe('single-front-34', h.x, h.y + 0.02, h.z, Math.PI - 0.55, 0.09, 0.9, 30);
+    await probe('single-side', h.x, 0.98, h.z, Math.PI / 2, 0.1, 1.9, 32);
+    await probe('single-side-close', h.x, h.y - 0.05, h.z, Math.PI / 2, 0.05, 1.0, 30);
+    await probe('single-back', h.x, 1.06, h.z, 0.0, 0.5, 1.9, 32);
+    await probe('single-top', h.x, 0.9, h.z - 0.05, 0.0, 1.05, 2.3, 34);
+    // hands / rail contact from the hero-side low angle
+    await probe('single-rail-side', 0.0, 0.86, R - 0.35, Math.PI / 2, 0.08, 0.85, 34);
+    // check clip at the table: do the taps land on the rail pad (t=0.36 s and 0.50 s)?
+    world.camGoal = { tx: 0.0, ty: 0.86, tz: R - 0.45, yaw: Math.PI / 2 - 0.35, pitch: 0.10, dist: 1.05, fov: 34 }; world.camK = 8; await sleep(700);
+    av.playAction('check'); await sleep(350); await shot('single-check-36'); await sleep(150); await shot('single-check-50'); await sleep(600);
+    world.setCameraPreset('hero'); await sleep(1200);
+    const rm = measureFrame(world);
+    log(`SINGLE ${room} head=${h.toArray().map((q) => +q.toFixed(3))} frame hero=${rm.hero ? JSON.stringify(rm.hero) : JSON.stringify(rm)}`);
+    log(`SINGLE look=${JSON.stringify(av.look)} hairDetail=${av.hairDetail} fps=${world.getDebugInfo().fps}`);
   },
 
   async avatars() {
-    // line-up of six different configs in the wardrobe room
-    world.showWardrobe(CFGS.hero);
-    if (world.wardrobe.avatar) world.wardrobe.avatar.setVisible(false);
-    const list = [CFGS.hero, CFGS.female, CFGS.cowboy, CFGS.fedora, CFGS.beanie, CFGS.cap];
-    const xs = [-1.62, -0.97, -0.33, 0.33, 0.97, 1.62];
-    world._devSetCam({ tx: 0, ty: 0.92, tz: 0, yaw: 0, pitch: 0.04, dist: 2.95, fov: 52 });
-    clearExtraAvatars();
-    list.forEach((cfg, i) => {
-      const av = new Avatar(cfg, { pose: 'stand' });
-      av.root.position.set(xs[i], 0, (i % 2) * 0.12);
-      av.root.rotation.y = (i % 2 ? -1 : 1) * 0.16;
-      av.setExpression(i % 3 === 0 ? 'happy' : i % 3 === 1 ? 'smile' : 'cool');
-      world.scene.add(av.root);
-      world._devAvatars.push(av);
-    });
-    await sleep(900);
-    await shot('avatars-lineup');
-    // close-ups
-    clearExtraAvatars();
-    const closeCfg = [['avatar-closeup-male', CFGS.hero], ['avatar-closeup-female', CFGS.female], ['avatar-closeup-cowboy', CFGS.cowboy], ['avatar-closeup-beanie', CFGS.beanie]];
-    for (const [name, cfg] of closeCfg) {
-      const av = new Avatar(cfg, { pose: 'stand' });
-      av.setExpression(cfg === CFGS.female ? 'smile' : cfg === CFGS.cowboy ? 'cool' : 'smile');
-      world.scene.add(av.root);
-      world._devAvatars.push(av);
-      world._devSetCam({ tx: 0, ty: 1.6, tz: 0.02, yaw: 0.16, pitch: 0.035, dist: 1.02, fov: 32 });
-      await sleep(350);
-      await shot(name);
-      clearExtraAvatars();
-    }
-    world._devSetCam({ tx: 0.36, ty: 0.95, tz: 0, yaw: 0, pitch: 0.05, dist: 3.05, fov: 36 });
+    // full table with diverse catalog looks: hero = Nora (wave/chestnut), seat 1 = Lars (crop/espresso),
+    // seat 2 = Nora (knot/copper + amber glasses), seat 3 = Lars (knot/black + classic), seat 4 = Nora (crop/honey + sunglasses), seat 5 = Lars (bald + sunglasses)
+    await world.showTable('lounge', 6);
+    world.enableDealer(true);
+    const looks = [CFGS.nora, CFGS.hero, CFGS.noraKnot, CFGS.larsKnot, CFGS.noraCrop, CFGS.larsBald];
+    const seats = looks.map((cfg, i) => ({ name: NAMES[i], avatarConfig: cfg, flag: 'gb', isHero: i === 0 }));
+    await world.setSeats(seats);
+    world.setStacks([1000, 1250, 980, 1560, 1120, 890]);
+    const { hole, board } = pickCards();
+    for (let i = 0; i < 6; i++) await world.dealHole(i, hole[i], i === 0);
+    await world.dealBoard(board.slice(0, 3));
+    world.setPot(240); world.setActive(2);
+    world.say(0, 'Nice table!');
+    await sleep(400);
+    await shot('avatars-table-hero');
+    world.setCameraPreset('close');
+    await sleep(1500);
+    await shot('avatars-table-close');
+    world.setCameraPreset('wide');
+    await sleep(1600);
+    await shot('avatars-table-wide');
+    world.setCameraPreset('top');
+    await sleep(1600);
+    await shot('avatars-table-top');
+    world.setCameraPreset('hero');
+    await sleep(1200);
+    // actions with the new rigs: seat 2 checks, seat 4 smiles
+    const p = [world.act(2, 'check'), world.act(4, 'call')];
+    await sleep(420);
+    await shot('avatars-table-check');
+    await Promise.all(p);
+    await world.say(2, 'Check.');
+    await sleep(200);
   },
 
   async poses() {
-    world.showTable('apartment', 6);
+    await world.showTable('apartment', 6);
     const seats = makeSeats(6, 21);
-    world.setSeats(seats);
+    await world.setSeats(seats);
     world.setStacks([1500, 1240, 980, 2100, 760, 1320]);
     world.setDealer(3);
     const { hole, board } = pickCards();
@@ -396,10 +463,10 @@ const SCENES = {
   async guard() {
     // Director gating test: before a hand → hero view; after a bot acts → cut to that bot;
     // hero to act → hero view; after awardPot → hero view and no more cuts until the next hand.
-    world.showTable('lounge', 6);
+    await world.showTable('lounge', 6);
     world.enableDealer(true);
     const seats = makeSeats(6, 71);
-    world.setSeats(seats);
+    await world.setSeats(seats);
     world.setStacks([1000, 950, 1100, 1025, 980, 1200]);
     world.setDynamicCamera(true);
     const cam = () => { const g = world.camGoal; return `${g.dist.toFixed(2)}/${g.fov}/${g.tx.toFixed(2)},${g.tz.toFixed(2)} dcam=${world.getDebugInfo().eventCam} hand=${!!world._handActive}`; };
@@ -437,7 +504,10 @@ const SCENES = {
     const fx = Math.sin(ry), fz = Math.cos(ry);
     const cx = d.x + fx * 2.15 + Math.cos(ry) * 0.55, cz = d.z + fz * 2.15 - Math.sin(ry) * 0.55;
     const dx = cx - d.x, dz = cz - d.z, dh = Math.hypot(dx, dz);
-    world.camGoal = { tx: d.x, ty: 1.2, tz: d.z, yaw: Math.atan2(dx, dz), pitch: Math.atan2(0.04, dh), dist: Math.hypot(dh, 0.04), fov: 30 };
+    const dhv = world._dealerAvatar.getHeadWorldPos(new (world.camera.position.constructor)());
+    const cx2 = dhv.x + fx * 1.55 + Math.cos(ry) * 0.36, cz2 = dhv.z + fz * 1.55 - Math.sin(ry) * 0.36;
+    const dx2 = cx2 - dhv.x, dz2 = cz2 - dhv.z, dh2 = Math.hypot(dx2, dz2);
+    world.camGoal = { tx: dhv.x, ty: dhv.y + 0.02, tz: dhv.z, yaw: Math.atan2(dx2, dz2), pitch: Math.atan2(0.02, dh2), dist: dh2, fov: 30 };
     world.camState = { ...world.camGoal };
     await sleep(500);
     await shot('guard-5-dealer-closeup');
@@ -456,6 +526,29 @@ const SCENES = {
     world.setDynamicCamera(true);
     await sleep(22000);
     world.setDynamicCamera(false);
+  },
+
+  // perf with the seat-avatar package: 6+dealer (lounge) and 10+dealer (casino), hero preset, hair 'table'
+  async perf2() {
+    for (const [room, n] of [['lounge', 6], ['casino', 10]]) {
+      await stageTable({ room, seats: n, seed: 21, boardCount: 5, bets: [[1, 200], [3, 200], [5, 200]], pot: 900, active: 2, revealed: [1], dealerOn: true });
+      await sleep(1600);
+      const s = []; for (let k = 0; k < 8; k++) { await sleep(500); s.push(world.getDebugInfo().fps); }
+      const d = world.getDebugInfo();
+      log(`PERF-AV ${room}-${n}+dealer canvas=${world.renderer.domElement.width}x${world.renderer.domElement.height} dpr=${window.devicePixelRatio} fps=${s.join(',')} avg=${Math.round(s.reduce((a, b) => a + b, 0) / s.length)} drawCalls=${d.drawCalls} tris=${d.triangles} hair=${d.hair} dealer=${d.dealerReady} post=${d.post}`);
+      // wide preset (hair 'wide') for comparison
+      world.setCameraPreset('wide'); await sleep(1400);
+      const s2 = []; for (let k = 0; k < 4; k++) { await sleep(500); s2.push(world.getDebugInfo().fps); }
+      const d2 = world.getDebugInfo();
+      log(`PERF-AV wide ${room}-${n} fps=${s2.join(',')} drawCalls=${d2.drawCalls} tris=${d2.triangles} hair=${d2.hair}`);
+      world.setCameraPreset('hero');
+      // close-up cut (hair 'close' on one seat, 'wide' on the rest)
+      world._setHair('wide', 2, 'close'); await sleep(1000);
+      const d3 = world.getDebugInfo();
+      log(`PERF-AV event ${room}-${n} drawCalls=${d3.drawCalls} tris=${d3.triangles} hair=${d3.hair} fps=${d3.fps}`);
+      world._setHair('table', -1);
+    }
+    await shot('perf-av-end');
   },
 
   async perf() {
@@ -521,8 +614,8 @@ const SCENES = {
   async speedtest() {
     // exercise the public API end-to-end at fast speed
     world.setSpeed(1.6);
-    world.showTable('apartment', 6);
-    world.setSeats(makeSeats(6, 4));
+    await world.showTable('apartment', 6);
+    await world.setSeats(makeSeats(6, 4));
     world.setStacks([1000, 1000, 1000, 1000, 1000, 1000]);
     world.setDealer(0); world.setActive(1);
     const { hole, board } = pickCards();

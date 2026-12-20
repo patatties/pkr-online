@@ -2,6 +2,7 @@
 import { store, on, emit, getBankroll } from '../store.js';
 import { $, h, esc, fmtMoney, fmtMoney2, fmtSigned, fmtNum, fmtTime, fmtDate, flagBadge, cardEl, nextFrame, toast } from './widgets.js';
 import { avatarSVG } from './avatarArt.js';
+import { legacyViewOf } from './lookCatalog.js';
 import { VARIANT_INFO } from './lobbyData.js';
 
 let bound = false;
@@ -29,7 +30,7 @@ export function refreshMyPkr() {
   if (!p) return;
   const st = p.stats || {};
   const av = $('#mp-avatar');
-  if (av) av.innerHTML = avatarSVG(p.avatar);
+  if (av) av.innerHTML = avatarSVG(legacyViewOf(p.avatar));
   const flag = $('#mp-flag'); if (flag) flag.innerHTML = flagBadge(p.flag);
   const nm = $('#mp-name'); if (nm) nm.textContent = p.name;
   const since = $('#mp-since'); if (since) since.textContent = 'Member since ' + fmtDate(p.createdAt);

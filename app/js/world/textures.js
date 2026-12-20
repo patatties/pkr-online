@@ -896,18 +896,26 @@ export function drawPlate(canvas, o) {
   ctx.strokeStyle = (o.active || o.status === 'winner') ? '#f4c95c' : (o.isHero ? '#49c6db' : 'rgba(255,255,255,0.30)');
   ctx.stroke();
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.font = '700 42px "Segoe UI", Arial, sans-serif';
   ctx.fillStyle = (o.active || o.status === 'winner') ? '#ffe6a6' : (o.isHero ? '#9be7f2' : '#a9c4cb');
   let nm = String(o.name || 'Player');
-  if (nm.length > 17) nm = nm.slice(0, 16) + '…';
+  if (nm.length > 16) nm = nm.slice(0, 15) + '…';
+  // auto-shrink the name until it fits inside the plate with padding
+  let nmSize = 42;
+  ctx.font = `700 ${nmSize}px "Segoe UI", Arial, sans-serif`;
+  while (nmSize > 20 && ctx.measureText(nm).width > W - 64) {
+    nmSize -= 2; ctx.font = `700 ${nmSize}px "Segoe UI", Arial, sans-serif`;
+  }
   ctx.fillText(nm, W / 2, 41);
-  ctx.font = '800 66px "Segoe UI", Arial, sans-serif';
   ctx.fillStyle = '#ffffff';
   let txt = o.stackText ?? '';
   if (o.status === 'sitout') txt = 'Sit out';
   if (o.status === 'out') txt = 'Out';
-  // shrink long stacks a little so they always fit inside the plate
-  if (txt.length > 9) ctx.font = '800 56px "Segoe UI", Arial, sans-serif';
+  // auto-shrink long stacks so they always fit inside the plate
+  let stSize = 66;
+  ctx.font = `800 ${stSize}px "Segoe UI", Arial, sans-serif`;
+  while (stSize > 30 && ctx.measureText(txt).width > W - 56) {
+    stSize -= 4; ctx.font = `800 ${stSize}px "Segoe UI", Arial, sans-serif`;
+  }
   ctx.fillText(txt, W / 2, 97);
 }
 

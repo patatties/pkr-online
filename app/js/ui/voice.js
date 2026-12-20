@@ -1,6 +1,7 @@
 // PKR — voice + fidelity helpers: dealer/player voice triggers (feature-detected against PKRAudio),
 // voice identity for hero + bots, emote → voice-line map, trick/room definitions for the avatar editor.
 import { store, log, normalizeVoice } from '../store.js';
+import { modelGender } from './lookCatalog.js';
 
 export const VOICE_IDS = ['m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm7', 'm8', 'f1', 'f2', 'f3', 'f4', 'f5', 'f6', 'f7', 'f8'];
 
@@ -61,13 +62,13 @@ export function voiceGender(id) { return String(id || 'm1')[0] === 'f' ? 'f' : '
 
 export function heroVoice() {
   const av = (store.profile && store.profile.avatar) || {};
-  return normalizeVoice(av.voice, av.gender);
+  return normalizeVoice(av.voice, modelGender(av.model));
 }
 
-/** Deterministic bot voice from the persona's avatar gender + seat index (f1..f8 / m1..m8). */
+/** Deterministic bot voice from the persona's avatar model/gender + seat index (f1..f8 / m1..m8). */
 export function botVoiceFor(seatIndex, persona) {
   const av = (persona && persona.avatar) || {};
-  const g = av.gender === 'f' ? 'f' : 'm';
+  const g = av.model ? modelGender(av.model) : (av.gender === 'f' ? 'f' : 'm');
   const idx = Number(seatIndex) || 1;
   return g + (1 + ((idx * 3 + (g === 'f' ? 1 : 0)) % 8));
 }
