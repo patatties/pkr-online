@@ -135,7 +135,7 @@ export class Avatar {
     this._glasses = null; this._glassesMesh = { lens: null, frame: null }; this._glassesKey = ''; this._glassesItem = null;
     this._exprName = 'neutral'; this.autoExpr = 'neutral'; this._smile = 0; this._targetSmile = 0;
     this._bubbleT = 0; this._bubbleCanvas = null; this._bubbleTex = null; this._bubble = null; this._bubbleParent = this.opts.bubbleRoot || null;
-    this._tmpV = new THREE.Vector3(); this._headEuler = new THREE.Euler(); this._headQuat = new THREE.Quaternion();
+    this._tmpV = new THREE.Vector3(); this._tmpV2 = new THREE.Vector3(); this._fx = null; this._headEuler = new THREE.Euler(); this._headQuat = new THREE.Quaternion();
     this._applySlots(cfg.slots, true);
     this.setExpression('neutral');
   }
@@ -329,7 +329,7 @@ export class Avatar {
       case 'deal': E.play('deal'); return 550;
       case 'collect': E.play('pull'); return 850;
       case 'push': E.play('push'); return 900;
-      case 'trick': case 'shuffle': E.setCtx({ trickKind: n }); E.play('trick'); return 1150;
+      case 'trick': case 'shuffle': case 'roll': case 'flick': E.setCtx({ trickKind: n }); E.play('trick'); return 1150;
       case 'betpush': case 'betpush2': E.play('betPush', opts && opts.pushT ? { pushT: opts.pushT, pickT: opts.pickT || undefined } : {}); return 950;
       default: return 0;
     }
@@ -394,6 +394,7 @@ export class Avatar {
     else if (expr === 'cool') { H[0] = 0.05; H[1] = 0.08; }
     else if (expr === 'angry' || expr === 'grr') { H[0] = -0.05; }
     this.engine.update(d);
+    this._updateTrickFx();
     const r = this.engine.rootOut();
     const sdy = this.standing ? (this.modelId === 'fp02' ? 0.015 : -0.006) : 0;
     this.sway.position.set(r[0], this._fit.raise + r[1] + sdy, this._fit.forward + r[2]);
@@ -408,6 +409,68 @@ export class Avatar {
         if (this._bubbleParent) this._bubble.position.set(hp.x + sxd * SIDE, hp.y + UP, hp.z + szd * SIDE);
         else { this.root.worldToLocal(hp); this._bubble.position.set(hp.x + SIDE, hp.y + UP, hp.z); }
       }
+    }
+  }
+
+  // ------------------------------------------------------------- trick props --
+  // real chip meshes for the chip tricks: a chip cluster rides in the free hand (Roll / Flick, also the store's P:trick)
+  // and a small temporary shuffle pad with two stacks appears for Shuffle. Built once, hidden when no trick runs.
+  _buildTrickFx() {
+    const g = new THREE.Group(); g.name = 'trickfx'; g.visible = false;
+    const chipGeo = new THREE.CylinderGeometry(0.021, 0.021, 0.0058, 22);
+    const cols = [0xc9302c, 0xf1eee4, 0x26282d, 0x2f8d5b, 0xd8a536];
+    const mats = cols.map((hex) => new THREE.MeshStandardMaterial({ color: hex, roughness: 0.42, metalness: 0.18 }));
+    const hand = new THREE.Group(); hand.name = 'handChips';
+    for (let k = 0; k < 4; k++) { const m = new THREE.Mesh(chipGeo, mats[k % mats.length]); m.position.set((k - 1.5) * 0.0035, k * 0.0063, 0); m.rotation.y = k * 0.6; m.castShadow = true; hand.add(m); }
+    g.add(hand);
+    const pad = new THREE.Group(); pad.name = 'shufflePad'; pad.visible = false;
+    const mat2 = new THREE.Mesh(new THREE.CylinderGeometry(0.23, 0.24, 0.022, 30), new THREE.MeshStandardMaterial({ color: 0x1c3a2b, roughness: 0.95 }));
+    mat2.receiveShadow = true; pad.add(mat2);
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(0.235, 0.012, 8, 30), new THREE.MeshStandardMaterial({ color: 0x8a6a33, roughness: 0.5, metalness: 0.3 }));
+    rim.rotation.x = Math.PI / 2; rim.position.y = 0.004; pad.add(rim);
+    const stacks = new THREE.Group();
+    for (let s2 = 0; s2 < 2; s2++) for (let k = 0; k < 5; k++) { const m = new THREE.Mesh(chipGeo, mats[(s2 ? 1 : 0) + (k % 2) * 2]); m.position.set(s2 ? 0.065 : -0.065, 0.015 + k * 0.0063, 0); stacks.add(m); }
+    pad.add(stacks);
+    const loose = new THREE.Group();
+    for (let k = 0; k < 3; k++) { const m = new THREE.Mesh(chipGeo, mats[(k + 1) % mats.length]); m.position.set((k - 1) * 0.006, k * 0.0063, 0); loose.add(m); }
+    pad.add(loose);
+    g.add(pad);
+    this.root.add(g);
+    this._fx = { g, hand, pad, stacks, loose };
+  }
+  _updateTrickFx() {
+    let kind = null, tt = 0, dur = 1.15;
+    const g = this.engine.g;
+    if (g && g.name === 'trick') { kind = this.engine.ctx.trickKind || 'roll'; tt = g.t; dur = g.dur; }
+    else if (this.stand && this.stand.present && this.stand.present.kind === 'trick') { kind = 'roll'; tt = this.stand.present.t; dur = this.stand.present.dur; }
+    if (!kind) { if (this._fx && this._fx.g.visible) this._fx.g.visible = false; return; }
+    if (!this._fx) this._buildTrickFx();
+    const fx = this._fx; fx.g.visible = true;
+    const k = kind === 'shuffle' ? 'shuffle' : kind === 'flick' ? 'flick' : 'roll';
+    const env = Math.min(1, Math.max(0, (tt - 0.02) / 0.24)) * Math.min(1, Math.max(0, (dur - 0.10 - tt) / 0.20));
+    if (env <= 0.03) { fx.hand.visible = false; fx.pad.visible = false; return; }
+    fx.hand.visible = k !== 'shuffle'; fx.pad.visible = k === 'shuffle';
+    const w = k === 'flick' ? Math.sin(tt * 22) : k === 'shuffle' ? Math.sin(tt * 16) : Math.sin(tt * 7);
+    if (fx.hand.visible) {
+      const hb = this.actor && this.actor.bones ? this.actor.bones.get('Bip01_R_Hand') : null;
+      if (hb) {
+        const fb = this.actor.bones.get('Bip01_R_Finger2');
+        hb.getWorldPosition(this._tmpV); hb.getWorldPosition(this._tmpV2);
+        if (fb) { fb.getWorldPosition(this._tmpV); this._tmpV.sub(this._tmpV2); if (this._tmpV.lengthSq() > 1e-8) this._tmpV.normalize(); } else this._tmpV.set(0, -1, 0);
+        this._tmpV2.addScaledVector(this._tmpV, 0.072);
+        this._tmpV2.y += 0.02 + (k === 'flick' ? 0.06 * Math.max(0, w) : 0.006 * w);
+        this.root.worldToLocal(this._tmpV2);
+        fx.hand.position.copy(this._tmpV2);
+        fx.hand.scale.setScalar(0.5 + 0.5 * env);
+        fx.hand.rotation.set(k === 'roll' ? tt * 8 : 0.35 * w, tt * (k === 'roll' ? 4.5 : 2.5), k === 'flick' ? -1.0 * w : 0.3 * w);
+      }
+    }
+    if (fx.pad.visible) {
+      const st = this.standing;
+      fx.pad.position.set(0.02, st ? 0.99 : 0.855 + 0.008 * Math.abs(w), st ? 0.47 : 0.50);
+      fx.pad.rotation.set(st ? 0.30 : 0.16, 0, 0);
+      fx.stacks.position.x = 0.065 * w; fx.stacks.rotation.y = 0.55 * w;
+      fx.loose.position.set(-0.01 + 0.10 * Math.sin(tt * 16 + 1.1), 0.016 + 0.022 * Math.abs(Math.sin(tt * 16)), -0.015); fx.loose.rotation.y = tt * 7;
     }
   }
 

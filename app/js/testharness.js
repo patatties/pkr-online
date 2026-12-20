@@ -3017,6 +3017,84 @@ async function runRngSplit(ctx) {
   return out;
 }
 
+// ── Editie 2: film both playable scenes (frames ~10 fps; assembled to MP4 with ffmpeg in work/) ──
+async function runFilm2027(ctx) {
+  const { app, waitFor, errors, pending } = ctx;
+  const meta = { fpsTarget: 10, sceneA: null, sceneB: null };
+  let grabbing = false;
+  const startGrab = (prefix) => {
+    grabbing = true;
+    const st = { prefix, n: 0, t0: Date.now(), last: Date.now(), times: [] };
+    (async () => {
+      while (grabbing) {
+        const t = Date.now();
+        st.times.push(Math.round(t - st.t0) / 1000);          // capture request time (s) → exact playback cadence
+        try { await window.pkrAPI.capture(prefix + '_' + String(st.n).padStart(4, '0'), { jpeg: true, quality: 88 }); } catch (e) { /* one frame lost */ }
+        st.n++;
+        st.last = Date.now();
+        const used = Date.now() - t;
+        if (grabbing && used < 70) await delay(70 - used);
+      }
+    })();
+    return st;
+  };
+  const stopGrab = async (st) => {
+    grabbing = false; await delay(260);
+    const span = Math.max(0.1, (st.last - st.t0) / 1000);
+    return { prefix: st.prefix, frames: st.n, seconds: Math.round(span * 10) / 10, fps: Math.round(st.n / span * 10) / 10, times: st.times.slice(0, st.n) };
+  };
+
+  app.dismissSplash();
+  await delay(150);
+  await ensureProfile(ctx);
+  const ec = await app.engineCheck();
+  if (!ec.ok) { pending.push('film2027 pending — engine not available'); return meta; }
+
+  // ── Scene A: table — a bot across the table applauds the winner, the winner replies Thanks (public emote paths) ──
+  const sess = await startQuickTable(ctx, { game: 'any' });
+  sess.heroAuto = makeHeroPolicy(app.info.seed);
+  sess.heroAutoDelay = 260;
+  await delay(800);
+  const gA = startGrab('filmA');
+  await waitFor(() => {
+    const s = app.getState().session;
+    return !!(s && s.handNo >= 1 && s.handOver && !s.heroTurn && s.queue === 0 && !s.pumping);
+  }, 150000, 'hand end for film scene A');
+  try { clearTimeout(sess.nextHandTimer); sess.nextHandTimer = null; } catch (e) { /* ignore */ }   // hold the next deal during the scene
+  await delay(300);
+  const w = app.store.world;
+  const win = (w && w.winInfo && Array.isArray(w.winInfo.winners)) ? w.winInfo.winners.slice() : [];
+  const target = win.length ? win[0] : 2;
+  const applauder = target === 3 ? 2 : 3;
+  meta.sceneA = { winners: win.slice(), applauder, target, thanks: false };
+  sess.botEmote(applauder, 'applaud', target);
+  await delay(2400);
+  if (target !== 0 && target !== applauder) { sess.botEmote(target, 'thanks', applauder); meta.sceneA.thanks = true; }
+  await delay(4300);
+  Object.assign(meta.sceneA, await stopGrab(gA));
+  try { sess.scheduleNextHand(1500); } catch (e) { /* ignore */ }
+  await leaveTableFully(ctx);
+  await delay(400);
+
+  // ── Scene B: store/wardrobe — the standing avatar lives on its own; a glasses + hair choice get a reaction ──
+  await app.navigate('avatar', {}, { force: true });
+  await delay(1300);
+  const gB = startGrab('filmB');
+  await delay(11000);                                  // idle: the avatar moves by itself
+  const pickG = document.querySelector('#av-look .av-opt[data-slot="glasses"][data-item="glasses.amber"]')
+    || Array.from(document.querySelectorAll('#av-look .av-opt[data-slot="glasses"]')).find((el) => el.dataset.item && el.dataset.item !== 'glasses.none');
+  meta.sceneB = { glasses: pickG ? pickG.dataset.item : null, hair: null, hairBefore: null };
+  if (pickG) pickG.click();
+  await delay(5600);                                   // reaction: notices the glasses, turns the face to the light
+  try { const ED = await import('./ui/avatarEditor.js'); meta.sceneB.hairBefore = ED.getAvatarEditorDebug().working.slots.hair.id; } catch (e) { /* ignore */ }
+  const pickH = Array.from(document.querySelectorAll('#av-look .av-opt[data-slot="hair"]')).find((el) => el.dataset.item && el.dataset.item !== meta.sceneB.hairBefore);
+  if (pickH) { pickH.click(); meta.sceneB.hair = pickH.dataset.item; }
+  await delay(5200);                                   // reaction: hair presentation
+  Object.assign(meta.sceneB, await stopGrab(gB));
+  for (let i = 0; i < 2; i++) { const u = document.getElementById('av-undo'); if (u && !u.disabled) { u.click(); await delay(160); } }
+  return meta;
+}
+
 export async function runTest(app) {
   const info = app.info || {};
   const script = info.script || 'smoke';
@@ -3088,6 +3166,7 @@ export async function runTest(app) {
     else if (script === 'handreset2') extra = await runHandReset2(ctx);
     else if (script === 'handresetnormal') extra = await runHandReset2(ctx, { normal: true });
     else if (script === 'rngsplit') extra = await runRngSplit(ctx);
+    else if (script === 'film2027') extra = await runFilm2027(ctx);
     else {
       // unknown script → fall back to smoke
       pending.push('unknown script "' + script + '" — ran smoke instead');

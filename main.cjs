@@ -173,9 +173,11 @@ ipcMain.handle('pkr:capture', async (_e, name, opts = {}) => {
     if (!win) return null;
     fs.mkdirSync(shotsDir, { recursive: true });
     const img = await win.webContents.capturePage();
-    const file = path.join(shotsDir, String(name).replace(/[^a-z0-9_.-]/gi, '_') + '.png');
-    fs.writeFileSync(file, img.toPNG());
-    logLine('screenshot ' + file);
+    const safe = String(name).replace(/[^a-z0-9_.-]/gi, '_');
+    // opts.jpeg → fast JPEG frame (film capture at ~10 fps); default stays PNG for test screenshots
+    const file = path.join(shotsDir, safe + (opts.jpeg ? '.jpg' : '.png'));
+    fs.writeFileSync(file, opts.jpeg ? img.toJPEG(Math.max(40, Math.min(100, opts.quality || 88))) : img.toPNG());
+    logLine((opts.jpeg ? 'frame ' : 'screenshot ') + file);
     return file;
   } catch (e) { logLine('capture failed: ' + e.message); return null; }
 });

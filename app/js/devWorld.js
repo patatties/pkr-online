@@ -592,6 +592,92 @@ const SCENES = {
     av.setExpression('neutral');
   },
 
+  // ================= POLISH ROUND (qa2027/review-fixes2) dev probes =================
+  // 1) soft social cam from the normal hero overview (dynamic camera OFF)
+  async social() {
+    await stageTable({ room: 'lounge', seats: 6, seed: 4, boardCount: 3, bets: [[1, 2]], pot: 4.5, active: 2, revealed: [], dealerOn: true });
+    world.setDynamicCamera(false); world.setCameraPreset('hero'); await sleep(800);
+    const g0 = { ...world.camGoal };
+    await shot('social-0-before');
+    const seat = +(params.get('seat') || 3), id = params.get('id') || 'applaud';
+    const pe = world.emote(seat, id, 0);
+    await sleep(500); await shot('social-1-zoom-0_5'); log(`SOCIAL seat=${seat} id=${id} @0.5 socialCam=${!!world._socialCam} goalDist=${world.camGoal.dist.toFixed(2)} curDist=${world.camState.dist.toFixed(2)} plate=${world._dynPlateSeat}`);
+    await sleep(600); await shot('social-2-zoom-1_1');
+    await sleep(500); await shot('social-3-zoom-1_6'); log(`SOCIAL @1.6 socialCam=${!!world._socialCam} goalDist=${world.camGoal.dist.toFixed(2)} curDist=${world.camState.dist.toFixed(2)}`);
+    await pe; await sleep(800); await shot('social-4-after');
+    const g2 = world.camGoal;
+    log(`SOCIAL restored same=${Math.abs(g2.dist - g0.dist) < 1e-6 && Math.abs(g2.yaw - g0.yaw) < 1e-6 && Math.abs(g2.tx - g0.tx) < 1e-6} goalDist=${g2.dist.toFixed(2)} curDist=${world.camState.dist.toFixed(2)} (before ${g0.dist.toFixed(2)}) socialCam=${!!world._socialCam} plate=${world._dynPlateSeat}`);
+    // hero-turn guard: social cam runs, then the hero becomes active -> cancelled immediately, hero camera returns
+    const pe2 = world.emote(seat, 'laugh', 0); await sleep(450);
+    const d1 = { sc: !!world._socialCam, dist: world.camGoal.dist };
+    world.setActive(0); await sleep(1000); await shot('social-5-herturn');
+    log(`SOCIAL herturn-guard before sc=${d1.sc} dist=${d1.dist.toFixed(2)} -> after setActive(0): sc=${!!world._socialCam} goalDist=${world.camGoal.dist.toFixed(2)} heroTurn=${world._heroTurn}`);
+    await pe2; world.setActive(-1);
+  },
+
+  // 4) lean: side view of the pick/push pose; pelvis stays on the chair (root shift <= 0.04), reach unchanged
+  async leantest() {
+    const V = world.camera.position.constructor;
+    const TABLE = { feltY: 0.76 };
+    await stageTable({ room: 'lounge', seats: 6, seed: 4, boardCount: 0, bets: [], pot: 0, active: -1, revealed: [], dealerOn: true });
+    world.setDynamicCamera(false); world.table.ui.visible = false; await sleep(400);
+    world.setStacks([10, 12.5, 8, 15, 6.25, 9.75]); await sleep(160);
+    for (const seat of (params.get('seats') || '3,2').split(',').map(Number)) {
+      const av = world.avatars[seat];
+      const pel = () => av.actor.bones.get('Bip01_Pelvis').getWorldPosition(new V());
+      const th = Math.atan2(av.root.position.x, av.root.position.z);
+      const sd = world._seatDir(seat);
+      av.engine.stop(true); await sleep(250); const pr0 = pel();
+      const co = world._chipOrigin(seat), bp = world.table.betPos(seat);
+      const resH = world.reserves[seat] && world.reserves[seat].group ? (world.reserves[seat].group.userData.height || 0.05) : 0.05;
+      const pickY = TABLE.feltY + 0.02 + Math.max(0.03, Math.min(0.12, resH * 0.6));
+      const pickT = world._rootLocal(av, co.x, pickY, co.z), pushT = world._rootLocal(av, bp.x, TABLE.feltY + 0.03, bp.z);
+      const a1 = world._lookTo(seat, co.x, co.z, TABLE.feltY), a2 = world._lookTo(seat, bp.x, bp.z, TABLE.feltY);
+      const loc = (side) => { const b = av.actor.bones.get(`Bip01_${side}_Hand`); const v = b.getWorldPosition(new V()); av.root.worldToLocal(v); return [v.x, v.y, v.z]; };
+      const dist3 = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+      for (const [tag, side] of [['sideR', 1], ['sideL', -1]]) {
+        world.camGoal = { tx: av.root.position.x * 0.93, ty: 0.93, tz: av.root.position.z * 0.93, yaw: th + side * (Math.PI / 2), pitch: 0.09, dist: 2.55, fov: 36 }; world.camK = 50; await sleep(420);
+        for (const [nm, tr, tm] of [['rest', 'raise', 0.0], ['pick', 'raise', 0.48], ['push', 'betPush', 0.44], ['back', 'betPush', 0.78]]) {
+          av.engine.stop(true); av.engine.play(tr, { freeze: tm, pickT, pushT, chipYaw: a1.yaw, betYaw: a2.yaw }); await sleep(240);
+          const p1 = pel(); const dx = p1.x - pr0.x, dz = p1.z - pr0.z; const fwd = dx * sd.dx + dz * sd.dz;
+          const wl = loc('R'); const wt = nm === 'push' ? dist3(wl, pushT) : nm === 'pick' ? dist3(wl, pickT) : -1;
+          log(`LEAN seat=${seat} ${av.modelId} ${tag} ${nm} pelvisFwd=${fwd.toFixed(3)}m pelvisDy=${(p1.y - pr0.y).toFixed(3)} r2=${av.engine.P.r[2].toFixed(3)} wristErr=${wt < 0 ? '-' : wt.toFixed(3)}`);
+          await shot(`lean-${seat}-${av.modelId}-${tag}-${nm}`);
+        }
+      }
+      av.engine.stop(true); await sleep(200);
+    }
+    world.table.ui.visible = true; world.camK = 5;
+  },
+
+  // 3) trick props: Roll / Flick get real chip meshes in the hand, Shuffle a temporary pad; plus the store P:trick
+  async trickfx() {
+    const V = world.camera.position.constructor;
+    await stageTable({ room: 'lounge', seats: 6, seed: 4, boardCount: 3, bets: [], pot: 1.5, active: -1, revealed: [], dealerOn: true });
+    world.setDynamicCamera(false); await sleep(400);
+    const seat = +(params.get('seat') || 2);
+    const av = world.avatars[seat];
+    const th = Math.atan2(av.root.position.x, av.root.position.z);
+    world.table.ui.visible = false;
+    world.camGoal = { tx: av.root.position.x * 0.93, ty: 1.00, tz: av.root.position.z * 0.93, yaw: th + Math.PI - 0.34, pitch: 0.20, dist: 2.0, fov: 34 }; world.camK = 50;
+    await sleep(450);
+    for (const kind of ['roll', 'flick', 'shuffle']) {
+      const p = world.act(seat, kind);
+      await sleep(300); await shot(`trick-${av.modelId}-${kind}-0_3`); log(`TRICKFX kind=${kind} @0.3 g=${av.engine.g ? av.engine.g.name + ':' + av.engine.ctx.trickKind : 'null'} fxVisible=${av._fx ? av._fx.g.visible : '-'} hand=${av._fx && av._fx.hand.visible} pad=${av._fx && av._fx.pad.visible}`);
+      await sleep(260); await shot(`trick-${av.modelId}-${kind}-0_56`); log(`TRICKFX kind=${kind} @0.56 hand=${av._fx && av._fx.hand.visible} pad=${av._fx && av._fx.pad.visible}`);
+      await sleep(240); await shot(`trick-${av.modelId}-${kind}-0_8`);
+      await p; await sleep(1000); await shot(`trick-${av.modelId}-${kind}-after`);
+      log(`TRICKFX kind=${kind} after fxVisible=${av._fx ? av._fx.g.visible : '-'} hand=${av._fx && av._fx.hand.visible} pad=${av._fx && av._fx.pad.visible} g=${av.engine.g ? av.engine.g.name : 'null'}`);
+    }
+    world.table.ui.visible = true; world.camK = 5;
+    await world.showWardrobe(CFGS[params.get('model') === 'nora' ? 'nora' : 'hero']); await sleep(1100);
+    const wav = world.wardrobe.avatar;
+    world.presentLook('trick', 'roll'); await sleep(750); await shot('trick-wardrobe-0_75');
+    log(`TRICKFX wardrobe present=${wav.stand && wav.stand.present ? wav.stand.present.kind : 'null'} fxVisible=${wav._fx ? wav._fx.g.visible : '-'} hand=${wav._fx && wav._fx.hand.visible}`);
+    await sleep(700); await shot('trick-wardrobe-1_45');
+    await sleep(1500); log(`TRICKFX wardrobe after fxVisible=${wav._fx ? wav._fx.g.visible : '-'}`);
+  },
+
   // ================= REVIEW FIX ROUND (qa2027/review-fixes) dev probes =================
   // 1) card privacy: face-down deals are anonymous backs, muck stays face-down, authorised reveal works
   async fixcards() {
@@ -678,29 +764,28 @@ const SCENES = {
       const loc = (side) => { const b = av.actor.bones.get(`Bip01_${side}_Hand`); const v = b.getWorldPosition(new V()); av.root.worldToLocal(v); return [v.x, v.y, v.z]; };
       const dist3 = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
       let target = null, best = { d: 9, t: 0 }, t0 = 0, prevP = null, trans = false, maxJumpTrans = 0;
-      world._frameHook = (sdt) => { const p = loc('R'); if (prevP) { const dj = dist3(p, prevP); if (trans && dj > maxJumpTrans) maxJumpTrans = dj; } prevP = p; if (!target) return; const d = dist3(p, target); if (d < best.d) best = { d, t: (performance.now() - t0) / 1000 }; };
-      // ---- first half: act('raise') brings the hand to the reserve stack; measure the per-frame minimum wrist→pickT
-      av.engine.stop(true); await sleep(120);
+      world._frameHook = (sdt) => { const p = loc('R'); if (prevP) { const dj = dist3(p, prevP); if (trans && dj > 0.06) log(`BETJ dj=${dj.toFixed(3)} p=(${loc('R').map((u) => u.toFixed(3))}) g=${av.engine.g ? av.engine.g.name + '@' + av.engine.g.t.toFixed(2) : 'null'} outT=${av.engine.outT.toFixed(2)} fadeIn=${av.engine._fadeIn.toFixed(2)}`); if (trans && dj > maxJumpTrans) maxJumpTrans = dj; } prevP = p; if (!target) return; const d = dist3(p, target); if (d < best.d) best = { d, t: (performance.now() - t0) / 1000 }; };
+      // ---- real flow (no stop in between): act('raise') → hold at the stack → bet() pushes; measure reach + jump
+      av.engine.stop(true); await sleep(140);
       best = { d: 9, t: 0 };
       const pr = world.act(seat, 'raise');
       target = av.engine.ctx.pickT.slice(); t0 = performance.now(); best = { d: 9, t: 0 };
       const pickT = av.engine.ctx.pickT.slice(), pushT = av.engine.ctx.pushT.slice(), cy = av.engine.ctx.chipYaw, by = av.engine.ctx.betYaw;
-      await pr; await sleep(240);
+      await pr; await sleep(160);
       const pickBest = best; target = null;
       log(`BETFLOW seat=${seat} model=${av.modelId} pick: minWristToPickT=${pickBest.d.toFixed(3)}m at t=${pickBest.t.toFixed(2)}s pickT=(${pickT.map((u) => +u.toFixed(3))})`);
-      // frozen still at the hold pose (exact hand-at-stack frame)
-      av.engine.stop(true); await sleep(80); av.engine.play('raise', { freeze: 0.48, pickT, pushT, chipYaw: cy, betYaw: by }); await sleep(240);
-      await shot(`bet-${seat}-${av.modelId}-pick`); av.engine.stop(true); await sleep(220);
-      // ---- second half: world.bet() pushes the chips reserve → bet spot while the hand follows; measure wrist→pushT
       const resBefore = world.getDebugInfo().reserves[seat];
       best = { d: 9, t: 0 }; trans = true; maxJumpTrans = 0;
       const pb = world.bet(seat, 2.40);
       target = av.engine.ctx.pushT ? av.engine.ctx.pushT.slice() : pushT; t0 = performance.now();
-      await pb; await sleep(650);
+      await pb; await sleep(700);
       const pushBest = best; target = null; trans = false; world._frameHook = null;
-      for (const tm of [0.12, 0.30, 0.48, 0.70]) { av.engine.stop(true); av.engine.play('betPush', { freeze: tm, pickT, pushT, chipYaw: cy, betYaw: by }); await sleep(200); await shot(`bet-${seat}-${av.modelId}-push-${String(tm).replace('.', '_')}`); }
-      av.engine.stop(true); await sleep(200);
       log(`BETPUSH seat=${seat} model=${av.modelId} minWristToPushT=${pushBest.d.toFixed(3)}m at t=${pushBest.t.toFixed(2)}s maxWristJumpInTransition=${maxJumpTrans.toFixed(3)}m pushT=(${pushT.map((u) => +u.toFixed(3))}) reserve ${resBefore}->${world.getDebugInfo().reserves[seat]} betLabel=${world.bets[seat] ? world.bets[seat].amount : '-'} mode=${av.engine.ctx.pushMode}`);
+      // frozen stills (afterwards, so they do not disturb the real flow)
+      av.engine.stop(true); await sleep(200);
+      av.engine.play('raise', { freeze: 0.48, pickT, pushT, chipYaw: cy, betYaw: by }); await sleep(260); await shot(`bet-${seat}-${av.modelId}-pick`);
+      for (const tm of [0.12, 0.30, 0.48, 0.70]) { av.engine.stop(true); av.engine.play('betPush', { freeze: tm, pickT, pushT, chipYaw: cy, betYaw: by }); await sleep(220); await shot(`bet-${seat}-${av.modelId}-push-${String(tm).replace('.', '_')}`); }
+      av.engine.stop(true); await sleep(200);
       world.clearHand(); await sleep(250); world.setStacks([10, 12.5, 8, 15, 6.25, 9.75]); await sleep(150);
     }
     world.table.ui.visible = true;

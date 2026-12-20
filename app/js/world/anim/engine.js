@@ -12,7 +12,8 @@ export class GestureEngine {
     this.av = avatar; this.rig = new RigSpace(avatar.actor);
     this.ik = new IK(this.rig, ikMap || null);
     this.ctx = { yaw: 0, pitch: 0.1, chipYaw: 0, betYaw: 0, pickT: null, pushT: null, dur: 1, model: avatar.modelId, time: 0,
-      ik: (P, side, T, pole, dir, roll) => this.ik.solve(P, side, T, pole, dir, roll), restW: (side) => this.ik.rest(side) };
+      ik: (P, side, T, pole, dir, roll) => { this._ikQ.push([side, T, pole, dir, roll]); }, restW: (side) => this.ik.rest(side) };
+    this._ikQ = []; this._lastQ = [];
     this.g = null;                       // active gesture
     this.out = null; this.outT = 0; this.outDur = 0.16;   // displayed-pose snapshot of an interrupted gesture
     this._fadeIn = 0.10;
@@ -39,7 +40,17 @@ export class GestureEngine {
     if (opts.pushT !== undefined) this.ctx.pushT = opts.pushT;
     return Math.round(this.g.dur * 1000);
   }
-  _eval(g, P) { try { g.def.pose(g.t, this.ctx, P); } catch (e) { this._warn('track ' + g.name, e); } }
+  _solveQ(P, Q) {
+    if (this.ik.sides === null) this.ik.rest('R');
+    // the IK is the ABSOLUTE pose of its arm bones: drop any stacked rotation on them first (base layers, the out snapshot)
+    for (let k = 0; k < Q.length; k++) {
+      const s = this.ik.sides && this.ik.sides[Q[k][0]]; if (!s) continue;
+      for (const b of [s.ua, s.fa, s.hd]) { if (!b) continue; const o = b.index * 4; P.q[o] = P.q[o + 1] = P.q[o + 2] = P.q[o + 3] = 0; }
+      for (const b of [s.ua, s.fa, s.hd]) { if (!b) continue; const o = b.index * 4; P.b[o] = P.b[o + 1] = P.b[o + 2] = P.b[o + 3] = 0; }
+    }
+    for (let k = 0; k < Q.length; k++) { const q = Q[k]; try { this.ik.solve(P, q[0], q[1], q[2], q[3], q[4]); } catch (e) { this._warn('ik', e); } }
+  }
+  _eval(g, P) { this._ikQ.length = 0; try { g.def.pose(g.t, this.ctx, P); } catch (e) { this._warn('track ' + g.name, e); } this._lastQ = this._ikQ.slice(); this._solveQ(P, this._lastQ); }
   /** snapshot the pose the viewer currently SEES (opts.raw keeps raw evaluation, used by dev diagnostics) */
   _snapshotOut() {
     const g = this.g; if (!g) return;
@@ -69,6 +80,7 @@ export class GestureEngine {
       const hold = g.def.holdEnd ? g.dur + 0.75 : g.dur;          // holdEnd tracks stay in their end pose for a grace period
       let fout = Math.min(1, Math.max(0, (hold - g.t) / 0.16));
       if (g.freeze != null) { fin = 1; fout = 1; }
+      this._lastW = fin * fout;
       scaleAddPose(P, this.PA, fin * fout);
       if (g.def.cues && !this.muted && this.onCue && g.freeze == null) {
         const tm = g.t - dt;
@@ -85,6 +97,8 @@ export class GestureEngine {
       if (hb) { const i = hb.index * 4; P.b[i] += this.head[0]; P.b[i + 1] += this.head[1]; P.b[i + 2] += this.head[2]; }
       if (nb) { const i = nb.index * 4; P.b[i] += this.head[0] * 0.4; P.b[i + 1] += this.head[1] * 0.4; P.b[i + 2] += this.head[2] * 0.4; }
     }
+    // IK re-solve on the AGGREGATE pose (base layers + out snapshot + head offsets): torso compensation sees every spine channel (B8)
+    if (this.g && this._lastQ.length && this._lastW > 0.02) this._solveQ(P, this._lastQ);
     this.rig.apply(P, dt);
   }
   /** root sway from the final pose: [dx,dy,dz,rx,ry,rz] deltas on the avatar's sway group */

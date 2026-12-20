@@ -100,6 +100,8 @@ function disposeRoomGroup(group) {
   });
 }
 
+const SOCIAL_EMOTES = { applaud: 1, thanks: 1, laugh: 1, shipit: 1, party: 1, GG: 1 };
+
 export class PKRWorld {
   constructor(canvas, audio) {
     this.canvas = canvas;
@@ -145,7 +147,7 @@ export class PKRWorld {
     this.wardrobe = null; this.wardrobeYaw = 0.16;
     this.dealerOn = false; this._dealerAvatar = null; this._dealerSeatCount = 0;
     this._avatarAssetsReady = false; this._avatarError = null; this._hairState = null;
-    this._eventCam = false; this._handActive = false; this.composer = null; this._Post = null; this.postStatus = 'pending'; this._postTried = false;
+    this._eventCam = false; this._handActive = false; this._handEndedAt = -1e9; this.composer = null; this._Post = null; this.postStatus = 'pending'; this._postTried = false;
     this._composerKey = ''; this.bloomPass = null; this.vignettePass = null;
 
     this._applyQualitySettings();
@@ -244,6 +246,7 @@ export class PKRWorld {
 
   _render() {
     this._clampBubbles();
+    this._clampBetLabels();
     if (this._postActive()) { this._resizeComposer(); this.composer.render(); }
     else this.renderer.render(this.scene, this.camera);
   }
@@ -286,8 +289,37 @@ export class PKRWorld {
       if (f < 1) sp.scale.set(base.w * f, base.h * f, 1); else if (sp.scale.x !== base.w) sp.scale.set(base.w, base.h, 1);
       const halfW = rawHalfW * f, fullH = rawFullH * f;
       const nx = v.x / (depth * tanH * asp) + offX, ny = v.y / (depth * tanH) + offY;
-      const cx = Math.max(-1 + M + halfW, Math.min(1 - M - halfW, nx));
-      const cy = Math.max(-1 + M, Math.min(1 - M - fullH, ny));
+      let cx = Math.max(-1 + M + halfW, Math.min(1 - M - halfW, nx));
+      let cy = Math.max(-1 + M, Math.min(1 - M - fullH, ny));
+      // FACE EXCLUSION: project the head box (head bone ± half sizes in screen space) and never cover mouth/chin
+      const hb = av.head || (av.actor && av.actor.bones ? av.actor.bones.get('Bip01_Head') : null);
+      if (hb) {
+        const e = inv.elements;
+        const rv = this._bubR || (this._bubR = new THREE.Vector3()), uv = this._bubU || (this._bubU = new THREE.Vector3()), hc = this._bubH || (this._bubH = new THREE.Vector3()), q = this._bubP || (this._bubP = new THREE.Vector3());
+        rv.set(e[0], e[4], e[8]); uv.set(e[1], e[5], e[9]);
+        hb.getWorldPosition(hc); hc.y += 0.035;                       // head bone sits at the skull base; a bit higher = face centre
+        q.copy(hc).project(cam); const hx = q.x, hy = q.y;
+        if (!(q.z > 1 || q.z < -1)) {
+          q.copy(hc).addScaledVector(rv, 0.125).project(cam); const hw2 = Math.max(0.02, Math.abs(q.x - hx));
+          q.copy(hc).addScaledVector(uv, 0.155).project(cam); const hh2 = Math.max(0.03, Math.abs(q.y - hy));
+          const hx0 = hx - hw2, hx1 = hx + hw2, hy0 = hy - hh2 * 0.92, hy1 = hy + hh2;   // chin a little above the box bottom
+          const mm = 0.012;
+          const hit = (bx, by) => (bx + halfW > hx0 - mm && bx - halfW < hx1 + mm && by + fullH > hy0 - mm && by < hy1 + mm);
+          if (hit(cx, cy)) {
+            const cands = [[Math.min(1 - M - halfW, hx1 + mm + halfW), cy], [Math.max(-1 + M + halfW, hx0 - mm - halfW), cy], [cx, Math.min(1 - M - fullH, hy1 + mm)], [cx, Math.max(-1 + M, hy0 - mm - fullH)]];
+            let bC = null, bD = 1e9;
+            for (const c2 of cands) {
+              const tx = c2[0], ty = c2[1];
+              if (tx + halfW > 1 - M + 1e-4 || tx - halfW < -1 + M - 1e-4 || ty < -1 + M - 1e-4 || ty + fullH > 1 - M + 1e-4) continue;   // must stay in frame
+              if (hit(tx, ty)) continue;
+              const dd = Math.abs(tx - cx) + Math.abs(ty - cy);
+              if (dd < bD) { bD = dd; bC = [tx, ty]; }
+            }
+            if (bC) { cx = bC[0]; cy = bC[1]; }
+            else { cx = (cx >= hx) ? Math.min(1 - M - halfW, hx1 + mm + halfW) : Math.max(-1 + M + halfW, hx0 - mm - halfW); }   // last resort: beside the head
+          }
+        }
+      }
       if (Math.abs(cx - nx) > 1e-4 || Math.abs(cy - ny) > 1e-4) {
         v.set((cx - offX) * depth * tanH * asp, (cy - offY) * depth * tanH, -depth);
         cam.localToWorld(v);
@@ -297,6 +329,27 @@ export class PKRWorld {
       // a clamped bubble is pulled off the head into open screen space: draw it over the scene (no depth fight with the body)
       if (sp.material.depthTest === sp.userData.clamped) sp.material.depthTest = !sp.userData.clamped;
       sp.userData.dbg = { nx: +nx.toFixed(3), ny: +ny.toFixed(3), cx: +cx.toFixed(3), cy: +cy.toFixed(3), halfW: +halfW.toFixed(3), fullH: +fullH.toFixed(3), offX: +offX.toFixed(3), offY: +offY.toFixed(3), depth: +depth.toFixed(2) };
+    }
+  }
+
+  // keep the floating bet labels inside the frame (hero close-ups / pot cam): only when their anchor is roughly in view
+  _clampBetLabels() {
+    if (!this.table || !this.table.betLabels || this._labelsHidden) return;
+    const cam = this.camera, tanH = Math.tan((cam.fov * Math.PI / 180) / 2), asp = cam.aspect || 1.6;
+    const vw = cam.view; const offX = (vw && vw.enabled) ? (-2 * vw.offsetX / vw.fullWidth) : 0, offY = (vw && vw.enabled) ? (2 * vw.offsetY / vw.fullHeight) : 0;
+    const inv = this._bubInv || (this._bubInv = new THREE.Matrix4()); inv.copy(cam.matrixWorld).invert();
+    const v = this._bubV || (this._bubV = new THREE.Vector3()); const M = 0.02;
+    for (const bl of this.table.betLabels) {
+      const sp = bl.sprite; if (!sp.visible) continue;
+      const base = sp.userData.base || (sp.userData.base = { w: sp.scale.x, h: sp.scale.y });
+      if (!sp.userData.bp) sp.userData.bp = sp.position.clone();
+      v.copy(sp.userData.bp).applyMatrix4(inv); const depth = -v.z; if (!(depth > 0.15)) continue;
+      const nx = v.x / (depth * tanH * asp) + offX, ny = v.y / (depth * tanH) + offY;
+      if (Math.abs(nx) > 1.3 || Math.abs(ny) > 1.3) { sp.position.copy(sp.userData.bp); continue; }
+      const halfW = (base.w / 2) / (depth * tanH * asp), fullH = base.h / (depth * tanH);
+      const cx = Math.max(-1 + M + halfW, Math.min(1 - M - halfW, nx)), cy = Math.max(-1 + M, Math.min(1 - M - fullH, ny));
+      if (Math.abs(cx - nx) > 1e-4 || Math.abs(cy - ny) > 1e-4) { v.set((cx - offX) * depth * tanH * asp, (cy - offY) * depth * tanH, -depth); cam.localToWorld(v); sp.position.copy(v); }
+      else sp.position.copy(sp.userData.bp);
     }
   }
 
@@ -413,6 +466,7 @@ export class PKRWorld {
 
   setCameraPreset(name) {
     if (!CAM_PRESETS[name] || this.mode !== 'table') return;
+    this._socialEnd(false);
     if (typeof name === 'string') this.preset = name;
     if (this.dynamic) this.setDynamicCamera(false);
     this.camK = 4.0;
@@ -422,6 +476,7 @@ export class PKRWorld {
   }
 
   setDynamicCamera(on) {
+    this._socialEnd(false);
     this.dynamic = !!on && this.mode === 'table';
     if (this.dynamic) {
       // when the director is switched on mid-hand it starts gently; before a hand it waits for the deal
@@ -433,6 +488,12 @@ export class PKRWorld {
     }
   }
   _returnHero(k = 4.2) { const p = presetFor('hero', this.seatCount); if (p) { this.camGoal = { ...p }; this.camK = k; } }
+  /** end a temporary social cam: restore the exact previous camera goal (only if nobody else took the camera meanwhile) */
+  _socialEnd(restore = true) {
+    const sc = this._socialCam; if (!sc) return; this._socialCam = null;
+    if (restore && this.camGoal === sc.goal && sc.saved && sc.saved.goal) { this.camGoal = { ...sc.saved.goal }; this.camK = 4.6; if (!this._eventCam) this._presetHair(sc.saved.preset || this.preset || 'hero'); }
+    if (this._dynPlateSeat === sc.seat && !this._eventCam) this._dynPlate(null);
+  }
 
   // the director hides the name plate of the player it is framing in close-up
   _dynPlate(seat) {
@@ -538,6 +599,7 @@ export class PKRWorld {
     return e < 0.07;
   }
   async _camGo(goal, k = 6.0, maxMs = 700) {
+    if (this._socialCam) this._socialEnd(false);
     this.camGoal = { tx: goal.tx, ty: goal.ty, tz: goal.tz, yaw: goal.yaw, pitch: goal.pitch, dist: goal.dist, fov: goal.fov };
     this.camK = k;
     const t0 = performance.now();
@@ -603,7 +665,7 @@ export class PKRWorld {
   }
   // low table-level card camera for the board deal (PKR "2 7 5 7 9" close-up feel)
   _boardCamGoal() {
-    return { tx: 0.0, ty: 0.80, tz: TABLE.boardZ - 0.02, yaw: 0.28, pitch: 0.24, dist: 1.55, fov: 33 };
+    return { tx: 0.02, ty: 0.78, tz: TABLE.boardZ + 0.07, yaw: 0.28, pitch: 0.30, dist: 1.74, fov: 33 };
   }
   // winner bust shot from the table side (used by awardPot)
   _bustGoal(i) {
@@ -749,7 +811,7 @@ export class PKRWorld {
     this._winStacks = []; this.winInfo = null;
     this._heroTurn = false; this._handToken = 0; this._lastHandToken = 0;
     // feature flags for the UI (replace source-regex detection)
-    this.capabilities = { seatAvatars: 'seat-v2', animation: 'procedural-tracks', emotes: 16, emoteTarget: true, presentLook: ['hair', 'top', 'lower', 'face', 'voice', 'trick', 'model'], standingWardrobe: true, reserveStacks: true, chipFlow: 'single-push', betAct: true, awardAmounts: true, resetHand: 'clearHand', delayedAnimGuard: true, testGate: true, hairDetail: true, holdEnd: true, revealHole: true, anonymousBacks: true };
+    this.capabilities = { socialCam: true, trickProps: true, bubbleFaceAvoid: true, labelClamp: true, ikAggregate: true, seatAvatars: 'seat-v2', animation: 'procedural-tracks', emotes: 16, emoteTarget: true, presentLook: ['hair', 'top', 'lower', 'face', 'voice', 'trick', 'model'], standingWardrobe: true, reserveStacks: true, chipFlow: 'single-push', betAct: true, awardAmounts: true, resetHand: 'clearHand', delayedAnimGuard: true, testGate: true, hairDetail: true, holdEnd: true, revealHole: true, anonymousBacks: true };
     this.dealer = -1; this.activeSeat = -1; this.dynamic = false; this._dynPlateSeat = null;
     this.tw.items.length = 0;
   }
@@ -952,6 +1014,7 @@ export class PKRWorld {
     this._heroTurn = ht;
     if (ht) {
       if (this.mode === 'table') {
+        this._socialEnd(true);                       // a social cam is ended and the exact previous camera stand restored
         // an event cam / hidden labels that were still active when the hero's turn starts are cancelled here
         if (this._eventCam || this._labelsHidden) this._restoreView(true);
         if (this.dynamic) {
@@ -1050,7 +1113,7 @@ export class PKRWorld {
     if (!this._handActive) {
       // a new hand is being dealt: the view starts (and stays for the deal) at the hero preset
       this._clearWinStacks();
-      this._handActive = true; this._actedThisHand = 0;
+      this._handActive = true; this._actedThisHand = 0; this._handEndedAt = -1e9;
       if (this.dynamic && !this._eventCam) { this._returnHero(5.0); this.dynTimer = 3.8; }
     } else if (this.dynamic && !this._eventCam) {
       // keep the hero view while cards are being dealt
@@ -1358,8 +1421,9 @@ export class PKRWorld {
     for (const g of (this._winStacks || [])) { if (g && g.parent) g.parent.remove(g); }
     if (this._winStacks) this._winStacks.length = 0;
     this.activeSeat = -1; if (this.table.setActive) this.table.setActive(-1);
-    this._handActive = false; this._actedThisHand = 0; this._heroTurn = false;
+    this._handActive = false; this._actedThisHand = 0; this._heroTurn = false; this._handEndedAt = -1e9;
     if (this._chipAct) this._chipAct.fill(null);
+    this._socialEnd(true);
     this._restoreView();                       // a late event cam / hidden labels from an aborted animation are undone here
     this._syncReserves();
     if (this.dynamic && this.mode === 'table') { this._returnHero(5.0); this._presetHair('hero'); this.dynTimer = 5.0; }
@@ -1481,7 +1545,7 @@ export class PKRWorld {
     if (amount <= 0.0001 || !winners.length) {
       if (this.potStack) { this.chips.group.remove(this.potStack); this.potStack = null; }
       this.potAmount = 0; this.table.setPotLabel(null);
-      this._handActive = false;
+      this._handActive = false; this._handEndedAt = performance.now() / 1000;
       if (this.dynamic && !this._eventCam) { this._returnHero(4.4); this._presetHair('hero'); this.dynTimer = 5; }
       return;
     }
@@ -1591,7 +1655,7 @@ export class PKRWorld {
     } else if (this.dynamic && this.mode === 'table') {
       this._returnHero(4.4); this._presetHair('hero');
     }
-    this._handActive = false;
+    this._handActive = false; this._handEndedAt = performance.now() / 1000;
     this.dynTimer = Math.max(this.dynTimer, 5.0); // idle on the hero view until the next hand is dealt
   }
 
@@ -1600,8 +1664,10 @@ export class PKRWorld {
     const i = +seatIndex;
     const av = this.avatars[i];
     if (!this.table || !av) return;
-    const map = { fold: 'fold', check: 'check', call: 'call', bet: 'bet', raise: 'raise', allin: 'allin', win: 'win', lose: 'lose', show: 'show', think: 'think' };
-    let name = map[action] || 'check';
+    const map = { fold: 'fold', check: 'check', call: 'call', bet: 'bet', raise: 'raise', allin: 'allin', win: 'win', lose: 'lose', show: 'show', think: 'think', trick: 'trick', shuffle: 'shuffle', roll: 'trick', flick: 'trick' };
+    let name = map[action];
+    if (action === 'roll' || action === 'flick' || action === 'shuffle') name = action;
+    if (!name) name = 'check';
     let opts;
     if (name === 'call' || name === 'bet' || name === 'raise' || name === 'allin') {
       const co = this._chipOrigin(i), bp = this.table.betPos(i);
@@ -1645,7 +1711,29 @@ export class PKRWorld {
     // (never during the hero's own decision — the hero-turn pin wins — and never over an event cam)
     const canCut = this.dynamic && this.mode === 'table' && !this._eventCam && !this._heroTurn && i !== 0;
     const hold = Math.min(3400, Math.max(1600, ms - 300));
-    if (!canCut) this._dynPlate(i);                 // hide only the emoter's name plate so hands / chest stay readable
+    // soft SOCIAL CAM (dynamic camera off): a social gesture of another seat gets its own brief, gentle zoom so the
+    // hero really sees it from the overview — never during the hero's turn (hero-turn pin wins) or an event cam.
+    // A hand-end applause / thanks arrives just after awardPot (hand no longer live): allow the social cam for
+    // a short grace window after the hand ended so the winner's applause still reads from the overview.
+    const justEnded = (performance.now() / 1000 - (this._handEndedAt || -1e9)) < 4.2;
+    const canSocial = !canCut && SOCIAL_EMOTES[id] && this.mode === 'table' && !this._eventCam && !this._heroTurn && i !== 0 && !this._socialCam && this.preset !== 'top' && (this._handActive || justEnded);
+    if (this._socialCam) this._socialEnd(false);
+    if (!canCut && !canSocial) this._dynPlate(i);   // hide only the emoter's name plate so hands / chest stay readable
+    if (canSocial) {
+      const saved = { goal: { ...this.camGoal }, preset: this.preset };
+      const p = seatPos(i, this.seatCount), r = Math.hypot(p.x, p.z) || 1;
+      const dx = -p.x / r, dz = -p.z / r, side = (i % 2 ? -1 : 1);
+      const h = av.getHeadWorldPos(new THREE.Vector3());
+      const wide = id === 'applaud' || id === 'thanks' || id === 'laugh' || id === 'party';
+      // elevated enough to look OVER the other players' heads (a low camera across the table was blocked by the hero's head)
+      const goal = { tx: h.x + dx * 0.10, ty: h.y - (wide ? 0.33 : 0.23), tz: h.z + dz * 0.10, yaw: Math.atan2(dx, dz) + side * 0.26, pitch: 0.43, dist: wide ? 2.95 : 2.65, fov: 34 };
+      this.camGoal = goal; this.camK = 4.4; this._socialCam = { saved, goal, seat: i };
+      this._dynPlate(i); this._setHair('wide', i, 'close');
+      const total = Math.min(3700, Math.max(2050, ms + 120));   // stays on the emoter >= 2 s
+      await this.tw.wait(total);
+      if (this._socialCam && this._socialCam.goal === goal) this._socialEnd(true);
+      return;
+    }
     if (canCut) {
       const p = seatPos(i, this.seatCount), r = Math.hypot(p.x, p.z) || 1;
       const dx = -p.x / r, dz = -p.z / r, side = (i % 2 ? -1 : 1);

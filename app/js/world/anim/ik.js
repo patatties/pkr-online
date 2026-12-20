@@ -8,16 +8,21 @@ import { BI } from './rigspace.js';
 const _D = new THREE.Vector3(), _n = new THREE.Vector3(), _perp = new THREE.Vector3(), _pv = new THREE.Vector3(), _E = new THREE.Vector3(), _df = new THREE.Vector3();
 const _q1 = new THREE.Quaternion(), _q2 = new THREE.Quaternion(), _qi = new THREE.Quaternion(), _qv = new THREE.Quaternion(), _p0 = new THREE.Vector3();
 const _qt = new THREE.Quaternion(), _qs = new THREE.Quaternion(), _qx = new THREE.Quaternion(), _qy = new THREE.Quaternion(), _qz = new THREE.Quaternion();
-const _pa = new THREE.Vector3(), _pb = new THREE.Vector3(), _sa = new THREE.Vector3(), _rr = new THREE.Vector3();
+const _pa = new THREE.Vector3(), _pb = new THREE.Vector3(), _sa = new THREE.Vector3(), _rr = new THREE.Vector3(), _cv = new THREE.Vector3();
+const _qc = new THREE.Quaternion();
 const AX = new THREE.Vector3(1, 0, 0), AY = new THREE.Vector3(0, 1, 0), AZ = new THREE.Vector3(0, 0, 1);
 
 // character-space rotation from the euler channels stored in the pose (same composition as rigspace.apply: Rz*Rx*Ry)
 function charQuat(out, P, name) {
   const i = BI[name]; if (i === undefined) { out.identity(); return out; }
   const o = i * 4, rx = P.b[o], ry = P.b[o + 1], rz = P.b[o + 2];
-  if (rx === 0 && ry === 0 && rz === 0) { out.identity(); return out; }
-  _qx.setFromAxisAngle(AX, rx); _qy.setFromAxisAngle(AY, ry); _qz.setFromAxisAngle(AZ, rz);
-  return out.copy(_qz).multiply(_qx).multiply(_qy);
+  let has = false;
+  if (rx !== 0 || ry !== 0 || rz !== 0) { _qx.setFromAxisAngle(AX, rx); _qy.setFromAxisAngle(AY, ry); _qz.setFromAxisAngle(AZ, rz); out.copy(_qz).multiply(_qx).multiply(_qy); has = true; }
+  const q0 = P.q[o], q1 = P.q[o + 1], q2 = P.q[o + 2], q3 = P.q[o + 3];
+  if (q0 !== 0 || q1 !== 0 || q2 !== 0 || q3 !== 0) {          // explicit character-space quat channel (e.g. clavicle protraction, IK arms)
+    if (!has) out.set(q0, q1, q2, q3); else { _qv.set(q0, q1, q2, q3); out.premultiply(_qv); }   // same E*Q order as rigspace.apply
+  } else if (!has) out.identity();
+  return out;
 }
 
 export class IK {
@@ -30,7 +35,7 @@ export class IK {
     const tmp = new THREE.Vector3();
     const P = (name) => { const i = rig.byName[name]; if (!i) return null; const v = i.bone.getWorldPosition(new THREE.Vector3()); act.root.worldToLocal(v); return v; };
     // spine chain joints (actor space, rest)
-    this.J = { sp: P('Bip01 Spine'), sp1: P('Bip01 Spine1'), sp2: P('Bip01 Spine2'), nk: P('Bip01 Neck') };
+    this.J = { sp: P('Bip01 Spine'), sp1: P('Bip01 Spine1'), sp2: P('Bip01 Spine2'), nk: P('Bip01 Neck'), clL: P('Bip01 L Clavicle'), clR: P('Bip01 R Clavicle') };
     for (const side of ['L', 'R']) {
       const ua = rig.byName[`Bip01 ${side} UpperArm`], fa = rig.byName[`Bip01 ${side} Forearm`], hd = rig.byName[`Bip01 ${side} Hand`];
       if (!ua || !fa || !hd) continue;
@@ -58,7 +63,11 @@ export class IK {
     _rr.copy(J.sp2).sub(J.sp1).applyQuaternion(_qz).add(_pa);                               // p3'
     charQuat(_q1, P, 'Bip01 Spine2'); _qs.copy(_qz).multiply(_q1);                // R3
     _pb.copy(J.nk).sub(J.sp2).applyQuaternion(_qs).add(_rr);                                // p4'
-    _sa.copy(s.S0).sub(J.nk).applyQuaternion(_qt).add(_pb);                                 // S'
+    const cl = side === 'R' ? J.clR : J.clL;
+    if (cl) {   // clavicle protraction / elevation in the Spine2 frame, then the accumulated spine rotation
+      charQuat(_qc, P, 'Bip01 ' + side + ' Clavicle');
+      _cv.copy(s.S0).sub(cl).applyQuaternion(_qc).add(cl).sub(J.sp2).applyQuaternion(_qs).add(_rr); _sa.copy(_cv);
+    } else _sa.copy(s.S0).sub(J.nk).applyQuaternion(_qt).add(_pb);                              // S'
     return _qt;
   }
 

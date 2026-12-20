@@ -2,7 +2,19 @@
 // Torso/head channels (character space, see rigspace.js): +rx look up / limb lifts forward-up (spine: +rx leans BACK, -rx bows FORWARD),
 // +ry turns to the character's LEFT, +rz rolls the top to the LEFT.
 // Arms: analytic 2-bone IK (anim/ik.js) with wrist targets in ROOT-LOCAL coords: x = character's LEFT (+), y = up, z = FORWARD (+).
-import { setB, addM, addLR, fingers } from './rigspace.js';
+import { setB, addM, addLR, fingers, BI } from './rigspace.js';
+import * as THREE from '../../../vendor/three/three.module.js';
+const _qA = new THREE.Quaternion(), _qB = new THREE.Quaternion();
+const AXc = new THREE.Vector3(1, 0, 0), AYc = new THREE.Vector3(0, 1, 0), AZc = new THREE.Vector3(0, 0, 1);
+// character-space quat channel on a bone (composed with eulers as E*Q in rigspace.apply); used for clavicle protraction
+function addQ(P, name, axis, ang) {
+  if (!ang) return; const bi = BI[name]; if (bi === undefined) return; const o = bi * 4;
+  _qA.setFromAxisAngle(axis, ang);
+  _qB.set(P.q[o], P.q[o + 1], P.q[o + 2], P.q[o + 3]);
+  _qB.premultiply(_qA); P.q[o] = _qB.x; P.q[o + 1] = _qB.y; P.q[o + 2] = _qB.z; P.q[o + 3] = _qB.w;
+}
+const clavR = (P, k) => addQ(P, 'Bip01 R Clavicle', AYc, 0.42 * k);   // R shoulder swings forward (char space: R = +x, forward = -z)
+const clavL = (P, k) => addQ(P, 'Bip01 L Clavicle', AYc, -0.42 * k);
 
 const SAT = (t, a, b) => { const u = Math.max(0, Math.min(1, (t - a) / (b - a))); return u * u * (3 - 2 * u); };
 const BUMP = (t, a, b) => { if (t <= a || t >= b) return 0; const u = (t - a) / (b - a); return Math.sin(Math.PI * u); };
@@ -162,7 +174,7 @@ function checkPose(t, ctx, P) {
   const tap1 = PULSE(t, 0.36, 0.085), tap2 = PULSE(t, 0.50, 0.085);
   const tap = Math.max(tap1, tap2);
   const liftW = BUMP(t, 0.0, 0.32);
-  P.r[2] += 0.07 * liftW;
+  P.r[2] += 0.03 * liftW;
   setB(P, 'Bip01 Spine2', -0.05 * liftW - 0.03 * tap, 0.05 * liftW, 0, 0);
   setB(P, 'Bip01 Spine', -0.08 * liftW, 0, 0, 0);
   setB(P, 'Bip01 Head', -0.10 * lift * 0.8 - 0.03 * tap, 0.05 * liftW, 0, 0);
@@ -187,14 +199,18 @@ function chipPushPose(t, ctx, P, mode) {
   const toStack = SAT(t, 0.0, 0.20), pick = BUMP(t, 0.14, 0.40), hold = SAT(t, 0.30, 0.44);
   ctx.pushMode = mode;
   const cy = clamp(ctx.chipYaw || 0, -1.0, 1.0);
-  const lookDown = 0.10 + 0.10 * toStack;
+  const lean = toStack * 0.75 + hold * 0.25;
+  const eyes = SAT(t, 0.0, 0.11) * (1 - SAT(t, 0.34, 0.44));      // eyes first: brow lift + yaw lead
+  const chin = SAT(t, 0.07, 0.24) * (1 - SAT(t, 0.36, 0.44));     // then the chin / head pitch follows
   const turn = clamp(cy * 0.5 * toStack, -0.45, 0.45);
-  setB(P, 'Bip01 Spine', -0.11 * toStack - 0.04 * hold, turn * 0.22, 0, 0);
-  setB(P, 'Bip01 Spine1', -0.11 * toStack - 0.04 * hold, turn * 0.34, 0, 0);
-  setB(P, 'Bip01 Spine2', -0.07 * toStack - 0.03 * hold, turn * 0.40, 0, 0);
-  P.r[2] += 0.23 * toStack;                   // lean the body toward the stack (keeps it within arm's reach)
-  setB(P, 'Bip01 Neck', -lookDown * 0.4, cy * 0.22 * toStack, 0, 0);
-  setB(P, 'Bip01 Head', -lookDown * 0.7, cy * 0.42 * toStack, 0, 0);
+  P.r[2] += 0.035 * toStack;                  // root shift <= 0.04: the hips stay on the chair, the torso leans over the rail
+  setB(P, 'Bip01 Spine', -0.44 * lean, turn * 0.20, 0, 0);
+  setB(P, 'Bip01 Spine1', -0.26 * lean, turn * 0.34, 0, 0);
+  setB(P, 'Bip01 Spine2', -0.11 * lean, turn * 0.40, 0, 0);
+  clavR(P, 0.85 * toStack + 0.25 * hold);
+  setB(P, 'Bip01 Neck', -(0.05 + 0.06 * toStack) * chin, cy * 0.22 * SAT(t, 0.03, 0.20), 0, 0);
+  setB(P, 'Bip01 Head', -(0.07 + 0.10 * toStack) * chin, cy * 0.42 * SAT(t, 0.0, 0.14), 0, 0);
+  addLR(P, 'BrowInnerUp', 0.16 * eyes + 0.05 * hold);
   const rW = ctx.restW('R'), lW = ctx.restW('L');
   if (ctx.pickT) set3(T0, ctx.pickT[0], ctx.pickT[1], ctx.pickT[2]); else reach3(T0, 'R', cy, 0.44, 0.88);
   mix3(T2, rW, T0, toStack);
@@ -209,7 +225,7 @@ function chipPushPose(t, ctx, P, mode) {
     ctx.ik(P, 'L', T1, [0.6, -0.5, 0.05], [-0.05, -0.35, 0.94], 0.0);
     fingers(P, 'L', 0.20 + 0.45 * pinch, 0.10 + 0.20 * pick, 0.15 + 0.40 * pinch);
   }
-  addLR(P, 'BrowDown', 0.12 * (pick + hold));
+  addLR(P, 'BrowDown', 0.10 * (pick + hold));
   addM(P, 'MouthPressLeft', 0.12 * pick); addM(P, 'MouthPressRight', 0.12 * pick);
 }
 
@@ -220,11 +236,15 @@ function betPushPose(t, ctx, P) {   // second half of ONE continuous chip action
   const by = clamp(ctx.betYaw || 0, -0.9, 0.9);
   const forward = push * (1 - 0.8 * back);
   const lean = call ? 0.06 : (allin ? 0.16 : 0.12);
-  setB(P, 'Bip01 Spine', -0.10 * forward - lean * (1 - 0.7 * back), 0, 0, 0);
-  setB(P, 'Bip01 Spine1', -0.10 * forward - lean * (1 - 0.7 * back), 0, 0, 0);
-  setB(P, 'Bip01 Spine2', -0.06 * forward - lean * 0.5 * (1 - 0.7 * back), 0, 0, 0);
-  setB(P, 'Bip01 Neck', -0.04 * forward, 0, 0, 0); setB(P, 'Bip01 Head', -0.07 * forward, 0, 0, 0);
-  P.r[2] += (call ? 0.10 : 0.16) * (1 - 0.9 * back);
+  // starts EXACTLY at the chipPush hold pose (lw = 1, clavicle 1.10, root 0.035) so the hand continues without a jump,
+  // then straightens a little while pushing and returns with the arc back
+  const lw = (1 - (call ? 0.10 : 0.22) * push) * (1 - back);
+  setB(P, 'Bip01 Spine', -0.44 * lw, 0, 0, 0);
+  setB(P, 'Bip01 Spine1', -0.26 * lw, 0, 0, 0);
+  setB(P, 'Bip01 Spine2', -0.11 * lw, 0, 0, 0);
+  clavR(P, (1.10 - 0.25 * push) * (1 - back));
+  setB(P, 'Bip01 Neck', -0.05 * forward, 0, 0, 0); setB(P, 'Bip01 Head', -0.11 * forward, 0, 0, 0);
+  P.r[2] += 0.035 * (1 - back);
   const rW = ctx.restW('R');
   if (ctx.pickT && ctx.pushT) {
     mix3(T0, ctx.pickT, ctx.pushT, push);
@@ -246,8 +266,8 @@ function betPushPose(t, ctx, P) {   // second half of ONE continuous chip action
 
 function foldPose(t, ctx, P) {
   const gather = SAT(t, 0.0, 0.30), push = SAT(t, 0.32, 0.68), release = SAT(t, 0.66, 0.82), settle = SAT(t, 0.72, 1.0);
-  P.r[2] += 0.14 * gather * (1 - 0.8 * settle);
-  setB(P, 'Bip01 Spine', -0.10 * gather - 0.12 * push + 0.16 * settle, 0, 0, 0);
+  P.r[2] += 0.035 * gather * (1 - 0.8 * settle);
+  setB(P, 'Bip01 Spine', -0.34 * gather - 0.14 * push + 0.20 * settle, 0, 0, 0);
   setB(P, 'Bip01 Spine1', -0.04 * gather - 0.09 * push + 0.09 * settle, 0, 0, 0);
   setB(P, 'Bip01 Spine2', -0.03 * gather - 0.06 * push + 0.08 * settle, 0.06 * push * (1 - settle), 0, 0);
   setB(P, 'Bip01 Head', -0.08 * gather - 0.03 * push + 0.09 * settle, 0.05 * push * (1 - settle), 0, 0);

@@ -476,7 +476,7 @@ export class Table3D {
       const c = document.createElement('canvas'); c.width = 320; c.height = 96;
       const o = this._makeSprite(c, 0.56, 0.168);
       const bp = this.betPos(i);
-      o.sprite.position.set(bp.x, TABLE.feltY + 0.185, bp.z - 0.02);
+      const lo = this.labelPos(i); o.sprite.position.set(lo.x, TABLE.feltY + 0.265, lo.z);
       o.sprite.visible = false; o.sprite.renderOrder = 11;
       this.ui.add(o.sprite);
       this.betLabels.push(o);
@@ -509,8 +509,13 @@ export class Table3D {
     drawPill(o.canvas, text, { size: 54, border: 'rgba(255,215,120,0.75)', bg: 'rgba(10,14,18,0.90)' });
     o.tex.needsUpdate = true;
     o.sprite.visible = true;
+    const lo = this.labelPos(i); o.sprite.position.set(lo.x, TABLE.feltY + 0.265, lo.z);
+  }
+  // label anchor: higher than before (clears the flat pot plaque) and the hero's label sits beside his cards, not on them
+  labelPos(i) {
     const bp = this.betPos(i);
-    o.sprite.position.set(bp.x, TABLE.feltY + 0.185, bp.z - 0.02);
+    if (i === 0) return { x: bp.x + 0.17, z: bp.z - 0.03 };
+    return { x: bp.x, z: bp.z - 0.03 };
   }
   setPotLabel(text) {
     const o = this.potLabel;
