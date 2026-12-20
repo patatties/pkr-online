@@ -500,6 +500,128 @@ test('updater install: size mismatch after copy rolls back', async () => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
+test('updater staged install: stage .new + marker, complete rotates target in place', async () => {
+  const root = tmpDir();
+  const exe = path.join(root, 'PKR.exe');
+  fs.writeFileSync(exe, 'old exe 1.1.0');
+  const cache = path.join(root, 'cache', 'updates');
+  const dir = path.join(cache, '1.1.1');
+  fs.mkdirSync(dir, { recursive: true });
+  const newBuf = Buffer.from('new exe 1.1.1 bytes');
+  fs.writeFileSync(path.join(dir, 'PKR.exe'), newBuf);
+  fs.writeFileSync(path.join(dir, 'update.json'), JSON.stringify({ version: '1.1.1', sha256: sha256(newBuf), size: newBuf.length }));
+  const staged = await U.stageNewFile({ exePath: exe, cacheExePath: path.join(dir, 'PKR.exe'), expectedSize: newBuf.length });
+  assert.equal(staged.ok, true);
+  assert.equal(fs.readFileSync(exe, 'utf8'), 'old exe 1.1.0', 'target untouched while staging');
+  assert.deepEqual(fs.readFileSync(exe + '.new'), newBuf);
+  assert.equal(fs.existsSync(exe + '.new.part'), false);
+  assert.equal(U.setInstallTarget(dir, exe), true);
+  assert.equal(U.hasInstallTargetFor(cache, exe), true);
+  const res = await U.completeStagedInstall({ cacheUpdatesDir: cache, runningExePath: path.join(dir, 'PKR.exe'), retryDelayMs: 10 });
+  assert.equal(res.applied, true);
+  assert.equal(fs.readFileSync(exe, 'utf8'), 'new exe 1.1.1 bytes');
+  assert.equal(fs.readFileSync(exe + '.old', 'utf8'), 'old exe 1.1.0');
+  assert.equal(fs.existsSync(exe + '.new'), false);
+  const meta = JSON.parse(fs.readFileSync(path.join(dir, 'update.json'), 'utf8'));
+  assert.equal(meta.installTarget, undefined);
+  assert.ok(meta.installedAt);
+  assert.equal(meta.installedTo, path.resolve(exe));
+  assert.equal(U.hasInstallTargetFor(cache, exe), false);
+  // second call: no marker → no-op; non-cache exe → no-op
+  assert.equal((await U.completeStagedInstall({ cacheUpdatesDir: cache, runningExePath: path.join(dir, 'PKR.exe') })).applied, false);
+  assert.equal((await U.completeStagedInstall({ cacheUpdatesDir: cache, runningExePath: exe })).reason, 'not-from-cache');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('updater staged install: tampered/missing .new refused without touching target', async () => {
+  const root = tmpDir();
+  const exe = path.join(root, 'PKR.exe');
+  fs.writeFileSync(exe, 'old exe');
+  const cache = path.join(root, 'cache', 'updates');
+  const dir = path.join(cache, '1.1.1');
+  fs.mkdirSync(dir, { recursive: true });
+  const newBuf = Buffer.from('new exe bytes');
+  fs.writeFileSync(path.join(dir, 'PKR.exe'), newBuf);
+  fs.writeFileSync(path.join(dir, 'update.json'), JSON.stringify({ version: '1.1.1', sha256: sha256(newBuf), size: newBuf.length }));
+  await U.stageNewFile({ exePath: exe, cacheExePath: path.join(dir, 'PKR.exe'), expectedSize: newBuf.length });
+  U.setInstallTarget(dir, exe);
+  // tamper with the staged file → rejected, removed, marker cleared, target untouched
+  fs.writeFileSync(exe + '.new', 'tampered bytes');
+  const bad = await U.completeStagedInstall({ cacheUpdatesDir: cache, runningExePath: path.join(dir, 'PKR.exe'), retryDelayMs: 10 });
+  assert.equal(bad.applied, false);
+  assert.match(bad.reason, /rejected/i);
+  assert.equal(fs.readFileSync(exe, 'utf8'), 'old exe');
+  assert.equal(fs.existsSync(exe + '.old'), false);
+  assert.equal(fs.existsSync(exe + '.new'), false, 'tampered staged file deleted');
+  assert.equal(U.hasInstallTargetFor(cache, exe), false, 'marker cleared');
+  // missing .new → marker cleared, target untouched
+  U.setInstallTarget(dir, exe);
+  const missing = await U.completeStagedInstall({ cacheUpdatesDir: cache, runningExePath: path.join(dir, 'PKR.exe'), retryDelayMs: 10 });
+  assert.equal(missing.applied, false);
+  assert.equal(missing.code, 'ENOENT');
+  assert.equal(fs.readFileSync(exe, 'utf8'), 'old exe');
+  assert.equal(U.hasInstallTargetFor(cache, exe), false);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('updater staged install: retries while target is blocked, keeps marker; stage failure is clean', async () => {
+  const root = tmpDir();
+  const exe = path.join(root, 'PKR.exe');
+  fs.writeFileSync(exe, 'old exe');
+  const cache = path.join(root, 'cache', 'updates');
+  const dir = path.join(cache, '1.1.1');
+  fs.mkdirSync(dir, { recursive: true });
+  const newBuf = Buffer.from('new exe bytes');
+  fs.writeFileSync(path.join(dir, 'PKR.exe'), newBuf);
+  fs.writeFileSync(path.join(dir, 'update.json'), JSON.stringify({ version: '1.1.1', sha256: sha256(newBuf), size: newBuf.length }));
+  // stage failure when cache exe is missing
+  const badStage = await U.stageNewFile({ exePath: exe, cacheExePath: path.join(root, 'nope.exe'), expectedSize: 1 });
+  assert.equal(badStage.ok, false);
+  assert.equal(fs.existsSync(exe + '.new'), false);
+  assert.equal(fs.existsSync(exe + '.new.part'), false);
+  // block the rotation: <exe>.old is a non-empty directory, so it cannot be removed as a file
+  fs.mkdirSync(path.join(exe + '.old', 'blocker'), { recursive: true });
+  await U.stageNewFile({ exePath: exe, cacheExePath: path.join(dir, 'PKR.exe'), expectedSize: newBuf.length });
+  U.setInstallTarget(dir, exe);
+  const blocked = await U.completeStagedInstall({ cacheUpdatesDir: cache, runningExePath: path.join(dir, 'PKR.exe'), retryMs: 60, retryDelayMs: 20 });
+  assert.equal(blocked.applied, false);
+  assert.equal(blocked.reason, 'unwritable');
+  assert.equal(fs.readFileSync(exe, 'utf8'), 'old exe', 'target untouched while blocked');
+  assert.equal(fs.existsSync(exe + '.new'), true, 'staged file kept for the next attempt');
+  assert.equal(U.hasInstallTargetFor(cache, exe), true, 'marker kept for the next start');
+  // unblock → next attempt applies
+  fs.rmSync(exe + '.old', { recursive: true, force: true });
+  const ok = await U.completeStagedInstall({ cacheUpdatesDir: cache, runningExePath: path.join(dir, 'PKR.exe'), retryMs: 200, retryDelayMs: 20 });
+  assert.equal(ok.applied, true);
+  assert.equal(fs.readFileSync(exe, 'utf8'), 'new exe bytes');
+  assert.equal(fs.readFileSync(exe + '.old', 'utf8'), 'old exe');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('updater cleanup: stale .new/.new.part removed only without marker; marker keeps .new', () => {
+  const root = tmpDir();
+  const exe = path.join(root, 'PKR.exe');
+  const cache = path.join(root, 'cache', 'updates');
+  const dir = path.join(cache, '1.1.1');
+  fs.writeFileSync(exe, 'exe');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(exe + '.new', 'stale staged');
+  fs.writeFileSync(exe + '.new.part', 'partial');
+  let res = U.cleanup({ exePath: exe, cacheUpdatesDir: cache });
+  assert.equal(res.removedStaleNew, true);
+  assert.equal(fs.existsSync(exe + '.new'), false);
+  assert.equal(fs.existsSync(exe + '.new.part'), false);
+  // with marker → .new is kept, only .new.part removed
+  fs.writeFileSync(exe + '.new', 'wanted staged');
+  fs.writeFileSync(exe + '.new.part', 'partial');
+  fs.writeFileSync(path.join(dir, 'update.json'), JSON.stringify({ version: '1.1.1', installTarget: path.resolve(exe) }));
+  res = U.cleanup({ exePath: exe, cacheUpdatesDir: cache });
+  assert.equal(res.removedStaleNew, false);
+  assert.equal(fs.existsSync(exe + '.new'), true);
+  assert.equal(fs.existsSync(exe + '.new.part'), false);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
 test('updater spawn: relaunches detached with env stripped; missing exe reports error', async () => {
   const root = tmpDir();
   const out = path.join(root, 'spawned.txt');

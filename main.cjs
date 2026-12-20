@@ -273,6 +273,28 @@ async function performUpdate(mode) {
       updateLog(`update v${version} verified in cache; already running from cache dir`);
       return { status: 'staged', version };
     }
+    if (process.env.PORTABLE_EXECUTABLE_FILE) {
+      // The portable launcher locks its own exe while running, so the replace is completed by
+      // the cached new exe right after this launcher exits (headless --update-only, no restart).
+      if (process.env.PKR_UPDATE_SIMULATE_RO === '1') {
+        updateLog('simulated read-only exe folder (PKR_UPDATE_SIMULATE_RO=1); verified exe stays in cache; no in-place replace');
+        return { status: 'staged', version };
+      }
+      const stagedNew = await updater.stageNewFile({ exePath, cacheExePath: staged.exePath, expectedSize: staged.size, log: updateLog });
+      if (!stagedNew.ok) {
+        updateLog(`verified v${version} kept in cache (${staged.exePath}); cannot stage ${path.basename(exePath)}.new (${stagedNew.code}: ${stagedNew.error})`);
+        return { status: 'staged', version };
+      }
+      updater.setInstallTarget(staged.dir, exePath);
+      updateLog(`update-only: staged v${version} as ${path.basename(exePath)}.new; launching cached v${version} (headless) to complete the in-place replace after this launcher exits`);
+      const helper = await updater.spawnNewExe(staged.exePath, updater.relaunchArgs(process.argv.slice(1), version), { env: process.env, log: updateLog });
+      if (!helper.ok) {
+        updateLog(`ERROR: spawn of staged-install helper failed (${staged.exePath}): ${helper.error}`);
+        return { status: 'error', version, error: 'staged-install helper spawn failed: ' + helper.error };
+      }
+      updateLog(`spawned cached v${version} pid=${helper.pid} to finish the replace; no window opened`);
+      return { status: 'updated', version };
+    }
     const inst = await updater.installInPlace({
       exePath,
       cacheExePath: staged.exePath,
@@ -292,9 +314,30 @@ async function performUpdate(mode) {
   // auto / manual: apply and restart into the new version
   let launchPath;
   let fromCache = false;
+  let deferredInstall = false;
   if (runningFromCache) {
     launchPath = staged.exePath;
     fromCache = true;
+  } else if (process.env.PORTABLE_EXECUTABLE_FILE) {
+    // Portable launcher locks its own exe while running (rename → EBUSY): stage <exe>.new +
+    // installTarget marker, launch the cached new exe; it rotates <exe> in place at startup.
+    if (process.env.PKR_UPDATE_SIMULATE_RO === '1') {
+      updateLog('simulated read-only exe folder (PKR_UPDATE_SIMULATE_RO=1); keeping verified v' + version + ' in cache and running from cache');
+      launchPath = staged.exePath;
+      fromCache = true;
+    } else {
+      const stagedNew = await updater.stageNewFile({ exePath, cacheExePath: staged.exePath, expectedSize: staged.size, log: updateLog });
+      if (stagedNew.ok) {
+        updater.setInstallTarget(staged.dir, exePath);
+        launchPath = staged.exePath;
+        deferredInstall = true;
+        updateLog(`staged v${version} as ${path.basename(exePath)}.new; cached v${version} replaces ${path.basename(exePath)} in place on startup`);
+      } else {
+        updateLog(`installed exe folder is not writable (${stagedNew.code}: ${stagedNew.error}); keeping verified v${version} in cache and running from cache`);
+        launchPath = staged.exePath;
+        fromCache = true;
+      }
+    }
   } else {
     const inst = await updater.installInPlace({
       exePath,
@@ -320,6 +363,7 @@ async function performUpdate(mode) {
     return { status: 'error', version, error: 'spawn failed: ' + sp.error };
   }
   if (fromCache) updateLog(`running from cache (${launchPath})`);
+  else if (deferredInstall) updateLog(`running from cache for this session (${launchPath}); in-place replace completes on startup`);
   updateLog(`spawned v${version} pid=${sp.pid} with --updated=${version}; quitting current instance`);
   setTimeout(() => { try { app.quit(0); } catch (_) { app.exit(0); } }, 60);
   return { status: 'updated', version };
@@ -337,19 +381,21 @@ async function startupCacheFallback() {
   updateLog(`verified cached update v${cached.version} found (current v${VERSION})`);
   const runningFromCache = updater.isPathInside(exePath, UPDATE_DIR);
   let launchPath = cached.exePath;
+  let ranFromCache = runningFromCache;
   if (!runningFromCache) {
-    const inst = await updater.installInPlace({
-      exePath,
-      cacheExePath: cached.exePath,
-      version: cached.version,
-      expectedSize: (cached.meta && cached.meta.size) || 0,
-      simulateRO: process.env.PKR_UPDATE_SIMULATE_RO === '1',
-      log: updateLog,
-    });
-    if (inst.ok) launchPath = exePath;
-    else {
-      updateLog(`installed exe not replaceable (${inst.error}); running from cache`);
-      launchPath = cached.exePath;
+    if (process.env.PKR_UPDATE_SIMULATE_RO === '1') {
+      updateLog('simulated read-only exe folder (PKR_UPDATE_SIMULATE_RO=1); installed exe not replaceable; running from cache');
+      ranFromCache = true;
+    } else {
+      const stagedNew = await updater.stageNewFile({ exePath, cacheExePath: cached.exePath, expectedSize: (cached.meta && cached.meta.size) || 0, log: updateLog });
+      if (stagedNew.ok) {
+        updater.setInstallTarget(cached.dir, exePath);
+        updateLog(`staged cached v${cached.version} as ${path.basename(exePath)}.new; launching it to complete the in-place replace`);
+        ranFromCache = false;
+      } else {
+        updateLog(`installed exe not replaceable (${stagedNew.code}: ${stagedNew.error}); running from cache`);
+        ranFromCache = true;
+      }
     }
   }
   const args = updater.relaunchArgs(process.argv.slice(1), cached.version);
@@ -358,7 +404,7 @@ async function startupCacheFallback() {
     updateLog(`ERROR: spawn of cached update failed (${launchPath}): ${sp.error}`);
     return false;
   }
-  if (launchPath === cached.exePath) updateLog(`running from cache (${launchPath})`);
+  if (ranFromCache) updateLog(`running from cache (${launchPath})`);
   updateLog(`switching to cached v${cached.version} pid=${sp.pid}; quitting`);
   setTimeout(() => { try { app.quit(0); } catch (_) { app.exit(0); } }, 60);
   return true;
@@ -533,6 +579,17 @@ app.whenReady().then(async () => {
   if (app.isPackaged) {
     const cl = updater.cleanup({ exePath, cacheUpdatesDir: UPDATE_DIR, log: updateLog });
     if (cl.oldError) setTimeout(() => updater.cleanup({ exePath, cacheUpdatesDir: UPDATE_DIR, log: updateLog }), 3000);
+  }
+
+  // a process running from cache/updates/<ver>/ completes a staged in-place install at startup
+  if (app.isPackaged && updater.isPathInside(exePath, UPDATE_DIR)) {
+    try {
+      const comp = await updater.completeStagedInstall({ cacheUpdatesDir: UPDATE_DIR, runningExePath: exePath, log: updateLog });
+      if (comp && comp.applied) updateLog(`staged install applied: v${comp.version} now at ${comp.target}`);
+      else if (comp && comp.reason && comp.reason !== 'no-staged-install') updateLog(`staged install not applied (${comp.reason}${comp.code ? ': ' + comp.code : ''})`);
+    } catch (e) {
+      updateLog('staged install error: ' + failMessage(e));
+    }
   }
 
   if (FLAGS.updateOnly) {

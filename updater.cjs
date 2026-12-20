@@ -375,6 +375,161 @@ function isPathInside(child, parent) {
   return c === p || c.startsWith(p + path.sep);
 }
 
+function samePath(a, b) {
+  if (!a || !b) return false;
+  return path.resolve(String(a)).toLowerCase() === path.resolve(String(b)).toLowerCase();
+}
+
+// ── staged install (portable stub locks its own exe while running) ───────────
+// electron-builder's portable PKR.exe is an NSIS launcher that keeps its own exe file
+// open while the inner Electron app runs (rename → EBUSY). So the running app stages the
+// verified exe as <exe>.new + installTarget marker in update.json, spawns the cached new
+// exe, and that new process completes the in-place rotation (<exe> → .old, .new → <exe>)
+// at startup once the old launcher has exited.
+function readUpdateMeta(dir) {
+  try { return JSON.parse(fs.readFileSync(path.join(dir, 'update.json'), 'utf8')); } catch (_) { return null; }
+}
+function writeUpdateMeta(dir, meta) {
+  fs.writeFileSync(path.join(dir, 'update.json'), JSON.stringify(meta, null, 2));
+}
+
+/** Copy the verified cache exe to <exePath>.new (via .new.part) without touching <exePath>. */
+async function stageNewFile({ exePath, cacheExePath, expectedSize = 0, log = () => {} } = {}) {
+  const newPath = exePath + '.new';
+  const partPath = exePath + '.new.part';
+  try {
+    try { fs.rmSync(partPath, { force: true }); } catch (_) {}
+    fs.copyFileSync(cacheExePath, partPath);
+    const st = fs.statSync(partPath);
+    if (expectedSize && st.size !== expectedSize) {
+      throw new Error(`staged size mismatch (expected ${expectedSize}, got ${st.size})`);
+    }
+    try { fs.rmSync(newPath, { force: true }); } catch (_) {}
+    fs.renameSync(partPath, newPath);
+    log(`staged ${path.basename(newPath)} (${st.size} bytes)`);
+    return { ok: true, newPath };
+  } catch (e) {
+    try { fs.rmSync(partPath, { force: true }); } catch (_) {}
+    const code = (e && e.code) || 'EFAIL';
+    log(`staging ${path.basename(newPath)} failed (${code}: ${(e && e.message) || e})`);
+    return { ok: false, code, error: (e && e.message) || String(e) };
+  }
+}
+
+/** Mark a verified cache dir as the source for an in-place install into targetExe. */
+function setInstallTarget(cacheDir, targetExe) {
+  const meta = readUpdateMeta(cacheDir);
+  if (!meta) return false;
+  meta.installTarget = path.resolve(targetExe);
+  meta.installStagedAt = new Date().toISOString();
+  writeUpdateMeta(cacheDir, meta);
+  return true;
+}
+
+function hasInstallTargetFor(cacheUpdatesDir, targetExe) {
+  if (!cacheUpdatesDir || !fs.existsSync(cacheUpdatesDir)) return false;
+  let entries = [];
+  try { entries = fs.readdirSync(cacheUpdatesDir, { withFileTypes: true }).filter((d) => d.isDirectory()); } catch (_) { return false; }
+  for (const d of entries) {
+    const meta = readUpdateMeta(path.join(cacheUpdatesDir, d.name));
+    if (meta && meta.installTarget && samePath(meta.installTarget, targetExe)) return true;
+  }
+  return false;
+}
+
+/**
+ * Called at startup by a process running from the cache (cache/updates/<ver>/PKR.exe).
+ * If its update.json carries an installTarget marker, rotate the installed exe in place:
+ * verify <target>.new → delete stale <target>.old → rename <target> → .old → rename .new → <target>.
+ * Retries while the old portable launcher is still exiting (EBUSY). Never touches the target
+ * when the staged file is missing or fails SHA-256 verification.
+ */
+async function completeStagedInstall({
+  cacheUpdatesDir,
+  runningExePath,
+  log = () => {},
+  retryMs = 15000,
+  retryDelayMs = 200,
+} = {}) {
+  if (!cacheUpdatesDir || !runningExePath || !isPathInside(runningExePath, cacheUpdatesDir)) {
+    return { applied: false, reason: 'not-from-cache' };
+  }
+  const dir = path.dirname(path.resolve(runningExePath));
+  const meta = readUpdateMeta(dir);
+  if (!meta || !meta.installTarget) return { applied: false, reason: 'no-staged-install' };
+  const target = String(meta.installTarget);
+  const newPath = target + '.new';
+  const oldPath = target + '.old';
+  const clearMarker = () => {
+    delete meta.installTarget;
+    delete meta.installStagedAt;
+    try { writeUpdateMeta(dir, meta); } catch (_) {}
+  };
+  const fail = (reason, extra = {}) => {
+    log(`staged install: ${reason}`);
+    return { applied: false, reason, ...extra };
+  };
+  if (!meta.sha256) return fail('update.json has no sha256 (marker cleared)', { code: 'EMETA' });
+  if (!fs.existsSync(newPath)) {
+    clearMarker();
+    return fail(`${path.basename(newPath)} is missing (marker cleared)`, { code: 'ENOENT' });
+  }
+  try {
+    const st = fs.statSync(newPath);
+    if (meta.size && st.size !== meta.size) {
+      throw Object.assign(new Error(`staged size mismatch (expected ${meta.size}, got ${st.size})`), { code: 'ESIZE' });
+    }
+    const actual = await sha256File(newPath);
+    const verified = verifyAssetHash({
+      checksums: { [EXE_ASSET]: normalizeSha256(meta.sha256) || '' },
+      name: EXE_ASSET,
+      sha256: actual,
+      digest: meta.digest || null,
+    });
+    if (!verified.ok) throw Object.assign(new Error(verified.error), { code: 'EHASH' });
+  } catch (e) {
+    try { fs.rmSync(newPath, { recursive: true, force: true }); } catch (_) {}
+    clearMarker();
+    return fail(`staged ${path.basename(newPath)} rejected (${e.code || ''} ${e.message}); removed and marker cleared`, { code: e.code || 'EHASH' });
+  }
+  const deadline = Date.now() + retryMs;
+  let lastCode = '';
+  let loggedWait = false;
+  for (;;) {
+    try {
+      if (fs.existsSync(oldPath)) fs.rmSync(oldPath, { force: true });
+      let hadOld = false;
+      if (fs.existsSync(target)) {
+        fs.renameSync(target, oldPath);
+        hadOld = true;
+      }
+      try {
+        fs.renameSync(newPath, target);
+      } catch (e) {
+        if (hadOld) { try { fs.renameSync(oldPath, target); } catch (_) {} }
+        throw e;
+      }
+      meta.installedAt = new Date().toISOString();
+      meta.installedTo = target;
+      delete meta.installTarget;
+      delete meta.installStagedAt;
+      writeUpdateMeta(dir, meta);
+      log(`completed staged install: replaced ${target} with v${meta.version} in place (running from cache for this session)`);
+      return { applied: true, target, version: meta.version, oldPath: hadOld ? oldPath : null };
+    } catch (e) {
+      lastCode = (e && e.code) || 'EFAIL';
+      if (!loggedWait) {
+        log(`staged install: waiting for ${path.basename(target)} to unlock (${lastCode}); retrying up to ${retryMs} ms`);
+        loggedWait = true;
+      }
+      if (Date.now() >= deadline) break;
+      await sleep(retryDelayMs);
+    }
+  }
+  log(`staged install: could not replace ${target} (${lastCode}); running from cache`);
+  return { applied: false, reason: 'unwritable', code: lastCode };
+}
+
 // ── download + verify into cache/updates/<version>/ ──────────────────────────
 /**
  * Download PKR.exe + checksums.txt for a parsed release, verify SHA-256, and commit them
@@ -457,7 +612,7 @@ async function stageUpdate({
 
 // ── cleanup: stale .old + older cache versions ───────────────────────────────
 function cleanup({ exePath = null, cacheUpdatesDir = null, log = () => {} } = {}) {
-  const out = { removedOld: false, oldError: null, removedDirs: [], keptDir: null };
+  const out = { removedOld: false, oldError: null, removedDirs: [], keptDir: null, removedStaleNew: false };
   if (exePath) {
     const oldPath = exePath + '.old';
     if (fs.existsSync(oldPath)) {
@@ -468,6 +623,17 @@ function cleanup({ exePath = null, cacheUpdatesDir = null, log = () => {} } = {}
       } catch (e) {
         out.oldError = e.code || e.message;
         log(`could not remove ${path.basename(oldPath)} yet: ${e.code || e.message}`);
+      }
+    }
+    try { fs.rmSync(exePath + '.new.part', { force: true }); } catch (_) {}
+    // a stale <exe>.new without an installTarget marker is left over from an interrupted stage
+    if (fs.existsSync(exePath + '.new') && !hasInstallTargetFor(cacheUpdatesDir, exePath)) {
+      try {
+        fs.rmSync(exePath + '.new', { force: true });
+        out.removedStaleNew = true;
+        log(`removed stale ${path.basename(exePath + '.new')}`);
+      } catch (e) {
+        log(`could not remove stale ${path.basename(exePath + '.new')}: ${e.code || e.message}`);
       }
     }
   }
@@ -666,9 +832,16 @@ module.exports = {
   downloadToFile,
   sha256File,
   isPathInside,
+  samePath,
+  readUpdateMeta,
+  writeUpdateMeta,
   stageUpdate,
   cleanup,
   findVerifiedCached,
+  stageNewFile,
+  setInstallTarget,
+  hasInstallTargetFor,
+  completeStagedInstall,
   installInPlace,
   relaunchArgs,
   spawnNewExe,
