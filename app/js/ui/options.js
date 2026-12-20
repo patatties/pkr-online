@@ -73,6 +73,15 @@ export function initOptions() {
   const reset = $('#opt-reset-profile');
   if (reset) reset.addEventListener('click', resetProfile);
 
+  // self-update row: defer toggle, manual check, live status events from main
+  const defer = $('#opt-defer');
+  if (defer) defer.addEventListener('click', toggleDeferUpdates);
+  const checkNow = $('#opt-check-now');
+  if (checkNow) checkNow.addEventListener('click', checkUpdatesNow);
+  if (window.pkrAPI && window.pkrAPI.update && window.pkrAPI.update.onStatus) {
+    window.pkrAPI.update.onStatus((st) => applyUpdateStatus(st));
+  }
+
   on('profile', () => { if (store.screen === 'options') refreshOptions(); });
   on('bankroll', () => { if (store.screen === 'options') refreshOptions(); });
 }
@@ -91,20 +100,82 @@ function scheduleSave() {
  */
 function patch(p, reason = {}) {
   Object.assign(store.settings, p);
-  saveSettings();
+  const saved = saveSettings();
   emit('apply-settings', { ...reason, patch: p });
   syncControls();
   flashNote('Settings saved');
   log('settings ' + JSON.stringify(p));
+  return saved;
 }
 
-function flashNote(text) {
+function flashNote(text, ok = true) {
   const el = $('#opt-saved-note');
   if (!el) return;
-  el.textContent = text + ' ✓';
+  el.textContent = text + (ok ? ' ✓' : '');
   el.classList.add('show');
   clearTimeout(noteTimer);
   noteTimer = setTimeout(() => { el.classList.remove('show'); el.textContent = 'Settings are saved automatically.'; }, 1800);
+}
+
+// ── Self-update status row (calm: one short line, no popups) ─────────────────
+function applyUpdateStatus(st) {
+  store.updateStatus = st || null;
+  const el = $('#opt-update-status');
+  if (!el) return;
+  const defer = !!(store.settings && store.settings.deferUpdates);
+  let text = st && st.text ? st.text : 'automatic · up to date';
+  if (st && st.state === 'disabled') text = 'off';
+  else if (defer && !(st && ['checking', 'available', 'installing'].includes(st.state))) text = 'deferred';
+  el.textContent = text;
+  if (st && st.error) el.title = String(st.error); else el.removeAttribute('title');
+}
+
+async function refreshUpdateInfo() {
+  try {
+    if (!window.pkrAPI || !window.pkrAPI.update) return null;
+    const st = await window.pkrAPI.update.status();
+    if (st) applyUpdateStatus(st);
+    return st;
+  } catch (_) { return null; }
+}
+
+async function toggleDeferUpdates() {
+  const next = !store.settings.deferUpdates;
+  await patch({ deferUpdates: next }, { update: true });
+  if (next) {
+    applyUpdateStatus({ state: 'deferred', version: null, text: 'deferred' });
+    log('updates deferred by user');
+  } else {
+    const st = await refreshUpdateInfo();
+    if (!st || st.state === 'deferred') applyUpdateStatus({ state: 'idle', version: null, text: 'automatic · up to date' });
+    else applyUpdateStatus(st);
+    flashNote('Updates enabled');
+    log('updates enabled by user');
+  }
+}
+
+async function checkUpdatesNow() {
+  const btn = $('#opt-check-now');
+  if (btn) { btn.disabled = true; btn.textContent = 'Checking…'; }
+  applyUpdateStatus({ state: 'checking', version: null, text: 'checking…' });
+  let st = null;
+  try {
+    if (window.pkrAPI && window.pkrAPI.update) st = await window.pkrAPI.update.checkNow();
+  } catch (e) { log('check now failed: ' + ((e && e.message) || e)); }
+  if (btn) { btn.disabled = false; btn.textContent = 'Check now'; }
+  if (st) applyUpdateStatus(st);
+  const state = st && st.state;
+  const ver = st && st.version ? ' v' + st.version : '';
+  let note = 'Checked';
+  let ok = true;
+  if (state === 'up-to-date') note = store.settings.deferUpdates ? 'Updates deferred' : 'Up to date';
+  else if (state === 'available' || state === 'installing') note = 'Update' + ver + ' found — installing…';
+  else if (state === 'deferred') note = 'Update' + ver + ' available — deferred';
+  else if (state === 'offline') { note = 'Offline — could not check'; ok = false; }
+  else if (state === 'disabled') { note = 'Updates are off in this mode'; ok = false; }
+  else if (state === 'error') { note = 'Update check failed'; ok = false; }
+  flashNote(note, ok);
+  log('check now → ' + (state || 'no result') + (st && st.version ? ' v' + st.version : ''));
 }
 
 function syncControls() {
@@ -122,6 +193,7 @@ function syncControls() {
   setT('#opt-fourcolor', s.fourColorDeck);
   setT('#opt-odds', s.showOdds);
   setT('#opt-hints', s.tutorialHints);
+  setT('#opt-defer', s.deferUpdates);
   for (const key of ['master', 'sfx', 'music']) {
     const v = Math.round((s.volume[key] || 0) * 100);
     const el = $('#opt-vol-' + key); if (el) el.value = String(v);
@@ -136,6 +208,10 @@ export function refreshOptions() {
   const dir = $('#opt-statedir'); if (dir) dir.textContent = info.stateDir || '—';
   const pl = $('#opt-player-line');
   if (pl) pl.textContent = store.profile ? `${store.profile.name} · ${fmtMoney2(getBankroll())} · ${fmtNum(store.profile.points)} PKR Points` : '—';
+  // update status: show the current IPC state right away, then refresh from main
+  const infoUpd = info.update;
+  if (infoUpd) applyUpdateStatus(infoUpd);
+  void refreshUpdateInfo();
 }
 
 async function resetProfile() {

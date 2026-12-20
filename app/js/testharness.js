@@ -585,7 +585,42 @@ async function runOptions(ctx) {
     if (s.dynamicCamera !== true) errors.push('dynamicCamera not persisted');
     if (s.tableSpeed !== 'fast') errors.push('tableSpeed not persisted');
   }
-  return { settings: s };
+
+  // self-update row: defer toggle persists, status line reacts, Check now reports (no network in test mode)
+  const updateOut = {};
+  const defer = document.getElementById('opt-defer');
+  if (defer) {
+    defer.click();
+    await delay(350);
+    let sd = null;
+    try { sd = JSON.parse(await window.pkrAPI.read('config/settings.json')); } catch (e) {}
+    updateOut.deferSaved = !!(sd && sd.deferUpdates === true);
+    if (!updateOut.deferSaved) errors.push('deferUpdates not persisted');
+    const stEl = document.getElementById('opt-update-status');
+    updateOut.statusWhenDeferred = stEl ? stEl.textContent : null;
+    if (updateOut.statusWhenDeferred !== 'deferred') errors.push('update status not deferred after toggle: ' + updateOut.statusWhenDeferred);
+    defer.click();
+    await delay(350);
+    let sd2 = null;
+    try { sd2 = JSON.parse(await window.pkrAPI.read('config/settings.json')); } catch (e) {}
+    updateOut.deferCleared = !!(sd2 && sd2.deferUpdates === false);
+    if (!updateOut.deferCleared) errors.push('deferUpdates not cleared');
+  } else {
+    errors.push('opt-defer toggle missing');
+  }
+  const checkBtn = document.getElementById('opt-check-now');
+  if (checkBtn) {
+    checkBtn.click();
+    await delay(500);
+    const stEl2 = document.getElementById('opt-update-status');
+    updateOut.statusAfterCheck = stEl2 ? stEl2.textContent : null;
+    if (updateOut.statusAfterCheck !== 'off') errors.push('check now in test mode should report off, got ' + updateOut.statusAfterCheck);
+    updateOut.checkButtonText = checkBtn.textContent;
+  } else {
+    errors.push('opt-check-now button missing');
+  }
+  await shot('options-update-row', 250);
+  return { settings: s, update: updateOut };
 }
 
 // ── extra diagnostic scripts ────────────────────────────────────────────────

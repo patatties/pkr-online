@@ -608,6 +608,12 @@ body.has-world .av-fallback{ display:none; }
 .opt-note{ margin-top:.55rem; font-size:.72rem; color:var(--dim); }
 .opt-note.show{ color:var(--green); }
 #opt-player-line, #opt-statedir{ word-break:break-all; }
+.opt-update-ctl{ display:flex; align-items:center; justify-content:flex-end; gap:.45rem; flex-wrap:wrap; }
+.opt-update-lbl{ font-size:.7rem; color:var(--muted); white-space:nowrap; }
+.opt-link{ border:0; background:none; padding:.1rem .15rem; color:var(--teal); font-size:.72rem; font-family:inherit; text-decoration:underline; text-underline-offset:2px; white-space:nowrap; cursor:pointer; }
+.opt-link:hover{ color:#dffbff; }
+.opt-link:disabled{ color:var(--dim); cursor:default; text-decoration:none; }
+#opt-update-status{ color:var(--muted); }
 
 /* ═══════════════════════════ MODALS / POPOVERS / TOASTS ═══════════════════════════ */
 #modal-layer{ position:fixed; inset:0; z-index:200; pointer-events:none; }

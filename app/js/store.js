@@ -12,6 +12,7 @@ export const DEFAULT_SETTINGS = {
   volume: { master: 0.7, sfx: 0.8, music: 0.5 },
   tableSpeed: 'normal',
   tutorialHints: true,
+  deferUpdates: false,
 };
 
 export const DEFAULT_STATS = {
@@ -101,7 +102,7 @@ export function normalizeSettings(raw) {
     vol[k] = Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : DEFAULT_SETTINGS.volume[k];
   }
   s.volume = vol;
-  for (const k of ['dynamicCamera', 'fourColorDeck', 'showOdds', 'tutorialHints']) s[k] = !!s[k];
+  for (const k of ['dynamicCamera', 'fourColorDeck', 'showOdds', 'tutorialHints', 'deferUpdates']) s[k] = !!s[k];
   return s;
 }
 
