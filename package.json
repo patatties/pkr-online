@@ -28,6 +28,8 @@
     "files": [
       "main.cjs",
       "preload.cjs",
+      "updater.cjs",
+      "twofly.json",
       "VERSION",
       "net/**/*",
       "app/**/*"
