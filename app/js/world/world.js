@@ -2,9 +2,9 @@
 // avatars, camera rig, dynamic director, pointer orbit and the public 3D contract.
 import * as THREE from '../../vendor/three/three.module.js';
 import { buildRoom } from './rooms.js';
-import { preloadLogos } from './textures.js';
+import { preloadLogos, makeTex, cardHighlightTexture, cardHighlightGlowTexture } from './textures.js';
 import { Table3D, TABLE, seatPos, seatFacing, seatAngle, feltSpotFor, formatChips } from './table3d.js';
-import { Cards3D, CARD_T } from './cards3d.js';
+import { Cards3D, CARD_T, CARD_W, CARD_H } from './cards3d.js';
 import { Chips3D, chipBreakdown, CHIP_H } from './chips3d.js';
 import { Avatar } from './avatar.js';
 import { validateAvatarConfig, defaultAvatarConfig, EMOTE_BY_ID, botPersonaLook, lookSignature } from './avatarData.js';
@@ -146,6 +146,8 @@ export class PKRWorld {
     this.avatars = []; this.seats = []; this.stacks = [];
     this.holeCards = []; this.holeFaceUp = []; this.holeCount = [];
     this.board = []; this.boardMeshes = [];
+    this._boardHighlight = []; this._boardHalos = []; this._boardHaloMat = null; this._boardHaloGeo = null;
+    this._boardHaloGlowGeo = null; this._boardGlow = null; this._haloT = 0; this._seatScrV = null;
     this.bets = []; this.reserves = []; this.potStack = null; this.potAmount = 0;
     this.dealer = -1; this.activeSeat = -1;
     this.dynamic = false; this.dynTimer = 0; this.dynLastKind = ''; this.dynLastSeat = -1;
@@ -810,6 +812,8 @@ export class PKRWorld {
       disposeRoomGroup(this.roomGroup);
     }
     this._clearWinStacks();
+    this._disposeBoardHalo();
+    this._boardHighlight = []; this._boardHalos = [];
     this.room = null; this.roomGroup = null; this.table = null; this.cards = null; this.chips = null;
     this.avatars = []; this.seats = []; this.stacks = [];
     this.holeCards = []; this.holeFaceUp = []; this.holeCount = [];
@@ -1016,6 +1020,35 @@ export class PKRWorld {
     }
   }
   _fmtChips(v) { return this._chipFmt ? this._chipFmt(v) : formatChips(v); }
+
+  /** W4 (G14): project a seat anchor (avatar head, else the name-plate spot) to window CSS pixels.
+   *  Uses the live camera incl. the HUD view offset and the canvas' current CSS box, so it stays correct after
+   *  resizes and on high-DPI displays. Returns null when there is no table / seat (HUD falls back to its ellipse). */
+  seatScreen(i) {
+    const idx = Number(i);
+    if (!this.table || this.mode !== 'table' || !(idx >= 0 && idx < this.seatCount)) return null;
+    const cam = this.camera;
+    if (!cam) return null;
+    cam.updateMatrixWorld();
+    if (cam.matrixWorldInverse) cam.matrixWorldInverse.copy(cam.matrixWorld).invert();
+    const v = this._seatScrV || (this._seatScrV = new THREE.Vector3());
+    const av = this.avatars && this.avatars[idx];
+    if (av) {
+      try { av.root.updateMatrixWorld(true); } catch (_) {}
+      try { av.getHeadWorldPos(v); } catch (_) { v.setFromMatrixPosition(av.root.matrixWorld); }
+      v.y += 0.15;                                  // just above the crown
+    } else if (this.table.platePos) {
+      const p = this.table.platePos(idx);
+      v.set(p.x, 1.10, p.z);
+    } else return null;
+    v.project(cam);
+    if (!Number.isFinite(v.x) || !Number.isFinite(v.y) || !(v.z < 1)) return null;
+    const c = this.canvas;
+    const rect = (c && c.getBoundingClientRect) ? c.getBoundingClientRect() : null;
+    const w = (rect && rect.width) || (c && c.clientWidth) || (typeof window !== 'undefined' ? window.innerWidth : 1280) || 1280;
+    const h = (rect && rect.height) || (c && c.clientHeight) || (typeof window !== 'undefined' ? window.innerHeight : 800) || 800;
+    return { x: (rect ? rect.left : 0) + (v.x * 0.5 + 0.5) * w, y: (rect ? rect.top : 0) + (-v.y * 0.5 + 0.5) * h };
+  }
 
   setStacks(stacks) {
     this.stacks = Array.isArray(stacks) ? stacks.slice() : [];
@@ -1300,6 +1333,74 @@ export class PKRWorld {
   _clearBoard() {
     for (const m of this.boardMeshes) this.cards && this.cards.releaseCard(m);
     this.boardMeshes = []; this.board = [];
+    this._boardHalos = []; this._boardHighlight = [];
+  }
+
+  // ---- W3: highlight the winning five board cards (gold border + soft glow; null/[] clears) ----------------
+  _ensureBoardHalo() {
+    if (!this._boardHaloMat) {
+      const tex = makeTex(cardHighlightTexture()); tex.anisotropy = 8;
+      this._boardHaloMat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, toneMapped: false, side: THREE.DoubleSide });
+      this._boardHaloMat.name = 'board-halo';
+    }
+    if (!this._boardHaloGeo) this._boardHaloGeo = new THREE.PlaneGeometry(CARD_W * 1.20, CARD_H * 1.18);
+    if (!this._boardHaloGlowGeo) this._boardHaloGlowGeo = new THREE.PlaneGeometry(CARD_W * 1.52, CARD_H * 1.46);
+  }
+  _disposeBoardHalo() {
+    if (this._boardHaloMat) { if (this._boardHaloMat.map) this._boardHaloMat.map.dispose(); this._boardHaloMat.dispose(); this._boardHaloMat = null; }
+    if (this._boardGlow) { if (this._boardGlow.map) this._boardGlow.map.dispose(); this._boardGlow.dispose(); this._boardGlow = null; }
+    if (this._boardHaloGeo) { this._boardHaloGeo.dispose(); this._boardHaloGeo = null; }
+    if (this._boardHaloGlowGeo) { this._boardHaloGlowGeo.dispose(); this._boardHaloGlowGeo = null; }
+  }
+  _syncBoardHighlight() {
+    this._boardHalos = [];
+    // always strip previous halos first (also when clearing with null/[]) — cards stay in place otherwise
+    if (this.boardMeshes) {
+      for (const m of this.boardMeshes) {
+        if (!m || !m.children) continue;
+        for (let k = m.children.length - 1; k >= 0; k--) {
+          const ch = m.children[k];
+          if (ch.name === 'board-halo' || ch.name === 'board-halo-glow') m.remove(ch);
+        }
+      }
+    }
+    const ids = (this._boardHighlight || []).map(Number).filter(Number.isFinite);
+    if (!ids.length || !this.boardMeshes || !this.boardMeshes.length || !this.cards) return;
+    this._ensureBoardHalo();
+    for (let i = 0; i < this.boardMeshes.length; i++) {
+      const m = this.boardMeshes[i];
+      const card = m && m.userData ? Number(m.userData.card) : NaN;
+      if (!Number.isFinite(card) || !ids.includes(card)) continue;
+      // gold frame + glow on the card face (child of the card mesh: follows its position / flip / scale)
+      const halo = new THREE.Mesh(this._boardHaloGeo, this._boardHaloMat);
+      halo.name = 'board-halo'; halo.renderOrder = 13;
+      halo.position.set(0, 0, CARD_T * 0.5 + 0.0012);
+      m.add(halo);
+      this._boardHalos.push(halo);
+      // soft warm pool just under the card so the highlight reads on the teal felt too
+      const glowMat = this._boardGlowMat();
+      if (glowMat) {
+        const glow = new THREE.Mesh(this._boardHaloGlowGeo, glowMat);
+        glow.name = 'board-halo-glow'; glow.renderOrder = 2;
+        glow.position.set(0, 0, -(CARD_T * 0.5 + 0.0015));     // local -z = below the card (on the felt)
+        m.add(glow);
+        this._boardHalos.push(glow);
+      }
+    }
+  }
+  _boardGlowMat() {
+    if (!this._boardGlow) {
+      const tex = makeTex(cardHighlightGlowTexture()); tex.anisotropy = 4;
+      this._boardGlow = new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, toneMapped: false });
+      this._boardGlow.name = 'board-halo-glow';
+    }
+    return this._boardGlow;
+  }
+  /** W3: mark the winning board cards (subset of the board card ids). null/[] clears the highlight. */
+  highlightBoard(cards) {
+    const ids = Array.isArray(cards) ? cards.map(Number).filter(Number.isFinite) : [];
+    this._boardHighlight = ids;
+    this._syncBoardHighlight();
   }
 
   async dealBoard(boardCards) {
@@ -1356,6 +1457,7 @@ export class PKRWorld {
     await Promise.all(jobs);
     if (this._stale(token)) { if (useCam) this._restoreView(); return; }   // clearHand ran: the board stays empty, camera/labels restored
     this.board = boardCards.slice();
+    this._syncBoardHighlight();
     if (useCam) {
       await this.tw.wait(260);
       if (this._stale(token)) { this._restoreView(); return; }
@@ -1940,6 +2042,11 @@ export class PKRWorld {
       this.table.update(simDt);
       for (let i = 0; i < this.avatars.length; i++) { const av = this.avatars[i]; if (av) av.update(simDt, dtReal); }
       if (this._dealerAvatar) this._dealerAvatar.update(simDt, dtReal);
+      if (this._boardHalos.length && this._boardHaloMat) {
+        this._haloT += dtReal;
+        this._boardHaloMat.opacity = 0.80 + 0.10 * Math.sin(this._haloT * 3.2);
+        if (this._boardGlow) this._boardGlow.opacity = 0.58 + 0.12 * Math.sin(this._haloT * 3.2);
+      }
       if (this.dynamic && !this._eventCam && this._handActive && !this._heroTurn) {
         this.dynTimer -= dtReal;
         if (this.dynTimer <= 0) { this._nextDynShot(); this.dynTimer = 4.2 + Math.random() * 3.8; }
@@ -1978,7 +2085,7 @@ export class PKRWorld {
       fourColor: this.fourColor, pot: this.potAmount, potVisible: !!(this.potStack && this.potStack.parent), preset: this.preset || null, win: this.winInfo || null,
       dealer: !!this.dealerOn, dealerReady: !!this._dealerAvatar, post: this.postStatus, postActive: this._postActive(), eventCam: !!this._eventCam,
       activeSeat: this.activeSeat, heroTurn: !!this._heroTurn, lastDynShot: this.lastDynShot || null, handToken: this._handToken || 0,
-      reserves: this.reserves ? this.reserves.map((r) => (r ? +r.amount.toFixed(2) : 0)) : [], boardN: this.board ? this.board.length : 0, holeN: this.holeCards ? this.holeCards.map((h) => (h ? h.length : 0)) : [], labelsHidden: !!this._labelsHidden, dynPlate: this._dynPlateSeat != null ? this._dynPlateSeat : -1,
+      reserves: this.reserves ? this.reserves.map((r) => (r ? +r.amount.toFixed(2) : 0)) : [], boardN: this.board ? this.board.length : 0, boardHi: this._boardHalos ? this._boardHalos.length : 0, holeN: this.holeCards ? this.holeCards.map((h) => (h ? h.length : 0)) : [], labelsHidden: !!this._labelsHidden, dynPlate: this._dynPlateSeat != null ? this._dynPlateSeat : -1,
       gesture: this.avatars && this.avatars[this.activeSeat] && this.avatars[this.activeSeat].gestureName ? this.avatars[this.activeSeat].gestureName : null,
       standing: !!(this.mode === 'wardrobe' && this.wardrobe && this.wardrobe.avatar && this.wardrobe.avatar.standing), stand: this.mode === 'wardrobe' && this.wardrobe && this.wardrobe.avatar && this.wardrobe.avatar.standInfo ? this.wardrobe.avatar.standInfo : null,
       avatar: this._avatarAssetsReady ? 'seat-v2' : 'loading', avatarError: this._avatarError || null, hair: this._hairState ? `${this._hairState.mode}${this._hairState.focus !== -1 ? ':' + this._hairState.focus : ''}` : null, camera: { tx: +this.camState.tx.toFixed(3), ty: +this.camState.ty.toFixed(3), tz: +this.camState.tz.toFixed(3), yaw: +this.camState.yaw.toFixed(3), pitch: +this.camState.pitch.toFixed(3), dist: +this.camState.dist.toFixed(3), fov: +this.camState.fov.toFixed(1) }, camGoal: this.camGoal ? { tx: +this.camGoal.tx.toFixed(3), ty: +this.camGoal.ty.toFixed(3), tz: +this.camGoal.tz.toFixed(3), yaw: +this.camGoal.yaw.toFixed(3), pitch: +this.camGoal.pitch.toFixed(3), dist: +this.camGoal.dist.toFixed(3), fov: +this.camGoal.fov.toFixed(1) } : null,

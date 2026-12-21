@@ -1139,3 +1139,34 @@ export function fabricNoiseTexture(base, seed = 1) {
 }
 
 export function skyTexture() { return null; }
+
+/** W3: gold border + soft glow overlay for a winning board card (transparent centre; sits on the card face).
+ *  Drawn for the card at 84%/85% of a 1.20 x 1.18 halo plane (geometry created in world.js). */
+export function cardHighlightTexture() {
+  const W = 256, H = 352; const { c, ctx } = mkCanvas(W, H);
+  ctx.clearRect(0, 0, W, H);
+  const x = 21, y = 27, w = 214, h = 298, r = 16;      // card perimeter inside the 1.20 x 1.18 halo plane
+  // warm golden wash over the card face (reads at hero distance; pip/rank contrast stays good)
+  ctx.fillStyle = 'rgba(255,214,120,0.22)'; rr(ctx, x, y, w, h, r); ctx.fill();
+  rr(ctx, x, y, w, h, r); ctx.strokeStyle = 'rgba(255,214,120,0.85)'; ctx.lineWidth = 3.5; ctx.stroke();
+  // bright gold ring just outside the card edge on the felt: strong contrast on the teal cloth + soft glow
+  ctx.save();
+  ctx.shadowColor = 'rgba(255,196,84,0.95)'; ctx.shadowBlur = 14;
+  rr(ctx, 10, 15, 236, 322, 22);
+  ctx.strokeStyle = 'rgba(255,214,112,0.96)'; ctx.lineWidth = 9; ctx.stroke();
+  ctx.stroke();
+  ctx.restore();
+  rr(ctx, 10, 15, 236, 322, 22); ctx.strokeStyle = '#ffcf5a'; ctx.lineWidth = 5.5; ctx.stroke();
+  rr(ctx, 12, 17, 232, 318, 20); ctx.strokeStyle = 'rgba(255,248,214,0.9)'; ctx.lineWidth = 1.8; ctx.stroke();
+  return c;
+}
+
+/** W3: gold glow plate behind a highlighted board card (soft warm pool on the felt under the card). */
+export function cardHighlightGlowTexture() {
+  const W = 256, H = 352; const { c, ctx } = mkCanvas(W, H);
+  ctx.clearRect(0, 0, W, H);
+  const g = ctx.createRadialGradient(W / 2, H / 2, 30, W / 2, H / 2, W * 0.62);
+  g.addColorStop(0, 'rgba(255,212,116,0.34)'); g.addColorStop(0.6, 'rgba(255,192,80,0.16)'); g.addColorStop(1, 'rgba(255,192,80,0)');
+  ctx.fillStyle = g; rr(ctx, 4, 4, W - 8, H - 8, 36); ctx.fill();
+  return c;
+}

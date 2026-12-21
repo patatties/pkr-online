@@ -36,7 +36,7 @@ const SFX_NAMES = [
   'click', 'hover', 'deal', 'flip', 'chip', 'chips_push', 'chips_win', 'fold', 'check', 'knock', 'clap',
   'call', 'raise', 'turn', 'win', 'lose', 'emote', 'join', 'leave', 'buy', 'error', 'levelup',
 ];
-const AMBIENT_ROOMS = ['apartment', 'lounge', 'casino'];
+const AMBIENT_ROOMS = ['apartment', 'lounge', 'casino', 'tournament'];
 
 // ------------------------------------------------------------------ voices (design.md §14.3)
 const VOICE_BASE = 'assets/voices';
@@ -110,6 +110,11 @@ const BEDS = {
   lounge: [
     { type: 'bandpass', freq: 380, q: 0.45, gain: 0.064, lfoRate: 0.05, lfoDepth: 0.35 },
     { type: 'lowpass', freq: 1400, q: 0.3, gain: 0.018, lfoRate: 0.09, lfoDepth: 0.4 },
+  ],
+  // tournament ballroom: calmer, wider room tone than the lounge — a soft airy bed with fewer murmur swells
+  tournament: [
+    { type: 'lowpass', freq: 480, q: 0.4, gain: 0.052, lfoRate: 0.045, lfoDepth: 0.30 },
+    { type: 'bandpass', freq: 900, q: 0.55, gain: 0.011, lfoRate: 0.08, lfoDepth: 0.40 },
   ],
   casino: [
     { type: 'lowpass', freq: 850, q: 0.4, gain: 0.076, lfoRate: 0.09, lfoDepth: 0.3 },
@@ -1551,6 +1556,16 @@ export class PKRAudio {
         const f = 2000 + this._rand() * 500;
         this._tone(t, { type: 'sine', f, dur: 0.55, gain: 0.028, attack: 0.002, dest });
         this._tone(t, { type: 'sine', f: f * 1.36, dur: 0.4, gain: 0.017, attack: 0.002, dest });
+      });
+    } else if (a.room === 'tournament') {
+      // tournament ballroom: spacious, hushed — slower murmur swells, rare distant chip clinks, no slots/bells
+      every('murmur', 7.0, 13.0, (t) => {
+        this._swell(t, { freq: 420 + this._rand() * 140, q: 0.75, dur: 3.0 + this._rand() * 1.1, gain: 0.022 + this._rand() * 0.010, dest });
+      });
+      every('clink', 14.0, 26.0, (t) => {
+        const f = 2200 + this._rand() * 500;
+        this._tone(t, { type: 'sine', f, dur: 0.5, gain: 0.020, attack: 0.003, dest });
+        this._tone(t, { type: 'sine', f: f * 1.36, dur: 0.36, gain: 0.012, attack: 0.003, dest });
       });
     } else {
       // casino: distant slots, chip clinks, crowd wash, far bell

@@ -124,7 +124,7 @@ if (mode === 'headmeasure') {
   await window.pkrAPI.quit();
 }
 
-const world = mode === 'lineup' || mode === 'headprobe' || mode === 'headmeasure' ? null : new PKRWorld(canvas, stubAudio);
+const world = mode === 'lineup' || mode === 'headprobe' || mode === 'headmeasure' || mode === 'audiochk' ? null : new PKRWorld(canvas, stubAudio);
 if (world) window.__world = world;
 const info = await window.pkrAPI.info();
 function geomStats(obj) {
@@ -236,6 +236,91 @@ if (mode === 'shots') {
   await setCam(null); await shot('chips-10-hero');
   await setCam({ tx: 0.2, ty: 0.82, tz: 0.15, yaw: 0.25, pitch: 1.02, dist: 3.6, fov: 42 }); await shot('chips-10-top');
   await setCam({ tx: 0.4, ty: 0.82, tz: 0.35, yaw: 0.8, pitch: 0.38, dist: 2.5, fov: 40 }); await shot('chips-10-close');
+} else if (mode === 'w3w4') {
+  // W3 board highlight + W4 seatScreen projection markers on 6 / 9 / 10 seats (+ resize & DPR)
+  const nList = seatsArg ? [seatsArg] : [6, 9, 10];
+  report.w3 = {}; report.w4 = {};
+  const markers = document.createElement('div');
+  markers.id = 'probe-markers';
+  markers.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:99;';
+  document.body.appendChild(markers);
+  const drawMarkers = (n) => {
+    markers.innerHTML = '';
+    const pts = [];
+    for (let i = 0; i < n; i++) {
+      const p = world.seatScreen(i);
+      pts.push(p ? { i, x: Math.round(p.x), y: Math.round(p.y) } : { i, x: null, y: null });
+      if (!p) continue;
+      const d = document.createElement('div');
+      d.textContent = 'S' + i;
+      d.style.cssText = `position:absolute;left:${p.x}px;top:${p.y}px;transform:translate(-50%,-100%) translateY(-2px);padding:2px 6px;border-radius:6px;background:rgba(255,196,60,0.95);color:#241a00;font:700 12px Arial;white-space:nowrap;box-shadow:0 0 6px rgba(0,0,0,0.6)`;
+      markers.appendChild(d);
+      const ring = document.createElement('div');
+      ring.style.cssText = `position:absolute;left:${p.x}px;top:${p.y}px;width:6px;height:6px;margin:-3px 0 0 -3px;border-radius:50%;background:#ff3b30;box-shadow:0 0 4px #000`;
+      markers.appendChild(ring);
+    }
+    return pts;
+  };
+  for (const n of nList) {
+    await stage('tournament', n, { seed: 5, real: true, boardCount: 5, pot: 123456, bets: [[1, 5000], [3, 5000]], board: board });
+    await sleep(350);
+    const b = world.board.slice();
+    const winIds = n === 6 ? [b[0], b[1], b[2], b[4]] : b.slice(0, 5);
+    world.highlightBoard(winIds);
+    await sleep(450);
+    const hi = world.getDebugInfo().boardHi;
+    await setCam(null); await sleep(250);
+    const pts = drawMarkers(n);
+    await sleep(150);
+    await shot(`w3w4-${n}-highlight-hero`);
+    await setCam({ tx: 0, ty: 0.82, tz: -0.28, yaw: 0, pitch: 1.05, dist: 2.0, fov: 40 });
+    await shot(`w3w4-${n}-highlight-board`);
+    world.highlightBoard(null);
+    await sleep(350);
+    const off = world.getDebugInfo().boardHi;
+    await shot(`w3w4-${n}-off`);
+    markers.innerHTML = '';
+    await setCam(null);
+    report.w3[n] = { board: b, winIds, halosOn: hi, halosOff: off };
+    report.w4[n] = { pts };
+    // resize + high-DPI check on the 10-seat table only
+    if (n === 10) {
+      const rect0 = world.canvas.getBoundingClientRect();
+      await window.pkrAPI.win('setMode', { mode: 'windowed', width: 1024, height: 700 });
+      await sleep(700);
+      window.dispatchEvent(new Event('resize'));
+      world.resize(); await sleep(350);
+      const ptsResized = drawMarkers(n);
+      const rect1 = world.canvas.getBoundingClientRect();
+      await sleep(150);
+      await shot(`w3w4-${n}-markers-1024`);
+      world.renderer.setPixelRatio(1.5); world.resize(); await sleep(350);
+      const ptsDpr = drawMarkers(n);
+      await sleep(250);
+      await shot(`w3w4-${n}-markers-dpr15`);
+      world.renderer.setPixelRatio(1); world.resize();
+      await window.pkrAPI.win('setMode', { mode: 'windowed', width: 1280, height: 800 });
+      await sleep(700);
+      window.dispatchEvent(new Event('resize'));
+      world.resize(); await sleep(300);
+      report.w4.resize = { rect0: { w: rect0.width, h: rect0.height }, rect1: { w: rect1.width, h: rect1.height }, ptsResized, ptsDpr };
+    }
+    await sleep(200);
+  }
+  markers.remove();
+  log('W3W4 ' + JSON.stringify({ w3: report.w3, w4: report.w4 }));
+} else if (mode === 'audiochk') {
+  // ambience check: startAmbient('tournament') must use its own bed (not fall back to lounge)
+  const { PKRAudio } = await import('../../audio/audio.js');
+  const au = new PKRAudio({ muted: true });
+  await au.unlock();
+  const okT = au.startAmbient('tournament');
+  const roomT = au._ambient && au._ambient.room;
+  const okL = au.startAmbient('lounge');
+  const roomL = au._ambient && au._ambient.room;
+  report.audio = { okT, roomT, okL, roomL, errors: (au.errors || []).slice(-4), lastError: au.lastError || null };
+  log('AUDIOCHK ' + JSON.stringify(report.audio));
+  au.stopAmbient(0);
 } else if (mode === 'mttlabels') {
   // W1/W2 (G7): MTT chip formatter hook + readable 6-digit pot label on the felt
   const fmt = (v) => Math.round(Number(v) || 0).toLocaleString('en-US');
