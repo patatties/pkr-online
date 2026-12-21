@@ -63,6 +63,9 @@ const ROOM_STYLE = {
   apartment: { rail: '#503423', railTop: '#61412c', wood: '#6b4527', woodD: '#4b2f1a', woodL: '#8b5e37', cushion: '#5b3c28', chairWood: '#6d4728', chairSeat: '#5c3d29', chairD: '#3a2518', pip: '#c9a46a' },
   lounge: { rail: '#1f2c38', railTop: '#283a4c', wood: '#1a232d', woodD: '#10171e', woodL: '#2b3c4e', cushion: '#2c3e50', chairWood: '#22303d', chairSeat: '#33485c', chairD: '#1b2938', pip: '#c9a24a' },
   casino: { rail: '#3d181b', railTop: '#4f2025', wood: '#3a1e16', woodD: '#24110c', woodL: '#5c2e1f', cushion: '#521c22', chairWood: '#44241a', chairSeat: '#611f26', chairD: '#34121a', pip: '#d6a94a' },
+  // G21 tournament style: light cream padded rail, pale wood, sand/beige chairs, white piping (palette only;
+  // every dimension still comes from the canonical TABLE spec so collision/IK are unchanged)
+  tournament: { rail: '#d9c8a6', railTop: '#efe2c6', wood: '#c39a66', woodD: '#8f6a42', woodL: '#d6b283', cushion: '#e0cfab', chairWood: '#b78b55', chairSeat: '#dcc9a3', chairD: '#bfa77f', pip: '#e9e4d6' },
 };
 
 // ---------------------------------------------------------------- seats -----
@@ -954,12 +957,14 @@ export class Table3D {
   _buildPotLabel() {
     const c = document.createElement('canvas'); c.width = 360; c.height = 100;
     const tex = makeTex(c); tex.anisotropy = 8;
-    const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, toneMapped: false });
+    // depthTest:false + high renderOrder → the pot plaque is always readable, even with a tall chip cluster / logo
+    // in front of it (W2); the mesh position/geometry still matches TABLE.potLabelZ / potLabelW (layout untouched)
+    const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, depthTest: false, toneMapped: false });
     const w = TABLE.potLabelW, h = w * (c.height / c.width);
     const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
     mesh.rotation.x = -Math.PI / 2;
     mesh.position.set(TABLE.pot.x, TABLE.feltY + 0.0045, TABLE.potLabelZ);
-    mesh.visible = false; mesh.renderOrder = 11;
+    mesh.visible = false; mesh.renderOrder = 15;
     mesh.name = 'pot-label';
     this.ui.add(mesh);
     this.potLabel = { sprite: mesh, tex, canvas: c, ctx: c.getContext('2d'), mat, worldW: w, worldH: h };

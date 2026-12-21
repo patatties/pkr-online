@@ -2,7 +2,7 @@
 // draped curtains, books, sconces, pendants. Geometry is written into a shared Builder (merged per material).
 import * as THREE from '../../../vendor/three/three.module.js';
 import {
-  roundedRect, bevelBox, lathe, tube, ellipsePoints, ellipseTube, TAU,
+  roundedRect, bevelBox, lathe, tube, ellipsePoints, ellipseTube, ellipseBand, TAU,
 } from './kit.js';
 import { artCanvas } from './tex.js';
 
@@ -474,4 +474,159 @@ export function addFruitBowl(b, M, o) {
     b.add(new THREE.SphereGeometry(0.048 * s, 14, 12), mat, { x: x + fx * s, y: y + (0.085 + (Math.abs(fx) + Math.abs(fz) < 0.04 ? 0.03 : 0)) * s, z: z + fz * s, sy: 0.92 });
   }
 }
+// --------------------------------------------------- background table + figures -----
+// Low-poly seated/standing background figure (static, merged). Local frame: faces +z (towards the table),
+// origin on the floor under the chair / feet. F = { cloth[], skin[], hair[], pants, shoe }
+export function addBgFigure(b, F, o = {}) {
+  const s = o.s ?? 1, x0 = o.x || 0, z0 = o.z || 0, ry = o.ry || 0, y0 = o.y || 0;
+  const cs = Math.cos(ry), sn = Math.sin(ry);
+  const A = (geo, mat, lx, ly, lz, rx = 0, rz = 0, extra = {}) => b.add(geo, mat, {
+    x: x0 + (lx * cs + lz * sn) * s, y: y0 + ly * s, z: z0 + (-lx * sn + lz * cs) * s,
+    ry: ry + (extra.ry || 0), rx, rz,
+    sx: (extra.sx ?? 1) * s, sy: (extra.sy ?? 1) * s, sz: (extra.sz ?? 1) * s, cast: false, recv: false,
+  });
+  const P = (lx, ly, lz) => ({ x: x0 + (lx * cs + lz * sn) * s, y: y0 + ly * s, z: z0 + (-lx * sn + lz * cs) * s });
+  const cloth = o.cloth, skin = o.skin, hair = o.hair, pants = o.pants || F.pants, shoe = o.shoe || F.shoe || pants;
+  const lean = o.lean ?? 0.12;
+  const standing = o.pose === 'stand';
+  const base = standing ? 0.86 : 0.0;           // vertical shift of the upper body
+  const RAW = (geo, mat) => b.add(geo, mat, { cast: false, recv: false });
+  if (standing) {
+    for (const sx of [-1, 1]) {
+      const hip = P(sx * 0.095, 0.90, 0), knee = P(sx * 0.105, 0.48, 0.03), foot = P(sx * 0.11, 0.06, 0.02);
+      RAW(tube([new THREE.Vector3(hip.x, hip.y, hip.z), new THREE.Vector3(knee.x, knee.y, knee.z), new THREE.Vector3(foot.x, foot.y, foot.z)], 0.082 * s, 8, { tubular: 8 }), pants);
+      A(bevelBox(0.11, 0.07, 0.27, 0.03, 0.02, 2, 2), shoe, sx * 0.11, 0.035, 0.06, 0, 0, { ry: 0 });
+    }
+  } else {
+    // lap / thighs (mostly under the table) + tucked shins
+    A(bevelBox(0.34, 0.12, 0.34, 0.09, 0.03, 3, 2), pants, 0, 0.575, 0.13, 0.08);
+    for (const sx of [-1, 1]) {
+      const a = P(sx * 0.105, 0.56, 0.30), c = P(sx * 0.11, 0.10, 0.34);
+      RAW(tube([new THREE.Vector3(a.x, a.y, a.z), new THREE.Vector3(c.x, c.y, c.z)], 0.075 * s, 7, { tubular: 4 }), pants);
+    }
+  }
+  // torso (leaning slightly forward), shoulders, neck, head
+  const ty = 0.80 + base, leanZ = standing ? 0.0 : 0.02;
+  A(new THREE.CapsuleGeometry(0.162, 0.18, 4, 12), cloth, 0, ty, leanZ, lean, 0, { sx: 1.06, sz: 0.72 });
+  A(new THREE.SphereGeometry(1, 14, 10), cloth, 0, 1.02 + base, 0.045 + (standing ? 0 : 0.03), lean, 0, { sx: 0.215, sy: 0.085, sz: 0.125 });
+  A(new THREE.CylinderGeometry(0.050, 0.056, 0.10, 10), skin, 0, 1.09 + base, 0.065 + (standing ? 0 : 0.035), lean, 0);
+  const hy = 1.215 + base, hz = 0.10 + (standing ? 0 : 0.06);
+  A(new THREE.SphereGeometry(1, 16, 12), skin, 0, hy, hz, 0, 0, { sx: 0.100, sy: 0.122, sz: 0.105 });
+  for (const sx of [-1, 1]) A(new THREE.SphereGeometry(1, 8, 6), skin, sx * 0.10, hy - 0.005, hz - 0.01, 0, 0, { sx: 0.02, sy: 0.032, sz: 0.022 });
+  // hair (cap of hair + optional long hair / bun)
+  A(new THREE.SphereGeometry(1, 14, 10), hair, 0, hy + 0.035, hz - 0.018, 0, 0, { sx: 0.106, sy: 0.096, sz: 0.112 });
+  if (o.longHair) A(new THREE.SphereGeometry(1, 12, 10), hair, 0, hy - 0.09, hz - 0.055, 0, 0, { sx: 0.112, sy: 0.155, sz: 0.082 });
+  if (o.bun) A(new THREE.SphereGeometry(1, 10, 8), hair, 0, hy + 0.135, hz - 0.035, 0, 0, { sx: 0.058, sy: 0.052, sz: 0.058 });
+  // hat (cap with brim / beanie)
+  if (o.hat === 'cap') {
+    A(new THREE.SphereGeometry(1, 14, 10, 0, TAU, 0, Math.PI * 0.55), o.hatMat, 0, hy + 0.062, hz - 0.01, 0.06, 0, { sx: 0.112, sy: 0.078, sz: 0.115 });
+    A(bevelBox(0.17, 0.014, 0.115, 0.05, 0.006, 2, 2), o.hatMat, 0, hy + 0.045, hz + 0.135, -0.10);
+  } else if (o.hat === 'beanie') {
+    A(new THREE.SphereGeometry(1, 14, 10, 0, TAU, 0, Math.PI * 0.60), o.hatMat, 0, hy + 0.055, hz - 0.015, 0, 0, { sx: 0.115, sy: 0.108, sz: 0.118 });
+  }
+  // arms: seated players rest their forearms on the rail; standing figures keep them relaxed at the sides
+  for (const sx of [-1, 1]) {
+    const sh = P(sx * 0.205, 1.005 + base, 0.045 + (standing ? 0 : 0.025));
+    let el, hd, hdL;
+    if (standing) {
+      el = P(sx * 0.27, 0.78, 0.02); hd = P(sx * 0.27, 0.56, 0.06); hdL = [sx * 0.27, 0.56, 0.06];
+    } else {
+      const reach = o.reach ?? 0.48, ry2 = o.railY ?? 0.845;
+      el = P(sx * 0.275, ry2 - 0.07, 0.22 + reach * 0.22);
+      hd = P(sx * 0.185, ry2, reach - 0.015); hdL = [sx * 0.185, ry2 + 0.004, reach - 0.02];
+    }
+    RAW(tube([new THREE.Vector3(sh.x, sh.y, sh.z), new THREE.Vector3(el.x, el.y, el.z)], 0.058 * s, 8, { tubular: 4 }), cloth);
+    RAW(tube([new THREE.Vector3(el.x, el.y, el.z), new THREE.Vector3(hd.x, hd.y, hd.z)], 0.044 * s, 8, { tubular: 4 }), skin);
+    A(new THREE.SphereGeometry(1, 10, 8), skin, hdL[0], hdL[1], hdL[2], 0, 0, { sx: 0.048, sy: 0.032, sz: 0.06 });
+  }
+}
+
+// Static low-poly background poker table with chairs, figures, chips and cards — merged per material with
+// cast:false (far background; no shadow cost). mats: { rail, railTop, wood, woodD, felt, pip, card,
+// chairSeat, chairD, stitch, brass, dark, chipA..chipD, skinA, skinB, hairA..hairC, cloth1..cloth5, pants, hatA, hatB }
+export function addBackgroundTable(b, mats, o = {}) {
+  const ox = o.x || 0, oz = o.z || 0, ry = o.ry || 0, s = o.s ?? 0.86;
+  const s0 = o.seed || 1;
+  let sd = (s0 * 2654435761) >>> 0; const rnd = () => { sd = (sd * 1664525 + 1013904223) >>> 0; return sd / 4294967296; };
+  const cs = Math.cos(ry), sn = Math.sin(ry);
+  const T = (lx, ly, lz) => ({ x: ox + (lx * cs + lz * sn) * s, y: ly * s, z: oz + (-lx * sn + lz * cs) * s });
+  const A = (geo, mat, lx, ly, lz, extra = {}) => {
+    if (geo.translate) geo = geo.clone();
+    if (extra.preRx || extra.preRy) {
+      if (extra.preRx) geo.rotateX(extra.preRx);
+      if (extra.preRy) geo.rotateY(extra.preRy);
+    }
+    return b.add(geo, mat, {
+      x: ox + (lx * cs + lz * sn) * s, y: ly * s, z: oz + (-lx * sn + lz * cs) * s,
+      ry: ry + (extra.ry || 0), rx: extra.rx || 0, rz: extra.rz || 0,
+      sx: (extra.sx ?? 1) * s, sy: (extra.sy ?? 1) * s, sz: (extra.sz ?? 1) * s, cast: false, recv: false,
+    });
+  };
+  const aFelt = 1.24, bFelt = 0.62, aRail = 1.40, bRail = 0.76;
+  const feltY = 0.76;
+  // felt + padded rail + piping + wood trim + pedestal (all slightly simplified vs. the hero table)
+  { const g = new THREE.CircleGeometry(1, 48); g.rotateX(-Math.PI / 2); A(g, mats.felt, 0, feltY, 0, { sx: aFelt, sz: bFelt }); }
+  A(ellipseBand(aRail, bRail, aFelt + 0.005, bFelt + 0.005, 0.05, 0.012, 2, 44), mats.rail, 0, 0.762, 0, { sx: 1, sy: 1, sz: 1 });
+  A(ellipseBand(aRail - 0.035, bRail - 0.035, aFelt + 0.040, bFelt + 0.040, 0.016, 0.014, 2, 44), mats.railTop, 0, 0.800, 0);
+  A(ellipseTube(aRail - 0.088, bRail - 0.088, 0.818, 0.006, 44, 5), mats.pip, 0, 0, 0);
+  A(ellipseBand(aRail - 0.02, bRail - 0.02, aRail - 0.085, bRail - 0.085, 0.042, 0.006, 2, 44), mats.woodD, 0, 0.700, 0);
+  A(lathe([[0.60, 0], [0.55, 0.03], [0.20, 0.13], [0.15, 0.56], [0.27, 0.70], [0.0, 0.72]], 22), mats.wood, 0, 0, 0, { sx: 1.25, sz: 0.82 });
+  // community cards + pot + button
+  const cardGeo = new THREE.BoxGeometry(0.064, 0.002, 0.090);
+  for (let k = 0; k < 5; k++) A(cardGeo, mats.card, (k - 2) * 0.105, feltY + 0.003, -0.20, { ry: (k - 2) * 0.03 });
+  { const g = new THREE.CylinderGeometry(0.046, 0.046, 0.008, 14); A(g, mats.card, 0.34, feltY + 0.004, -0.30); }
+  for (let k = 0; k < 3; k++) {
+    const dx = [0, 0.10, -0.09][k], dz = [0, 0.05, 0.06][k];
+    const cm = [mats.chipA, mats.chipB, mats.chipC][k];
+    for (let j = 0; j < 4 + k; j++) A(new THREE.CylinderGeometry(0.036, 0.036, 0.0125, 12), cm, dx + (rnd() - 0.5) * 0.004, feltY + 0.012 + j * 0.0128, dz + (rnd() - 0.5) * 0.004);
+  }
+  // seats (5 per table by default), chairs, figures, stacks & hole cards
+  const seats = o.seats || [0, 1.22, 2.30, -2.30, -1.22];
+  const cloths = o.cloths || [mats.cloth1, mats.cloth2, mats.cloth3, mats.cloth4, mats.cloth5];
+  const skins = [mats.skinA, mats.skinB], hairs = [mats.hairA, mats.hairB, mats.hairC];
+  const chairMats = { wood: mats.wood, leather: mats.chairSeat, leatherD: mats.chairD, stitch: mats.stitch, brass: mats.brass, dark: mats.dark };
+  const ea = 1.66, eb = 1.00;
+  seats.forEach((th, i) => {
+    const lx = ea * Math.sin(th), lz = eb * Math.cos(th);
+    const dx = -lx, dz = -lz, dl = Math.hypot(dx, dz) || 1, fx = dx / dl, fz = dz / dl;
+    const fry = Math.atan2(fx, fz);
+    const wx = T(lx, 0, lz).x, wz = T(lx, 0, lz).z;
+    // chair (sand club chair, 0.82 scale so 10 background chairs stay light)
+    addClubChair(b, chairMats, { x: wx, z: wz, ry: ry + fry, scale: 0.82 * s });
+    // distance from the seat anchor to the table rail along the facing ray (ray-ellipse)
+    const Aq = (fx / aRail) ** 2 + (fz / bRail) ** 2, Bq = 2 * ((lx * fx) / (aRail * aRail) + (lz * fz) / (bRail * bRail));
+    const Cq = (lx / aRail) ** 2 + (lz / bRail) ** 2 - 1, disc = Math.max(0, Bq * Bq - 4 * Aq * Cq);
+    const reach = Math.max(0.30, (-Bq - Math.sqrt(disc)) / (2 * Aq));
+    const cloth = cloths[i % cloths.length], skin = skins[(i + s0) % skins.length], hair = hairs[(i + s0 * 2) % hairs.length];
+    const hatPick = ((i + s0) % 5 === 1) ? 'cap' : ((i + s0) % 7 === 4) ? 'beanie' : null;
+    const figS = 0.86 * s * 1.02;
+    const railY = (0.822 * s + 0.030) / figS;          // hand rest height on the (scaled) background rail
+    addBgFigure(b, {}, {
+      x: wx, z: wz, ry: ry + fry, s: figS,
+      cloth, skin, hair, pants: mats.pants,
+      pose: 'sit', lean: 0.10 + (i % 3) * 0.025, reach, railY,
+      longHair: !hatPick && (i % 3 === 0), bun: !hatPick && (i % 4 === 2),
+      hat: hatPick, hatMat: hatPick ? (hatPick === 'cap' ? mats.hatA : mats.hatB) : null,
+    });
+    // hole cards + two small chip stacks in front of each figure (on the felt)
+    const cxp = lx + fx * (reach + 0.02), czp = lz + fz * (reach + 0.02);
+    const px = Math.max(-aFelt + 0.18, Math.min(aFelt - 0.18, cxp - fx * 0.30)), pz = Math.max(-bFelt + 0.16, Math.min(bFelt - 0.16, czp - fz * 0.30));
+    A(cardGeo, mats.card, px - 0.035, feltY + 0.003, pz, { ry: fry + 0.12 });
+    A(cardGeo, mats.card, px + 0.035, feltY + 0.003, pz + 0.004, { ry: fry - 0.10 });
+    const chipMat = [mats.chipA, mats.chipB, mats.chipC, mats.chipD][(i + s0) % 4];
+    for (let k = 0; k < 2; k++) {
+      const n = 2 + ((i + k * 2 + s0) % 4);
+      const cx2 = px + (k ? 0.075 : -0.07) + fx * 0.07, cz2 = pz + (k ? -0.02 : 0.03) + fz * 0.07;
+      for (let j = 0; j < n; j++) A(new THREE.CylinderGeometry(0.034, 0.034, 0.012, 12), k ? mats.chipD : chipMat, Math.max(-aFelt + 0.10, Math.min(aFelt - 0.10, cx2)), feltY + 0.011 + j * 0.0125, Math.max(-bFelt + 0.10, Math.min(bFelt - 0.10, cz2)));
+    }
+  });
+  // one standing host near the far corner (optional)
+  if (o.host) {
+    const hl = T(o.host.x ?? -0.6, 0, o.host.z ?? 1.35);
+    addBgFigure(b, {}, {
+      x: hl.x, z: hl.z, ry: ry + (o.host.ry ?? 2.6), s: 0.90 * s, cloth: mats.cloth3, skin: mats.skinB, hair: mats.hairB, pants: mats.dark, pose: 'stand',
+    });
+  }
+}
+
 export { artCanvas, ellipseTube, ellipsePoints };

@@ -63,13 +63,66 @@ function speck(ctx, w, h, n, seed, light = 0.5, a = 0.08, max = 2.4) {
 }
 
 // ------------------------------------------------------------------ carpet ----
-// Tileable woven wool carpet per room (lounge: teal-navy art-deco fans / casino: wine + gold rosettes)
+// Tileable woven wool carpet per room (lounge: teal-navy art-deco fans / casino: wine + gold rosettes /
+// tournament: bright royal-blue ballroom carpet with pale-blue geometric medallions & fine ivory lattice)
 export function carpetCanvas(kind) {
   return cached('carpet|' + kind, () => {
     const S = 1024;
     const { c, ctx } = mkCanvas(S, S);
     const TAU = Math.PI * 2;
-    if (kind === 'casino') {
+    if (kind === 'tournament') {
+      let g = ctx.createLinearGradient(0, 0, S, S);
+      g.addColorStop(0, '#245aa6'); g.addColorStop(0.5, '#1d4c92'); g.addColorStop(1, '#173f7e');
+      ctx.fillStyle = g; ctx.fillRect(0, 0, S, S);
+      // 2x2 large woven medallions: layered lozenges + 12-petal rosette + connecting diamonds
+      const cell = S / 2;
+      for (let gy = 0; gy < 2; gy++) for (let gx = 0; gx < 2; gx++) {
+        const cx = gx * cell + cell / 2, cy = gy * cell + cell / 2;
+        // soft outer halo square (woven tone-on-tone)
+        ctx.fillStyle = 'rgba(74,132,205,0.30)';
+        ctx.save(); ctx.translate(cx, cy); ctx.rotate(Math.PI / 4); ctx.fillRect(-132, -132, 264, 264); ctx.restore();
+        // petal ring
+        for (let k = 0; k < 12; k++) {
+          const a = (k / 12) * TAU;
+          const R = 104;
+          ctx.save(); ctx.translate(cx + Math.cos(a) * R, cy + Math.sin(a) * R); ctx.rotate(a);
+          ctx.fillStyle = k % 2 ? 'rgba(140,190,242,0.42)' : 'rgba(58,112,186,0.65)';
+          ctx.beginPath(); ctx.ellipse(0, 0, 34, 13, 0, 0, TAU); ctx.fill();
+          if (k % 2) { ctx.strokeStyle = 'rgba(214,232,250,0.30)'; ctx.lineWidth = 2; ctx.stroke(); }
+          ctx.restore();
+        }
+        // inner lozenge
+        ctx.strokeStyle = 'rgba(168,206,246,0.55)'; ctx.lineWidth = 5;
+        ctx.beginPath(); ctx.moveTo(cx, cy - 74); ctx.lineTo(cx + 74, cy); ctx.lineTo(cx, cy + 74); ctx.lineTo(cx - 74, cy); ctx.closePath(); ctx.stroke();
+        ctx.fillStyle = 'rgba(30,72,138,0.85)';
+        ctx.beginPath(); ctx.moveTo(cx, cy - 56); ctx.lineTo(cx + 56, cy); ctx.lineTo(cx, cy + 56); ctx.lineTo(cx - 56, cy); ctx.closePath(); ctx.fill();
+        // small club-suit trefoil at the centre (three dots + stem) in pale blue
+        ctx.fillStyle = 'rgba(176,212,248,0.78)';
+        for (const [dx, dy, r] of [[0, -14, 15], [-15, 6, 13], [15, 6, 13]]) { ctx.beginPath(); ctx.arc(cx + dx, cy + dy, r, 0, TAU); ctx.fill(); }
+        ctx.beginPath(); ctx.moveTo(cx - 6, cy + 6); ctx.lineTo(cx + 6, cy + 6); ctx.lineTo(cx + 13, cy + 34); ctx.lineTo(cx - 13, cy + 34); ctx.closePath(); ctx.fill();
+        // fine gold-ivory accent dots around the rosette
+        for (let k = 0; k < 8; k++) {
+          const a = (k / 8) * TAU + 0.39;
+          ctx.fillStyle = 'rgba(232,226,205,0.35)';
+          ctx.beginPath(); ctx.arc(cx + Math.cos(a) * 158, cy + Math.sin(a) * 158, 6, 0, TAU); ctx.fill();
+        }
+      }
+      // lattice lines + corner diamonds (tileable)
+      ctx.strokeStyle = 'rgba(150,196,244,0.16)'; ctx.lineWidth = 3;
+      for (let i = 0; i <= 2; i++) {
+        ctx.beginPath(); ctx.moveTo(0, i * cell); ctx.lineTo(S, i * cell); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(i * cell, 0); ctx.lineTo(i * cell, S); ctx.stroke();
+      }
+      for (let gy = 0; gy < 3; gy++) for (let gx = 0; gx < 3; gx++) {
+        const cx = gx * cell, cy = gy * cell;
+        ctx.fillStyle = 'rgba(146,192,242,0.55)';
+        ctx.beginPath(); ctx.moveTo(cx, cy - 24); ctx.lineTo(cx + 24, cy); ctx.lineTo(cx, cy + 24); ctx.lineTo(cx - 24, cy); ctx.closePath(); ctx.fill();
+        ctx.fillStyle = '#1b4788';
+        ctx.beginPath(); ctx.moveTo(cx, cy - 11); ctx.lineTo(cx + 11, cy); ctx.lineTo(cx, cy + 11); ctx.lineTo(cx - 11, cy); ctx.closePath(); ctx.fill();
+      }
+      wool(ctx, S, 517, 0.085, 0.075, 2);
+      speck(ctx, S, S, 14000, 19, 0.45, 0.085, 3);
+    } else if (kind === 'casino') {
       let g = ctx.createLinearGradient(0, 0, S, S);
       g.addColorStop(0, '#6a1622'); g.addColorStop(0.5, '#55101a'); g.addColorStop(1, '#460d16');
       ctx.fillStyle = g; ctx.fillRect(0, 0, S, S);
@@ -150,6 +203,74 @@ export function carpetCanvas(kind) {
       wool(ctx, S, 211, 0.09, 0.055, 2);
       speck(ctx, S, S, 14000, 17, 0.35, 0.08, 3);
     }
+    return c;
+  });
+}
+
+// Large woven floor inlay for the tournament hall: pale-blue POKER lockup + oval rings on transparent ground.
+export function floorEmblemCanvas(W = 1024, H = 720) {
+  return cached(`floorEmblem|${W}|${H}`, () => {
+    const { c, ctx } = mkCanvas(W, H);
+    const cx = W / 2, cy = H / 2;
+    ctx.clearRect(0, 0, W, H);
+    // concentric woven rings (the play table hides the middle; the rings frame it on the carpet)
+    const ring = (rx, ry, lw, a) => { ctx.strokeStyle = `rgba(146,196,246,${a})`; ctx.lineWidth = lw; ctx.beginPath(); ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2); ctx.stroke(); };
+    ring(496, 346, 10, 0.62); ring(478, 330, 4, 0.42); ring(404, 272, 3, 0.30);
+    // diamond ornaments around the ring
+    ctx.fillStyle = 'rgba(190,220,250,0.55)';
+    for (let k = 0; k < 16; k++) {
+      const a = (k / 16) * Math.PI * 2; if (Math.abs(Math.cos(a)) > 0.86 && Math.sin(a) < 0) continue;
+      const x = cx + Math.cos(a) * 437, y = cy + Math.sin(a) * 311, s = k % 2 ? 8 : 12;
+      ctx.save(); ctx.translate(x, y); ctx.rotate(a + Math.PI / 4); ctx.fillRect(-s, -s, 2 * s, 2 * s); ctx.restore();
+    }
+    // top lockup: club bubble emblem + big italic POKER wordmark (reads from the hero camera, +z looking -z)
+    const wordH = 92, wordW = wordH * 993 / 168, embR = 58;
+    const total = embR * 2 + 26 + wordW, sx = cx - total / 2, wy = 118;
+    ctx.save();
+    ctx.shadowColor = 'rgba(8,24,52,0.45)'; ctx.shadowBlur = 10; ctx.shadowOffsetY = 4;
+    drawClubEmblem(ctx, sx + embR, wy, embR, { alpha: 0.92, cut: '#1d4b90' });
+    drawPokerWord(ctx, sx + embR * 2 + 26, wy, wordH, { alpha: 0.86, color: '#d7e8fb' });
+    ctx.restore();
+    // bottom caption
+    ctx.save();
+    ctx.font = '700 44px "Segoe UI", Arial, sans-serif'; ctx.fillStyle = 'rgba(206,228,250,0.68)';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    if ('letterSpacing' in ctx) ctx.letterSpacing = '26px';
+    ctx.fillText('TOURNAMENT', cx, H - 92);
+    ctx.restore();
+    // woven wear over everything
+    ctx.save(); ctx.globalCompositeOperation = 'source-atop';
+    let s = 91; const rnd = () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+    for (let i = 0; i < 5200; i++) {
+      ctx.fillStyle = rnd() < 0.5 ? `rgba(10,30,70,${0.05 + rnd() * 0.06})` : `rgba(150,195,245,${0.04 + rnd() * 0.05})`;
+      ctx.fillRect(rnd() * W, rnd() * H, 1 + rnd() * 3, 1 + rnd() * 2);
+    }
+    ctx.restore();
+    return c;
+  });
+}
+
+// Back-wall feature sign for the tournament hall: deep-teal panel, gold trim, white POKER lockup + caption.
+export function tournamentSignCanvas(W = 1024, H = 320) {
+  return cached(`tournamentSign|${W}|${H}`, () => {
+    const { c, ctx } = mkCanvas(W, H);
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#11565c'); g.addColorStop(0.55, '#0d4850'); g.addColorStop(1, '#093a42');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    // subtle vertical silk sheen + damask dots
+    for (let i = 0; i < 40; i++) { ctx.fillStyle = i % 2 ? 'rgba(255,255,255,0.025)' : 'rgba(0,0,0,0.04)'; ctx.fillRect(i * (W / 40), 0, W / 80, H); }
+    ctx.strokeStyle = 'rgba(214,178,96,0.9)'; ctx.lineWidth = 8; ctx.strokeRect(14, 14, W - 28, H - 28);
+    ctx.strokeStyle = 'rgba(214,178,96,0.45)'; ctx.lineWidth = 2; ctx.strokeRect(28, 28, W - 56, H - 56);
+    const wordH = 118, wordW = wordH * 993 / 168, embR = 76;
+    const total = embR * 2 + 30 + wordW, sx = (W - total) / 2, wy = H * 0.44;
+    ctx.save(); ctx.shadowColor = 'rgba(0,0,0,0.45)'; ctx.shadowBlur = 14; ctx.shadowOffsetY = 5;
+    drawClubEmblem(ctx, sx + embR, wy, embR, { alpha: 0.98, cut: '#0d4850' });
+    drawPokerWord(ctx, sx + embR * 2 + 30, wy, wordH, { alpha: 0.97, color: '#ffffff' });
+    ctx.restore();
+    ctx.font = '700 38px "Segoe UI", Arial, sans-serif'; ctx.fillStyle = 'rgba(226,196,128,0.95)';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    if ('letterSpacing' in ctx) ctx.letterSpacing = '22px';
+    ctx.fillText('TOURNAMENT SERIES', W / 2, H - 56);
     return c;
   });
 }
@@ -361,8 +482,8 @@ export function damaskCanvas(kind = 'lounge', S = 512) {
     // fine vertical silk stripes
     for (let i = 0; i < 32; i++) { ctx.fillStyle = i % 2 ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.05)'; ctx.fillRect(i * 16, 0, 8, S); }
     const gold = kind === 'casino';
-    const hi = gold ? 'rgba(255,226,170,0.30)' : 'rgba(190,236,250,0.26)';
-    const lo = gold ? 'rgba(52,8,14,0.30)' : 'rgba(8,24,40,0.30)';
+    const hi = kind === 'tournament' ? 'rgba(255,250,236,0.36)' : gold ? 'rgba(255,226,170,0.30)' : 'rgba(190,236,250,0.26)';
+    const lo = kind === 'tournament' ? 'rgba(122,100,66,0.20)' : gold ? 'rgba(52,8,14,0.30)' : 'rgba(8,24,40,0.30)';
     // ogee lattice of mirrored leaves
     const cell = S / 2;
     for (let gy = 0; gy < 2; gy++) for (let gx = 0; gx < 2; gx++) {

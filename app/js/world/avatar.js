@@ -51,6 +51,97 @@ function cloneMaterialParams(asset) {
   };
 }
 
+// Outfit tints: multiply the neutral GLB clothing textures (values > 1 brighten; matches the catalog swatches).
+export const OUTFIT_TINTS = {
+  original: [1, 1, 1],
+  sand: [1.30, 1.15, 0.86],
+  sky: [0.86, 1.02, 1.32],
+  sage: [0.84, 1.15, 0.90],
+  rose: [1.26, 0.88, 0.95],
+  gold: [1.36, 1.10, 0.72],
+  plum: [1.06, 0.84, 1.28],
+  teal: [0.78, 1.12, 1.18],
+};
+const HEADWEAR_HEX = { navy: '#1d2e4f', teal: '#1f8d88', crimson: '#a52a34', sand: '#d9c49c', charcoal: '#33363c', cream: '#efe6d2' };
+
+// ------------------------------------------------------------ headwear props --
+// Original low-poly cap / beanie fitted to the two Rocketbox Bip01_Head rigs. Built in head-bone local space
+// (calibrated from the rig: +X = forward/nose, +Y = up, Z = left/right, eye midpoint at x~0.11 y~0.07).
+export function fitHeadwear(avatar, style, hex = '#1d2e4f') {
+  const { head, bones } = avatar;
+  const left = bones.get('Bip01_LEye'), right = bones.get('Bip01_REye');
+  if (!left || !right || !head) throw new Error('Head and eye anchors are required');
+  head.updateWorldMatrix(true, true);
+  const toHead = (bone) => head.worldToLocal(bone.getWorldPosition(new THREE.Vector3()));
+  const l = toHead(left), r = toHead(right);
+  const mid = l.clone().lerp(r, 0.5);
+  const d = l.distanceTo(r);                      // eye distance scales the skull (bm04 .0638, fp02 .0600)
+  const group = new THREE.Group(); group.name = 'Headwear';
+  const mat = new THREE.MeshStandardMaterial({ color: hex, roughness: 0.86, metalness: 0.0 });
+  const matDark = new THREE.MeshStandardMaterial({ color: hex, roughness: 0.9, metalness: 0.0 });
+  matDark.color.multiplyScalar(0.72);
+  const parts = [];
+  // Head-bone local frame (measured on both rigs): +X = up, +Y = forward (nose), +Z = left/right.
+  // Midpoint of the eyes = origin of the fit; `d` = eye distance.
+  const up0 = mid.x, fwd0 = mid.y;
+  const sideR = (avatar.modelId === 'fp02' ? 1.80 : 1.64) * d;   // covers the wider fp02 bob
+  const cyF = fwd0 - 1.20 * d;                                  // skull centre (front-back)
+  if (style === 'beanie') {
+    // knit dome + folded cuff ring (open below the brow line; covers the top and back of the skull)
+    const cyU = up0 + 1.12 * d;
+    const dg = new THREE.SphereGeometry(1, 30, 18, 0, Math.PI * 2, 0, Math.PI * 0.66);
+    dg.rotateZ(-Math.PI / 2);                                    // sphere pole (+Y) -> +X (up)
+    const dome = new THREE.Mesh(dg, mat);
+    dome.scale.set(1.27 * d, 1.80 * d, sideR);                   // x-up, y-forward, z-side
+    dome.position.set(cyU, cyF, 0); dome.rotation.z = 0.04;
+    group.add(dome); parts.push(dome);
+    const cg = new THREE.TorusGeometry(1, 0.085, 8, 34);
+    cg.rotateY(Math.PI / 2);                                     // ring axis along +X (up)
+    const fold = new THREE.Mesh(cg, matDark);
+    fold.scale.set(0.90 * d, 1.60 * d, sideR * 0.88);
+    fold.position.set(up0 + 0.58 * d, cyF, 0); fold.rotation.z = 0.04;
+    group.add(fold); parts.push(fold);
+  } else {
+    // baseball cap: 6-panel dome + top button + brim above the brows
+    const cyU = up0 + 1.15 * d;
+    const sg = new THREE.SphereGeometry(1, 30, 18, 0, Math.PI * 2, 0, Math.PI * 0.62);
+    sg.rotateZ(-Math.PI / 2);                                    // sphere pole (+Y) -> +X (up)
+    const dome = new THREE.Mesh(sg, mat);
+    dome.scale.set(1.15 * d, 1.82 * d, sideR);
+    dome.position.set(cyU, cyF, 0); dome.rotation.z = 0.05;
+    group.add(dome); parts.push(dome);
+    const btn = new THREE.Mesh(new THREE.SphereGeometry(1, 12, 8), matDark);
+    btn.scale.set(0.08 * d, 0.14 * d, 0.14 * d);
+    btn.position.set(cyU + 1.11 * d, cyF + 0.12 * d, 0);
+    group.add(btn); parts.push(btn);
+    // brim: half-ellipsoid slab, flat side down, extending forward from the front band
+    const bg = new THREE.SphereGeometry(1, 24, 10, 0, Math.PI * 2, 0, Math.PI * 0.5);
+    const brim = new THREE.Mesh(bg, mat);
+    brim.scale.set(0.56 * d, 0.075 * d, 1.62 * d);               // geometry x = forward (after rz -90), y = thickness
+    brim.position.set(up0 + 0.72 * d, fwd0 + 1.04 * d, 0);
+    brim.rotation.z = -Math.PI / 2 + 0.15;
+    group.add(brim); parts.push(brim);
+    const under = new THREE.Mesh(bg, matDark);
+    under.scale.set(0.54 * d, 0.038 * d, 1.59 * d);
+    under.position.set(up0 + 0.695 * d, fwd0 + 1.04 * d, 0);
+    under.rotation.z = -Math.PI / 2 + 0.15;
+    group.add(under); parts.push(under);
+  }
+  for (const m of parts) { m.castShadow = true; m.receiveShadow = false; }
+  head.add(group);
+  let disposed = false;
+  return {
+    object: group,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      group.removeFromParent();
+      for (const m of parts) m.geometry.dispose();
+      mat.dispose(); matDark.dispose();
+    },
+  };
+}
+
 // ------------------------------------------------------------- slot adapters --
 // Each adapter owns one slot: attach() when the slot gets an item, update() for live changes,
 // detach() when the slot is cleared.  Adapters only use catalog data (asset descriptor + colour).
@@ -78,6 +169,16 @@ export const SLOT_ADAPTERS = {
     attach(av, item) { av._applyGlasses(item); },
     update(av, item) { av._applyGlasses(item); },
     detach(av) { av._applyGlasses(null); },
+  },
+  headwear: {
+    attach(av, item, color) { av._applyHeadwear(item, color); },
+    update(av, item, color) { av._applyHeadwear(item, color); },
+    detach(av) { av._applyHeadwear(null, null); },
+  },
+  clothing: {
+    attach(av, item, color) { av._applyOutfitTint(color); },
+    update(av, item, color) { av._applyOutfitTint(color); },
+    detach(av) { av._applyOutfitTint('original'); },
   },
 };
 
@@ -140,6 +241,7 @@ export class Avatar {
     this.slots = {};             // slot -> active item id (or null)
     this._hair = null; this._hairState = null;
     this._glasses = null; this._glassesMesh = { lens: null, frame: null }; this._glassesKey = ''; this._glassesItem = null;
+    this._headwear = null; this._headwearKey = ''; this._genericKeys = {}; this._bodyMats = null; this._outfitTint = 'original';
     this._exprName = 'neutral'; this.autoExpr = 'neutral'; this._smile = 0; this._targetSmile = 0;
     this._bubbleT = 0; this._bubbleCanvas = null; this._bubbleTex = null; this._bubble = null; this._bubbleParent = this.opts.bubbleRoot || null;
     this._tmpV = new THREE.Vector3(); this._tmpV2 = new THREE.Vector3(); this._fx = null; this._headEuler = new THREE.Euler(); this._headQuat = new THREE.Quaternion();
@@ -207,8 +309,14 @@ export class Avatar {
           if (want) { adapter.update(this, item); this.slots[slot] = want; }
           else { adapter.detach(this); this.slots[slot] = null; }
         }
-      } else if (want !== cur) {
-        if (want) { adapter.update(this, item, ns.color); this.slots[slot] = want; } else { adapter.detach(this); this.slots[slot] = null; }
+      } else {
+        const wantColor = (usable && item.colors) ? (ns.color || item.defaultColor || null) : null;
+        const wantKey = want ? `${want}|${wantColor || ''}` : '';
+        const curKey = this._genericKeys[slot] || '';
+        if (want !== cur || (want && wantKey !== curKey)) {
+          if (want) { adapter.update(this, item, wantColor); this.slots[slot] = want; this._genericKeys[slot] = wantKey; }
+          else { adapter.detach(this); this.slots[slot] = null; this._genericKeys[slot] = ''; }
+        }
       }
     }
     this.cfg = { ...next, slots: { ...next.slots }, legacy: next.legacy };
@@ -267,6 +375,45 @@ export class Avatar {
     }
     this._glasses.visible = true;
     this._glassesItem = item.id;
+  }
+
+  // ------------------------------------------------------------- headwear ----
+  _applyHeadwear(item, color) {
+    const asset = item && item.asset ? item.asset : null;
+    const style = asset ? asset.style : null;
+    const col = color || item?.defaultColor || 'navy';
+    const key = style ? `${style}|${col}` : '';
+    if (key === this._headwearKey) return;
+    if (this._headwear) { try { this._headwear.dispose(); } catch (_) {} this._headwear = null; }
+    this._headwearKey = key;
+    if (!asset) return;
+    const hex = HEADWEAR_HEX[col] || col;
+    try { this._headwear = fitHeadwear(this.actor, style, hex); } catch (e) { this._warnOnce('headwear', e); }
+  }
+
+  // ------------------------------------------------------- outfit tint ------
+  /** Multiply the neutral GLB clothing texture with a per-seat tint (own material clones; never shared). */
+  _applyOutfitTint(colorId) {
+    const id = OUTFIT_TINTS[colorId] ? colorId : 'original';
+    this._outfitTint = id;
+    if (!this._bodyMats) {
+      const map = new Map(); const list = [];
+      this.actor.root.traverse((o) => {
+        if (!o.isMesh || !o.material) return;
+        const mats = Array.isArray(o.material) ? o.material : [o.material];
+        const next = mats.map((m) => {
+          if (!m || m.name !== 'body') return m;
+          let c = map.get(m.uuid);
+          if (!c) { c = m.clone(); c.name = 'body-tint'; map.set(m.uuid, c); }
+          return c;
+        });
+        if (next.some((m, i) => m !== mats[i])) { o.material = Array.isArray(o.material) ? next : next[0]; }
+        if (next.some((m) => m && m.name === 'body-tint')) list.push(o);
+      });
+      this._bodyMats = { map, list };
+    }
+    const rgb = OUTFIT_TINTS[id] || OUTFIT_TINTS.original;
+    for (const m of this._bodyMats.map.values()) m.color.setRGB(rgb[0], rgb[1], rgb[2]);
   }
 
   // ------------------------------------------------------------- hair detail -
@@ -517,6 +664,8 @@ export class Avatar {
     try { this.onCue = null; this.engine.stop(true); if (this._standLayer) { this._standLayer(); this._standLayer = null; } } catch (_) {}
     // order: hair -> glasses -> actor (external package requirement)
     try { if (this._hair) { this._hair.dispose(); this._hair = null; } } catch (_) {}
+    try { if (this._headwear) { this._headwear.dispose(); this._headwear = null; } } catch (_) {}
+    try { if (this._bodyMats) { for (const m of this._bodyMats.map.values()) m.dispose(); this._bodyMats = null; } } catch (_) {}
     try { if (this._glasses) { this._glasses.dispose(); this._glasses = null; this._glassesMesh = { lens: null, frame: null }; } } catch (_) {}
     try { if (this._bubble) { this._bubble.removeFromParent(); this._bubble.material?.dispose(); this._bubbleTex?.dispose(); this._bubble = null; } } catch (_) {}
     try { this.actor.dispose(); } catch (_) {}

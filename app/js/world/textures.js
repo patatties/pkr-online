@@ -499,6 +499,8 @@ const FELT_PAL = {
   apartment: { light: '#8c5a34', base: '#714528', dark: '#4c2d17', ink: '#e6d8c0' },
   lounge:    { light: '#21709f', base: '#155678', dark: '#0b3650', ink: '#d4e6f2' },
   casino:    { light: '#a02c35', base: '#7d1b24', dark: '#4e0f17', ink: '#f0dfcc' },
+  // G21 tournament teal (PKR video feel): muted blue-green cloth, white oval + cream POKER lockup
+  tournament: { light: '#3fa59b', base: '#2c8881', dark: '#1b615c', ink: '#f3f8f3' },
 };
 export function feltTexture(roomId) {
   const pal = FELT_PAL[roomId] || FELT_PAL.lounge;
@@ -822,6 +824,10 @@ const CHIP_STYLE = {
   100:  { base: '#26282d', accent: '#e6e6e2', text: '#ffffff' },
   500:  { base: '#6b3fa0', accent: '#f1eee4', text: '#ffffff' },
   1000: { base: '#d8a536', accent: '#3a2a12', text: '#1d1d1f' },
+  // G23 tournament denominations (distinct hues + high-contrast edge spots so piles stay readable at 720p)
+  5000:   { base: '#e2761f', accent: '#f8ecd4', text: '#ffffff' },
+  25000:  { base: '#c22f7f', accent: '#fbe9f4', text: '#ffffff' },
+  100000: { base: '#142a55', accent: '#f2c14e', text: '#f6e4ac' },
 };
 
 export function chipFaceTexture(denom) {
@@ -853,8 +859,8 @@ export function chipFaceTexture(denom) {
   ctx.beginPath(); ctx.arc(64, 64, 34, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
   // denomination + micro text
   ctx.fillStyle = st.text; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  const label = denom >= 1000 ? '1K' : (denom > 0 && denom < 1 ? (denom < 0.02 ? '1c' : String(Math.round(denom * 100))) : String(denom));
-  ctx.font = `800 ${label.length > 2 ? 30 : 36}px "Segoe UI", Arial, sans-serif`;
+  const label = denom >= 1000 ? `${Math.round(denom / 1000)}K` : (denom > 0 && denom < 1 ? (denom < 0.02 ? '1c' : String(Math.round(denom * 100))) : String(denom));
+  ctx.font = `800 ${label.length >= 4 ? 25 : label.length > 2 ? 30 : 36}px "Segoe UI", Arial, sans-serif`;
   ctx.fillText(label, 64, 64);
   ctx.font = '700 8px "Segoe UI", Arial, sans-serif';
   ctx.fillStyle = rgba(st.text, 0.75);
@@ -939,7 +945,11 @@ export function drawPill(canvas, text, o = {}) {
   ctx.lineWidth = 3; ctx.strokeStyle = o.border || 'rgba(255,255,255,0.28)'; ctx.stroke();
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
   ctx.fillStyle = o.color || '#ffffff';
-  ctx.font = `800 ${o.size || 52}px "Segoe UI", Arial, sans-serif`;
+  // auto-shrink long amounts (e.g. "Pot 507,384") so the text always fits inside the pill
+  let size = Number(o.size) || 52;
+  const maxW = W - 40;
+  ctx.font = `800 ${size}px "Segoe UI", Arial, sans-serif`;
+  while (size > 26 && ctx.measureText(String(text)).width > maxW) { size -= 3; ctx.font = `800 ${size}px "Segoe UI", Arial, sans-serif`; }
   ctx.fillText(text, W / 2, H / 2 + 3);
 }
 
