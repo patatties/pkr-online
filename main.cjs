@@ -16,7 +16,9 @@ const updater = require(path.join(ROOT, 'updater.cjs'));
 function argValue(name, def = null) {
   const i = process.argv.indexOf(name);
   if (i >= 0 && i + 1 < process.argv.length) return process.argv[i + 1];
-  return def;
+  const pre = name + '=';
+  const eq = process.argv.find((a) => a.startsWith(pre));
+  return eq ? eq.slice(pre.length) : def;
 }
 const FLAGS = {
   test: process.argv.includes('--test'),
@@ -265,7 +267,7 @@ async function performUpdate(mode) {
   }
   setUpdateStatus('installing', { version });
 
-  const args = updater.relaunchArgs(process.argv.slice(1), version);
+  const args = updater.relaunchArgs(process.argv.slice(1), version, { feedUrl: FEED_URL });
   const runningFromCache = updater.isPathInside(exePath, UPDATE_DIR);
 
   if (mode === 'update-only') {
@@ -287,7 +289,7 @@ async function performUpdate(mode) {
       }
       updater.setInstallTarget(staged.dir, exePath);
       updateLog(`update-only: staged v${version} as ${path.basename(exePath)}.new; launching cached v${version} (headless) to complete the in-place replace after this launcher exits`);
-      const helper = await updater.spawnNewExe(staged.exePath, updater.relaunchArgs(process.argv.slice(1), version), { env: process.env, log: updateLog });
+      const helper = await updater.spawnNewExe(staged.exePath, updater.relaunchArgs(process.argv.slice(1), version, { feedUrl: FEED_URL }), { env: process.env, log: updateLog });
       if (!helper.ok) {
         updateLog(`ERROR: spawn of staged-install helper failed (${staged.exePath}): ${helper.error}`);
         return { status: 'error', version, error: 'staged-install helper spawn failed: ' + helper.error };
@@ -398,7 +400,7 @@ async function startupCacheFallback() {
       }
     }
   }
-  const args = updater.relaunchArgs(process.argv.slice(1), cached.version);
+  const args = updater.relaunchArgs(process.argv.slice(1), cached.version, { feedUrl: FEED_URL });
   const sp = await updater.spawnNewExe(launchPath, args, { env: process.env, log: updateLog });
   if (!sp.ok) {
     updateLog(`ERROR: spawn of cached update failed (${launchPath}): ${sp.error}`);

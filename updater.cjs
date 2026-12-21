@@ -547,8 +547,16 @@ async function stageUpdate({
   const version = release.version;
   const exeAsset = pickAsset(release, EXE_ASSET);
   const sumsAsset = pickAsset(release, CHECKSUMS_ASSET);
-  if (!exeAsset) return { ok: false, version, error: `release ${release.tag} has no ${EXE_ASSET} asset` };
-  if (!sumsAsset) return { ok: false, version, error: `release ${release.tag} has no ${CHECKSUMS_ASSET} asset` };
+  if (!exeAsset) {
+    const error = `release ${release.tag} has no ${EXE_ASSET} asset`;
+    log(`update v${version} refused: ${error}`);
+    return { ok: false, version, error };
+  }
+  if (!sumsAsset) {
+    const error = `release ${release.tag} has no ${CHECKSUMS_ASSET} asset`;
+    log(`update v${version} refused: ${error}`);
+    return { ok: false, version, error };
+  }
 
   const dir = path.join(cacheUpdatesDir, version);
   const tmp = path.join(dir, `download-${process.pid}.tmp`);
@@ -762,14 +770,24 @@ async function installInPlace({
   }
 }
 
-/** Original user args without a stale --updated= flag, plus the one-shot --updated=<version>. */
-function relaunchArgs(userArgs, version) {
+/**
+ * Original user args without stale --updated=/--update-feed tokens, plus the one-shot
+ * --updated=<version> and (single-token!) --update-feed=<url>.
+ * Electron 45 on Windows mis-parses a bare http(s):// argument followed by more args
+ * (the process exits 0xFFFFFFFF before main runs), so a feed URL must never be passed
+ * as a separate argv token to the relaunched app.
+ */
+function relaunchArgs(userArgs, version, { feedUrl = null } = {}) {
   const args = [];
-  for (const a of Array.isArray(userArgs) ? userArgs : []) {
-    const s = String(a);
+  const list = Array.isArray(userArgs) ? userArgs.map(String) : [];
+  for (let i = 0; i < list.length; i++) {
+    const s = list[i];
     if (s.startsWith('--updated=')) continue;
+    if (s.startsWith('--update-feed=')) continue;
+    if (s === '--update-feed') { i++; continue; } // drop the flag and its URL value
     args.push(s);
   }
+  if (feedUrl) args.push(`--update-feed=${feedUrl}`);
   args.push(`--updated=${version}`);
   return args;
 }

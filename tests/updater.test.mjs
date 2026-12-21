@@ -187,6 +187,16 @@ test('updater relaunch args: strips stale --updated and appends the new one', ()
   assert.deepEqual(U.relaunchArgs(['--mute', '--updated=1.0.0', '--state-dir', 'x'], '1.1.1'), ['--mute', '--state-dir', 'x', '--updated=1.1.1']);
   assert.deepEqual(U.relaunchArgs([], '1.1.1'), ['--updated=1.1.1']);
   assert.deepEqual(U.relaunchArgs(null, '1.1.1'), ['--updated=1.1.1']);
+  // bare feed URL must never survive as a separate argv token (Electron 45 URL argv quirk)
+  assert.deepEqual(
+    U.relaunchArgs(['--mute', '--state-dir', 'x', '--update-feed', 'http://127.0.0.1:9/r', '--updated=1.0.0'], '1.1.1', { feedUrl: 'http://127.0.0.1:9/r' }),
+    ['--mute', '--state-dir', 'x', '--update-feed=http://127.0.0.1:9/r', '--updated=1.1.1'],
+  );
+  assert.deepEqual(
+    U.relaunchArgs(['--mute', '--update-feed=http://old/r'], '1.1.1', { feedUrl: 'http://new/r' }),
+    ['--mute', '--update-feed=http://new/r', '--updated=1.1.1'],
+  );
+  assert.deepEqual(U.relaunchArgs(['--update-feed', 'http://old/r'], '1.1.1'), ['--updated=1.1.1']);
 });
 
 // ── HTTP feed ────────────────────────────────────────────────────────────────
