@@ -13,6 +13,7 @@ import { avatarAssets } from './seat/avatarAssets.js';
 import { fitGlasses } from './seat/Glasses.mjs';
 import { drawBubble, contactShadowTexture } from './textures.js';
 import { GestureEngine } from './anim/engine.js';
+import { TRACKS } from './anim/tracks.js';
 import { StandController, STAND } from './anim/stand.js';
 import { computeRestLayout } from './anim/tablefit.js';
 
@@ -25,7 +26,8 @@ export const AVATAR_FIT = {
   feltY: 0.76,
   refFeltY: 0.75,
   scale: 0.76 / 0.75,   // 1.01333
-  raise: 0.07,
+  raise: 0.0,
+  raiseByModel: { bm04: -0.005, fp02: 0.024 },   // per-model pelvis lift so both sit ON / just above the canonical chair cushion
   forward: 0.15,
   bubbleW: 0.92,
   bubbleH: 0.46,
@@ -97,9 +99,10 @@ export class Avatar {
     this.poseName = this.opts.pose || 'sit';
     this._detail = this.opts.detail || POSE_DEFAULT.detail;
     this._hairShadows = this.opts.hairShadows !== false;
+    const _baseRaise = AVATAR_FIT.raiseByModel && AVATAR_FIT.raiseByModel[cfg.model] != null ? AVATAR_FIT.raiseByModel[cfg.model] : AVATAR_FIT.raise;
     this._fit = {
       scale: Number.isFinite(+this.opts.scale) ? +this.opts.scale : AVATAR_FIT.scale,
-      raise: Number.isFinite(+this.opts.raise) ? +this.opts.raise : AVATAR_FIT.raise,
+      raise: Number.isFinite(+this.opts.raise) ? +this.opts.raise : _baseRaise,
       forward: Number.isFinite(+this.opts.forward) ? +this.opts.forward : AVATAR_FIT.forward,
     };
 
@@ -160,6 +163,8 @@ export class Avatar {
     this._fit.forward = rest.forward;
     this.sway.position.set(0, this._fit.raise, rest.forward);
     E.setRest(rest);
+    // verify the real skinned rest pose (hands ON the pad, no vertex through rail/felt/chair) and trim rest targets
+    try { this._restCal = E.calibrateRest(); } catch (e) { this._warnOnce('calib', e); }
     return true;
   }
 
@@ -334,34 +339,45 @@ export class Avatar {
       if (opts.betYaw != null) patch.betYaw = opts.betYaw || 0;
       if (opts.pickT) patch.pickT = opts.pickT;
       if (opts.pushT) patch.pushT = opts.pushT;
+      if (opts.pickDir) patch.pickDir = opts.pickDir;
+      if (opts.pushDir) patch.pushDir = opts.pushDir;
       if (opts.mode) patch.pushMode = opts.mode;
       if (opts.pickT === null) patch.pickT = null;
       if (Object.keys(patch).length) E.setCtx(patch);
     }
+    const durMs = (def) => Math.round((E.g ? E.g.dur : def) * 1000);
     switch (n) {
-      case 'check': E.play('check'); return 1000;
-      case 'peek': E.interrupt(); { const ok = this.actor.play('Glance'); if (!ok) E.play('show'); } return 2000;
-      case 'call': case 'bet': case 'raise': E.play(n, opts && opts.pickT ? { pickT: opts.pickT } : {}); return E.g ? Math.round(E.g.dur * 1000) : 560;
-      case 'allin': E.play('allin', opts && opts.pickT ? { pickT: opts.pickT } : {}); return E.g ? Math.round(E.g.dur * 1000) : 700;
-      case 'post': E.setCtx({ pickT: null }); E.play('betPush', { from: 0.10, ...(opts && opts.pushT ? { pushT: opts.pushT } : {}) }); return 900;
-      case 'fold': E.play('fold'); return 1050;
-      case 'win': this.setSmile(1); E.play('win'); return 1650;
-      case 'lose': this._targetSmile = 0; E.play('lose'); return 1450;
-      case 'show': E.interrupt(); { const ok = this.actor.play('Glance'); if (!ok) E.play('show'); } return 1200;
-      case 'think': E.play('think'); return 1200;
-      case 'deal': E.play('deal'); return 550;
-      case 'collect': E.play('pull'); return 850;
-      case 'push': E.play('push'); return 900;
-      case 'trick': case 'shuffle': case 'roll': case 'flick': E.setCtx({ trickKind: n }); E.play('trick'); return 1150;
-      case 'betpush': case 'betpush2': E.play('betPush', opts && opts.pushT ? { pushT: opts.pushT, pickT: opts.pickT || undefined } : {}); return 950;
-      default: return 0;
+      case 'check': E.play('check'); return durMs(1.0);
+      case 'peek': case 'show': {
+        // real gesture: both hands cup the cards and lift the corners (engine track). The Idle/Glance clip only
+        // drives the eyes/morphs now (the engine owns the head/neck/torso/arm bones), so 'peek' is never frozen.
+        try { this.actor.play('Glance'); } catch (e) { /* eyes only */ }
+        E.play('show'); return durMs(1.2);
+      }
+      case 'call': case 'bet': case 'raise': E.play(n, opts && opts.pickT ? { pickT: opts.pickT, pickDir: opts.pickDir, pushDir: opts.pushDir } : {}); return durMs(0.56);
+      case 'allin': E.play('allin', opts && opts.pickT ? { pickT: opts.pickT, pickDir: opts.pickDir, pushDir: opts.pushDir } : {}); return durMs(0.70);
+      case 'post': E.setCtx({ pickT: null }); E.play('betPush', { from: 0.10, ...(opts && opts.pushT ? { pushT: opts.pushT, pushDir: opts.pushDir } : {}) }); return durMs(0.95);
+      case 'fold': E.play('fold'); return durMs(1.05);
+      case 'win': this.setSmile(1); E.play('win'); return durMs(1.65);
+      case 'lose': this._targetSmile = 0; E.play('lose'); return durMs(1.45);
+      case 'think': E.play('think'); return durMs(1.2);
+      case 'deal': E.play('deal'); return durMs(0.55);
+      case 'collect': case 'pull': E.play('pull'); return durMs(0.85);
+      case 'push': E.play('push'); return durMs(1.0);
+      case 'trick': case 'shuffle': case 'roll': case 'flick': E.setCtx({ trickKind: n }); E.play('trick'); return durMs(1.15);
+      case 'betpush': case 'betpush2': E.play('betPush', opts && opts.pushT ? { pushT: opts.pushT, pickT: opts.pickT || undefined, pickDir: opts.pickDir, pushDir: opts.pushDir, pushMode: opts.mode || 'bet' } : {}); return durMs(0.95);
+      case 'laugh': case 'applaud': case 'thanks': return this.emote(n, opts || {});
+      default: {
+        if (TRACKS[n]) { E.play(n); return durMs(TRACKS[n].dur || 1.0); }
+        return 0;
+      }
     }
   }
 
   /** emote(id, opts): opts.yaw / opts.pitch = direction to the recipient in the avatar's frame (+yaw = to its left); opts.targetSeat */
   emote(id, opts = {}) {
     const def = EMOTE_BY_ID[id] ? id : 'goodhand';
-    const ms = this.engine.play(def, { yaw: opts.yaw != null ? opts.yaw : 0, pitch: opts.pitch != null ? opts.pitch : 0.10 });
+    const ms = this.engine.play(def, { yaw: opts.yaw != null ? opts.yaw : 0, pitch: opts.pitch != null ? opts.pitch : 0.10, fadeIn: 0.32, fadeOut: 0.30 });
     const smile = { laugh: 1, applaud: 0.95, thanks: 0.9, goodhand: 0.85, goodcall: 0.9, goodfold: 0.6, goodluck: 0.85, badluck: 0.1, party: 1, shipit: 0.9, tilt: 0.05, grr: 0.05, cry: 0.05, oops: 0.3, cool: 0.75, zzz: 0.15 }[def] || 0.6;
     this.setSmile(smile);
     const e = EMOTE_BY_ID[def] || EMOTE_BY_ID.goodhand;

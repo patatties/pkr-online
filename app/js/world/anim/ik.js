@@ -52,9 +52,10 @@ export class IK {
   /** torso rotation + moved shoulder position from the pose (actor space; Qt = Q_spine*Q_spine1*Q_spine2*Q_neck) */
   _torso(P, side) {
     const s = this.sides[side];
-    // compose the chain rotation
+    // compose the rotation of the ARM's parent chain: Spine -> Spine1 -> Spine2 -> Clavicle (NOT Neck: the neck/head
+    // turn must never rotate the arm solution; including it skewed the reach by ~5-7 cm when the head looked at the chips)
     charQuat(_qt, P, 'Bip01 Spine'); charQuat(_qs, P, 'Bip01 Spine1'); _qt.multiply(_qs);
-    charQuat(_qs, P, 'Bip01 Spine2'); _qt.multiply(_qs); charQuat(_qs, P, 'Bip01 Neck'); _qt.multiply(_qs);
+    charQuat(_qs, P, 'Bip01 Spine2'); _qt.multiply(_qs); charQuat(_qs, P, 'Bip01 ' + side + ' Clavicle'); _qt.multiply(_qs);
     // FK of the shoulder: p2' = p1 + R1(p2-p1); p3' = p2' + R2(p3-p2); p4' = p3' + R3(p4-p3); S' = p4' + R4(S-p4)
     const J = this.J; if (!J.sp || !J.sp1 || !J.sp2 || !J.nk) { _sa.copy(s.S0); return _qt; }
     charQuat(_q1, P, 'Bip01 Spine');
@@ -68,7 +69,16 @@ export class IK {
       charQuat(_qc, P, 'Bip01 ' + side + ' Clavicle');
       _cv.copy(s.S0).sub(cl).applyQuaternion(_qc).add(cl).sub(J.sp2).applyQuaternion(_qs).add(_rr); _sa.copy(_cv);
     } else _sa.copy(s.S0).sub(J.nk).applyQuaternion(_qt).add(_pb);                              // S'
+    // engine-supplied correction (actor space): the real skinned shoulder vs this FK model, measured once per frame
+    // on the armature after the posture pass — keeps solve()/rawD exact while the torso lean bends the spine
+    const fx = this.fix && this.fix[side]; if (fx) { _sa.x += fx[0]; _sa.y += fx[1]; _sa.z += fx[2]; }
     return _qt;
+  }
+  /** model shoulder position in root-local for the current pose P (for the engine's shoulder-fix calibration) */
+  shoulderRoot(P, side, out) {
+    this._torso(P, side);
+    const r = this.map ? this.map.toRoot(_sa, _pv) : [-_sa.x, _sa.y, -_sa.z];
+    out[0] = r[0]; out[1] = r[1]; out[2] = r[2]; return out;
   }
 
   /** solve: T = wrist target (root-local), pole = elbow hint direction (root-local), dir = finger direction target (root-local) or null, roll = palm roll about the finger axis (radians) */
@@ -80,7 +90,10 @@ export class IK {
     this._torso(P, side);
     _D.sub(_sa).applyQuaternion(_qi.copy(_qt).invert()).add(s.S0);
     _D.sub(s.S0);
-    let d = _D.length(); const dmin = Math.abs(s.L1 - s.L2) + 0.03, dmax = s.L1 + s.L2 - 0.015, rawD = d;
+    let d = _D.length(); const dmax = s.L1 + s.L2 - 0.015;
+    // minimum distance keeps the elbow interior angle >= ~24° (no fully folded self-intersecting arm)
+    const dmin = Math.max(Math.abs(s.L1 - s.L2) + 0.03, Math.sqrt(Math.max(0.0004, s.L1 * s.L1 + s.L2 * s.L2 - 2 * s.L1 * s.L2 * Math.cos(0.42))));
+    const rawD = d;
     if (this.dbg) this.dbg.push([side, +d.toFixed(3), +dmax.toFixed(3), [+_sa.x.toFixed(3), +_sa.y.toFixed(3), +_sa.z.toFixed(3)], [+s.S0.x.toFixed(3), +s.S0.y.toFixed(3), +s.S0.z.toFixed(3)]]);
     if (d < 1e-5) { _D.set(0, -1, 0); d = 1; }
     d = Math.max(dmin, Math.min(dmax, d)); _n.copy(_D).normalize();
@@ -111,7 +124,8 @@ export class IK {
     const eL = this.map ? this.map.toRoot(_cv, _pv) : [-_cv.x, _cv.y, -_cv.z];
     const wL = this.map ? this.map.toRoot(_df, _pv) : [-_df.x, _df.y, -_df.z];
     const sL = this.map ? this.map.toRoot(_sa, _pv) : [-_sa.x, _sa.y, -_sa.z];
-    return { E: [eL[0], eL[1], eL[2]], W: [wL[0], wL[1], wL[2]], S: [sL[0], sL[1], sL[2]], d, rawD, reach: s.L1 + s.L2 };
+    const cosE = Math.max(-1, Math.min(1, (s.L1 * s.L1 + s.L2 * s.L2 - d * d) / (2 * s.L1 * s.L2)));
+    return { E: [eL[0], eL[1], eL[2]], W: [wL[0], wL[1], wL[2]], S: [sL[0], sL[1], sL[2]], d, rawD, reach: s.L1 + s.L2, elbowAng: Math.acos(cosE) };
   }
   _put(P, info, q) {
     let { x, y, z, w } = q; if (w < 0) { x = -x; y = -y; z = -z; w = -w; }

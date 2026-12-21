@@ -3130,558 +3130,1030 @@ async function runFilm2027(ctx) {
   return meta;
 }
 
+// ── audit: fast geometry/motion diagnostics used while tuning the world round 2 fixes ───────────────
+// (new check; does not replace posecheck). Dumps avatar geometry, real skinned-vertex clearances, layout/reach
+// numbers, per-frame wrist motion and track execution into report-audit.json.
+async function runAudit(ctx) {
+  const { app, errors } = ctx;
+  app.dismissSplash();
+  await delay(120);
+  await ensureProfile(ctx);
+  await app.engineCheck();
+  const THREE = await import('../vendor/three/three.module.js');
+  const T3 = await import('./world/table3d.js');
+  const TF = await import('./world/anim/tablefit.js');
+  const TABLE = T3.TABLE;
+  const r4 = (v) => Math.round(v * 10000) / 10000;
+  const V3 = (v) => [+v.x.toFixed(4), +v.y.toFixed(4), +v.z.toFixed(4)];
+  const out = { geo: {}, layout: {}, reach: {}, motion: {}, pan: {}, errors: [] };
+  let mode = 'full';
+  try { const raw = await window.pkrAPI.read('audit.json'); if (raw) { const j = JSON.parse(raw); if (j && j.mode) mode = j.mode; } } catch (e) {}
+
+  // ---- start 6-seat NLHE cash table
+  await app.navigate('lobby', { tab: 'cash' }, { force: true });
+  await delay(300);
+  const rows = Array.from(document.querySelectorAll('#cash-list .trow'));
+  let row = null;
+  for (const r of rows) {
+    const g = (r.querySelector('.c-game') || {}).textContent || '', s = (r.querySelector('.c-stakes') || {}).textContent || '', cs = (r.querySelector('.c-seats') || {}).textContent || '';
+    if (s === '$0.02/$0.05' && cs === '6' && /Hold/.test(g)) { row = r; break; }
+  }
+  if (!row) throw new Error('audit: 6-seat row not found');
+  row.click(); await delay(160);
+  document.getElementById('cash-join').click();
+  await ctx.waitFor(() => { const s = app.getState().session; return s && !s.closed; }, 25000, 'table session');
+  const sess = app.store.session; sess.setTurbo && sess.setTurbo(true);
+  const world = app.store.world;
+  { const t0 = Date.now(); while (Date.now() - t0 < 20000) { if (world && world.mode === 'table' && world.avatars && world.avatars.filter(Boolean).length >= 6 && world._avatarAssetsReady) break; await delay(80); } }
+  await delay(500);
+  // stop the hand clock so nothing plays while we audit idle geometry
+  try {
+    clearTimeout(sess.nextHandTimer); sess.nextHandTimer = null;
+    sess.q.length = 0; sess.w = async () => 0; sess.wTimeout = 10;   // bots must not queue world actions during sampling
+  } catch (e) {}
+  try { world.clearHand(); } catch (e) {}
+  await delay(2600);   // let any in-flight gesture/out-fade settle to the rest pose
+
+  const bonesOf = (av) => {
+    const B = (nm) => { const b = av.actor.bones.get(nm); if (!b) return null; const v = new THREE.Vector3(); b.getWorldPosition(v); return v; };
+    const loc = (nm) => { const b = av.actor.bones.get(nm); if (!b) return null; const v = new THREE.Vector3(); b.getWorldPosition(v); av.root.worldToLocal(v); return [+v.x.toFixed(4), +v.y.toFixed(4), +v.z.toFixed(4)]; };
+    const r = {};
+    for (const nm of ['Bip01_Pelvis', 'Bip01_Spine', 'Bip01_Spine1', 'Bip01_Spine2', 'Bip01_Neck', 'Bip01_Head', 'Bip01_R_UpperArm', 'Bip01_L_UpperArm', 'Bip01_R_Forearm', 'Bip01_L_Forearm', 'Bip01_R_Hand', 'Bip01_L_Hand', 'Bip01_R_Finger2', 'Bip01_L_Finger2', 'Bip01_R_Thigh', 'Bip01_L_Thigh', 'Bip01_R_Calf', 'Bip01_L_Calf', 'Bip01_R_Foot', 'Bip01_L_Foot']) r[nm.replace('Bip01_', '')] = { w: V3(B(nm)), l: loc(nm) };
+    return r;
+  };
+  // skinned meshes info + dominant bone names
+  const skinMeshes = (av) => {
+    const list = [];
+    av.root.updateMatrixWorld(true);
+    av.actor.root.traverse((o) => {
+      if (!o.isSkinnedMesh) return;
+      const geo = o.geometry, n = geo.attributes.position.count;
+      const si = geo.attributes.skinIndex, sw = geo.attributes.skinWeight;
+      const dom = new Uint16Array(n);
+      for (let i = 0; i < n; i++) {
+        let best = -1, bw = -1;
+        for (let k = 0; k < 4; k++) { const w = sw.getComponent(i, k); if (w > bw) { bw = w; best = si.getComponent(i, k); } }
+        dom[i] = best;
+      }
+      const names = o.skeleton.bones.map((b) => (b.name || '').replaceAll(' ', '_'));
+      list.push({ mesh: o, geo, n, dom, names, bind: o.bindMatrix ? o.bindMatrix.elements.slice(0, 16) : null });
+    });
+    return list;
+  };
+  // real skinned vertex world position
+  const _vp = new THREE.Vector3();
+  const vertWorld = (sm, i) => { sm.mesh.getVertexPosition(i, _vp); _vp.applyMatrix4(sm.mesh.matrixWorld); return _vp; };
+  // classify dominant bone name into body group
+  const groupOf = (name) => {
+    if (!name) return 'other';
+    if (/Finger\d$|Finger\d1$|Finger\d2$|_Hand$/.test(name)) return 'hand';
+    if (/_Forearm$/.test(name)) return 'forearm';
+    if (/_UpperArm$/.test(name)) return 'upperarm';
+    if (/Clavicle/.test(name)) return 'shoulder';
+    if (/Head$/.test(name)) return 'head';
+    if (/Neck$/.test(name)) return 'neck';
+    if (/Pelvis/.test(name)) return 'pelvis';
+    if (/Spine/.test(name)) return 'torso';
+    if (/_Thigh$/.test(name)) return 'thigh';
+    if (/_Calf$/.test(name)) return 'calf';
+    if (/_Foot$/.test(name)) return 'foot';
+    return 'other';
+  };
+
+  function benchAv(av, tag, cb) {
+    av.root.updateMatrixWorld(true);
+    const sms = skinMeshes(av);
+    const stats = {};
+    for (const sm of sms) {
+      for (let i = 0; i < sm.n; i++) {
+        const g = groupOf(sm.names[sm.dom[i]]);
+        const p = vertWorld(sm, i);
+        const st = stats[g] || (stats[g] = { n: 0, minY: 9, maxY: -9, minX: 9, maxX: -9, minZ: 9, maxZ: -9, minClear: 9, worst: null, verts: [] });
+        st.n++;
+        if (p.y < st.minY) st.minY = p.y; if (p.y > st.maxY) st.maxY = p.y;
+        if (p.x < st.minX) st.minX = p.x; if (p.x > st.maxX) st.maxX = p.x;
+        if (p.z < st.minZ) st.minZ = p.z; if (p.z > st.maxZ) st.maxZ = p.z;
+        if (cb) cb(g, p, sm.names[sm.dom[i]], i, st);
+      }
+    }
+    return stats;
+  }
+
+  try {
+    // ---------------- geometry + idle clearances (both models: seats 0..5 + dealer) ----------------
+    const report = { seats: [], dealer: null, models: {} };
+    const spec = T3.tableSolidSpec ? T3.tableSolidSpec() : null;
+    const clr = TF.solidClear ? (x, y, z, r = 0) => TF.solidClear(x, y, z, r, world.seatCount) : null;
+    const avList = world.avatars.map((av, i) => ({ av, i, dealer: false })).filter((x) => x.av);
+    if (world._dealerAvatar) avList.push({ av: world._dealerAvatar, i: -1, dealer: true });
+    for (const { av, i, dealer } of avList) {
+      av.root.updateMatrixWorld(true);
+      const entry = { i, dealer, model: av.modelId, root: V3(av.root.position), ry: r4(av.root.rotation.y), layout: av.engine.rest ? { fwd: r4(av.engine.rest.forward), lean: r4(av.engine.rest.lean), yaw: r4(av.engine.rest.yaw), anchor: av.engine.rest.anchor.map(r4), T_R: av.engine.rest.sides.R.T.map(r4), T_L: av.engine.rest.sides.L.T.map(r4), phase: r4(av.engine.rest.phase) } : null, bones: bonesOf(av),
+        dbg: { clr: av.engine._clr, fails: av.engine.failCount, lastFail: av.engine.lastFail, outT: r4(av.engine.outT), g: av.engine.g ? av.engine.g.name : null, wCur: r4(av.engine._lastW || 0), restCal: av._restCal || null, vis: av.engine._vis ? { L: av.engine._vis.L && av.engine._vis.L.T.map(r4), R: av.engine._vis.R && av.engine._vis.R.T.map(r4) } : null, res: av.engine._lastRes && av.engine._lastRes.R ? { W: av.engine._lastRes.R.W.map(r4), rawD: r4(av.engine._lastRes.R.rawD), reach: r4(av.engine._lastRes.R.reach), cl: r4(av.engine._lastRes.R.cl), clCaps: r4(av.engine._lastRes.R.clCaps), clReal: r4(av.engine._lastRes.R.clReal), res: r4(av.engine._lastRes.R.res), lift: r4(av.engine._lastRes.R.lift) } : null, probes: av.engine._probes ? { L: av.engine._probes.L.length, R: av.engine._probes.R.length, torso: av.engine._probes.torso.length } : null, probeErr: av.engine._probeErr || null, probeInfo: av.engine._probeInfo || null } };
+      // vertex clearances vs collider (felt/rail/cups/trim/apron/chair) + per-group worst
+      const gstat = {};
+      const sms = skinMeshes(av);
+      const worst = {};
+      const _l = new THREE.Vector3();
+      for (const sm of sms) {
+        for (let vi = 0; vi < sm.n; vi++) {
+          const g = groupOf(sm.names[sm.dom[vi]]);
+          const p = vertWorld(sm, vi);
+          const c = clr ? clr(p.x, p.y, p.z, 0) : 9;
+          _l.copy(p); av.root.worldToLocal(_l);
+          const cur = gstat[g] || (gstat[g] = { n: 0, minClear: 9, wminY: 9, wmaxY: -9, lminY: 9, lmaxY: -9, lminX: 9, lmaxX: -9, lminZ: 9, lmaxZ: -9 });
+          cur.n++;
+          if (p.y < cur.wminY) cur.wminY = r4(p.y); if (p.y > cur.wmaxY) cur.wmaxY = r4(p.y);
+          if (_l.y < cur.lminY) cur.lminY = r4(_l.y); if (_l.y > cur.lmaxY) cur.lmaxY = r4(_l.y);
+          if (_l.x < cur.lminX) cur.lminX = r4(_l.x); if (_l.x > cur.lmaxX) cur.lmaxX = r4(_l.x);
+          if (_l.z < cur.lminZ) cur.lminZ = r4(_l.z); if (_l.z > cur.lmaxZ) cur.lmaxZ = r4(_l.z);
+          if (c < cur.minClear) cur.minClear = r4(c);
+          if (c < -0.0005 && (!worst[g] || c < worst[g].c)) worst[g] = { c: r4(c), p: V3(p), bone: sm.names[sm.dom[vi]], vi };
+        }
+      }
+      entry.vert = gstat; entry.vertWorst = worst;
+      if (!dealer) report.seats.push(entry); else report.dealer = entry;
+      const mk = report.models[av.modelId] || (report.models[av.modelId] = { shoulder: entry.bones.R_UpperArm.l, reach: av.engine.ik.sides && av.engine.ik.sides.R ? r4(av.engine.ik.sides.R.L1 + av.engine.ik.sides.R.L2) : null, meshes: sms.length });
+    }
+    out.geo = { table: { feltY: TABLE.feltY, padTop: TABLE.padTop, railTop: TABLE.railTop, aFelt: TABLE.aFelt, bFelt: TABLE.bFelt, aRail: TABLE.aRail, bRail: TABLE.bRail }, spec, report };
+
+    // ---------------- layout + reach numbers for 6/9/10 ----------------
+    for (const n of [6, 9, 10]) {
+      const L = [];
+      for (let i = 0; i < n; i++) {
+        const p = T3.seatPos(i, n), rs = TF.reserveSpot(i, n), bs = TF.betSpot(i, n), g = TF.seatGeom(i, n);
+        L.push({ i, seat: [+p.x.toFixed(3), +p.z.toFixed(3)], reserve: [+rs.x.toFixed(3), +rs.z.toFixed(3)], bet: [+bs.x.toFixed(3), +bs.z.toFixed(3)], fwd: r4(TF.forwardFor(g)), anchorFelt: r4(g.feltEdge), anchorRail: r4(g.railOut) });
+      }
+      out.layout[n] = L;
+    }
+    // measured reach: shoulder→own reserve spot for each seat at 6 seats (both actual models present)
+    out.reach.six = report.seats.map((s) => {
+      const sh = s.bones.R_UpperArm.w, rs = TF.reserveSpot(s.i, 6), bs = TF.betSpot(s.i, 6), fy = TABLE.feltY;
+      const reach = s.model === 'bm04' ? 0.557 : 0.493;
+      return { i: s.i, model: s.model, sh: sh, res: [+rs.x.toFixed(3), +rs.z.toFixed(3)], dRes: r4(Math.hypot(sh[0] - rs.x, sh[1] - (fy + 0.03), sh[2] - rs.z)), dBet: r4(Math.hypot(sh[0] - bs.x, sh[1] - (fy + 0.03), sh[2] - bs.z)), reach, restErrR: null };
+    });
+
+    if (mode !== 'geo') {
+      // ---------------- per-frame motion sampling ----------------
+      const frame = () => new Promise((res) => requestAnimationFrame(res));
+      const wrist = (av, side) => { const b = av.actor.bones.get('Bip01_' + side + '_Hand'); const v = new THREE.Vector3(); b.getWorldPosition(v); return v; };
+      const sampleN = async (av, nFrames, fn) => {
+        const arr = [];
+        for (let k = 0; k < nFrames; k++) { await frame(); av.root.updateMatrixWorld(true); arr.push(fn(av)); }
+        return arr;
+      };
+      // (1) idle motion vs peek
+      const av4 = world.avatars[4];
+      const boneState = (av) => { const o = {}; for (const nm of ['Bip01_Head', 'Bip01_Neck', 'Bip01_Spine', 'Bip01_Spine1', 'Bip01_R_UpperArm', 'Bip01_L_UpperArm', 'Bip01_R_Forearm', 'Bip01_L_Forearm']) { const b = av.actor.bones.get(nm); if (b) o[nm] = [b.quaternion.x, b.quaternion.y, b.quaternion.z, b.quaternion.w, b.position.y]; } return o; };
+      const rotDiff = (a, b) => { let m = 0; for (const k of Object.keys(a)) { const q1 = a[k], q2 = b[k]; const d = Math.min(1, Math.abs(q1[0] * q2[0] + q1[1] * q2[1] + q1[2] * q2[2] + q1[3] * q2[3])); const ang = 2 * Math.acos(d); if (ang > m) m = ang; } return m; };
+      const idleFrames = await sampleN(av4, 70, boneState);
+      // peek (tableSession/world.peek path): playAction('peek')
+      const hand0 = wrist(av4, 'R').clone();
+      let peekRet = null;
+      try { peekRet = av4.playAction('peek'); } catch (e) { out.errors.push('peek: ' + e.message); }
+      const peekFrames = await sampleN(av4, 70, boneState);
+      const handMove = wrist(av4, 'R').distanceTo(hand0);
+      let refMax = 0, peekVsIdle = 0; // compare frames at the same engine-time offset after the start
+      for (let k = 5; k < 70; k++) { refMax = Math.max(refMax, rotDiff(idleFrames[k], idleFrames[5])); peekVsIdle = Math.max(peekVsIdle, rotDiff(peekFrames[k], idleFrames[k])); }
+      out.motion.idleVsPeek = { peekRet, boneDiffPeekIdle: r4(peekVsIdle), idleRange: r4(refMax), handMove: r4(handMove), active: av4.engine.active, clip: av4.actor.action };
+      await delay(300);
+
+      // (2) wrist jump test: call then betPush, raise->betpush, interrupted actions, on seats 0,1,5
+      const maxStep = async (av, ms, durs, label) => {
+        let prev = { L: wrist(av, 'L').clone(), R: wrist(av, 'R').clone() };
+        let maxS = 0, maxV = 0, maxAcc = 0, prevV = { L: 0, R: 0 }, minWW = 9, at = null, frames = 0, maxDt = 0;
+        const t0 = performance.now(); let tp = t0;
+        while (performance.now() - t0 < ms) {
+          await frame(); av.root.updateMatrixWorld(true);
+          const now = performance.now(); const dt = Math.max(1 / 240, Math.min(0.25, (now - tp) / 1000)); tp = now; if (dt > maxDt) maxDt = dt;
+          const w = { L: wrist(av, 'L'), R: wrist(av, 'R') };
+          for (const s of ['L', 'R']) {
+            const d = w[s].distanceTo(prev[s]); const v = d / dt;
+            if (d > maxS) { maxS = d; at = { label, side: s, g: av.engine.active, gt: av.engine.g ? r4(av.engine.g.t) : null, dt: r4(dt) }; }
+            if (v > maxV) maxV = v;
+            maxAcc = Math.max(maxAcc, Math.abs(v - prevV[s]) / dt); prevV[s] = v; prev[s] = w[s].clone();
+          }
+          minWW = Math.min(minWW, w.L.distanceTo(w.R)); frames++;
+        }
+        return { maxStep: r4(maxS), maxSpeed: r4(maxV), maxAcc: Math.round(maxAcc), minWW: r4(minWW), maxDt: r4(maxDt), at, frames };
+      };
+      out.motion.jumps = [];
+      {
+        const str = async (tag, av, seq) => {
+          const res = { tag, seat: av.seatIndex, model: av.modelId, steps: [] };
+          for (const [name, opts, ms] of seq) {
+            const p = maxStep(av, ms, null, tag + ':' + name);
+            if (opts) av.playAction(name, opts); else av.playAction(name);
+            const r = await p;
+            res.steps.push({ name, ...r });
+            // wait for gesture end
+            const t0 = performance.now();
+            while (performance.now() - t0 < 4000 && av.engine.g) await frame();
+          }
+          out.motion.jumps.push(res);
+        };
+        const co = (i) => world._chipOrigin(i), bp = (i) => world.table.betPos(i);
+        for (const i of [0, 1, 5]) {
+          const av = world.avatars[i];
+          const tg = world._chipTargets(av, i, co(i), bp(i));
+          const { pickT, pushT, pickDir, pushDir } = tg;
+          await str('call->betPush', av, [['call', { pickT, pickDir }, 520], ['betPush', { pickT, pushT, pickDir, pushDir, mode: 'call' }, 1100]]);
+          await str('raise->betPush', av, [['raise', { pickT, pickDir }, 520], ['betPush', { pickT, pushT, pickDir, pushDir, mode: 'bet' }, 1100]]);
+          await str('interrupted', av, [['call', { pickT, pickDir }, 180], ['betPush', { pickT, pushT, pickDir, pushDir, mode: 'call' }, 1100]]);
+          await str('double-bet', av, [['bet', { pickT, pickDir }, 520], ['betpush', { pickT, pushT, pickDir, pushDir, mode: 'bet' }, 300], ['betpush2', { pickT, pushT, pickDir, pushDir, mode: 'bet' }, 300], ['betpush', { pickT, pushT, pickDir, pushDir, mode: 'bet' }, 900]]);
+        }
+      }
+      // (3) full emotes on seat 3: wrist step, min wrist-wrist, track ran + completed
+      out.motion.emotes = [];
+      {
+        const av = world.avatars[3];
+        const EM = ['applaud', 'thanks', 'laugh', 'goodhand', 'goodcall', 'goodfold', 'goodluck', 'badluck', 'party', 'shipit', 'tilt', 'grr', 'cry', 'oops', 'cool', 'zzz'];
+        const durs = { applaud: 2.85, thanks: 2.55, laugh: 2.5, goodhand: 1.7, goodcall: 1.7, goodfold: 1.6, goodluck: 1.75, badluck: 1.9, party: 2.0, shipit: 1.95, tilt: 1.7, grr: 1.75, cry: 2.05, oops: 1.65, cool: 2.05, zzz: 2.05 };
+        for (const id of EM) {
+          let prev = { L: wrist(av, 'L').clone(), R: wrist(av, 'R').clone() };
+          let maxS = 0, maxV = 0, minWW = 9, ran = null, completed = false, endState = null, stepInfo = null;
+          av.emote(id, { yaw: 0.1, pitch: 0.1 });
+          const t0 = performance.now(); let tp = t0;
+          let seen = false;
+          while (performance.now() - t0 < (durs[id] + 0.6) * 1000) {
+            await frame(); av.root.updateMatrixWorld(true);
+            const now = performance.now(); const dtRaw = Math.max(1 / 240, Math.min(0.25, (now - tp) / 1000)); tp = now; const dt = Math.max(dtRaw, 1 / 50);
+            if (av.engine.active === id) { seen = true; ran = id; }
+            const w = { L: wrist(av, 'L'), R: wrist(av, 'R') };
+            for (const s of ['L', 'R']) { const d = w[s].distanceTo(prev[s]); if (d > maxS) { maxS = d; const e = av.engine; stepInfo = { s, at: r4((now - t0) / 1000), gt: e.g ? r4(e.g.t) : null, gn: e.g ? e.g.name : null, outT: r4(e.outT || 0), pl: e._lastRes && e._lastRes[s] ? [r4(e._lastRes[s].lift), e._lastRes[s].poleLift, e._lastRes[s].rawD, e._lastRes[s].reach] : null, dt: r4(dtRaw) }; } if (d / dt > maxV) maxV = d / dt; prev[s] = w[s].clone(); }
+            minWW = Math.min(minWW, w.L.distanceTo(w.R));
+            if (seen && !av.engine.active) { completed = true; endState = { t: r4((performance.now() - t0) / 1000), last: av.engine.lastCompleted }; break; }
+          }
+          if (!completed) endState = { active: av.engine.active, gt: av.engine.g ? r4(av.engine.g.t) : null, dur: av.engine.g ? av.engine.g.dur : null, seen, last: av.engine.lastCompleted };
+          out.motion.emotes.push({ id, dur: durs[id], ran, completed, maxStep: r4(maxS), maxSpeed: r4(maxV), minWW: r4(minWW), stepInfo, endState });
+          await delay(120);
+        }
+      }
+      // (4) table actions via world API: which track ran?
+      out.motion.actions = [];
+      {
+        const list = [['check', 1], ['fold', 2], ['call', 1], ['bet', 2], ['raise', 3], ['allin', 4], ['push', 5], ['pull', 1], ['deal', 2], ['peek', 3]];
+        for (const [nm, seat] of list) {
+          const av = world.avatars[seat];
+          if (!av) continue;
+          const before = av.engine.active;
+          const p = nm === 'call' || nm === 'bet' || nm === 'raise' || nm === 'allin' ? world.act(seat, nm) : (nm === 'push' || nm === 'pull' || nm === 'deal' || nm === 'peek' ? Promise.resolve(world.avatars[seat].playAction(nm)) : world.act(seat, nm));
+          let ran = null; const t0 = performance.now();
+          while (performance.now() - t0 < 300) { await frame(); const a = av.engine.active; if (a && a !== before) { ran = a; break; } if (nm === 'push' || nm === 'pull' || nm === 'deal' || nm === 'peek') { ran = a; if (a) break; } }
+          await Promise.race([p, delay(1600)]);
+          out.motion.actions.push({ name: nm, ran, activeNow: av.engine.active, ret: p && p.ms });
+          await delay(150);
+        }
+      }
+    }
+  } catch (e) {
+    out.errors.push((e && e.stack) || String(e));
+    errors.push('audit: ' + ((e && e.message) || e));
+  }
+  // leave the table
+  try { await leaveTableFully(ctx); } catch (e) {}
+  return out;
+}
+
 // ── posecheck: avatar/table collision + chip placement proof ─────────────────
 // Debug script (read-only wrt game logic): samples avatar bones (capsules) and every chip stack over
 // scripted normal play and reports clearances vs the table/rail collider and the felt ellipse.
 // Optional state-dir file posecheck.json: {"mode":"idle"} runs only the 6-seat idle scene.
+// ── posecheck (STRICT): avatar/animation/collision/chip-layout/payout proof. ─────────────────────────────────────
+// HARD errors (ok=false) for: real skinned-vertex penetration into the table/rail/chairs/pedestal, wrist
+// speed/accel/jumps, wrist-wrist collisions, missing/uncompleted tracks and wrong action mapping, layout conflicts
+// (every button position, PLO, hole vs community), payout gaps / stack interpenetration, reach / fingertip contact,
+// frozen idle / peek==idle, reach at 10 seats, frame time. EVERY animation frame is sampled.
 async function runPoseCheck(ctx) {
   const { app, shot, errors, pending } = ctx;
-  app.dismissSplash();
-  await delay(120);
+  app.dismissSplash(); await delay(120);
   await ensureProfile(ctx);
   const ec = await app.engineCheck();
   if (!ec.ok) { pending.push('posecheck pending — engine not available'); return {}; }
   const THREE = await import('../vendor/three/three.module.js');
   const T3 = await import('./world/table3d.js');
+  const TF = await import('./world/anim/tablefit.js');
   const CH = await import('./world/chips3d.js');
-  const W = await import('./world/world.js');
   const TABLE = T3.TABLE;
-  const PC = {
-    aF: TABLE.aFelt, bF: TABLE.bFelt, aR: TABLE.aRail, bR: TABLE.bRail,
-    feltY: TABLE.feltY, railTop: TABLE.railTop,
-    geomTop: 0.882,                       // padded rail + piping + stitch geometry top (TABLE.railTop 0.862 is nominal)
-    stackR: CH.CHIP_R + 0.010,            // chip radius + stack offset/jitter allowance
-    minMargin: 0.035,                     // required stack-edge margin to the rail (felt edge)
-  };
-  let mode = 'full';
-  try {
-    const raw = await window.pkrAPI.read('posecheck.json');
-    if (raw) { const j = JSON.parse(raw); if (j && j.mode) mode = j.mode; }
-  } catch (e) { /* default: full */ }
-  const inside = (x, z, a, b) => (x * x) / (a * a) + (z * z) / (b * b) <= 1;
-  function ellipseDist(x, z, a, b) {        // + inside / - outside distance to the ellipse boundary
-    let best = 1e9, bt = 0; const N = 180;
-    for (let k = 0; k < N; k++) {
-      const t = (k / N) * Math.PI * 2, ex = a * Math.sin(t), ez = b * Math.cos(t);
-      const d = Math.hypot(ex - x, ez - z); if (d < best) { best = d; bt = t; }
-    }
-    let lo = bt - Math.PI / N, hi = bt + Math.PI / N;
-    for (let it = 0; it < 22; it++) {
-      const m1 = lo + (hi - lo) * 0.382, m2 = lo + (hi - lo) * 0.618;
-      const d1 = Math.hypot(a * Math.sin(m1) - x, b * Math.cos(m1) - z);
-      const d2 = Math.hypot(a * Math.sin(m2) - x, b * Math.cos(m2) - z);
-      if (d1 < d2) hi = m2; else lo = m1;
-    }
-    const tm = (lo + hi) / 2, dmin = Math.hypot(a * Math.sin(tm) - x, b * Math.cos(tm) - z);
-    return inside(x, z, a, b) ? dmin : -dmin;
-  }
   const r4 = (v) => Math.round(v * 10000) / 10000;
-  const V3 = (v) => [+v.x.toFixed(4), +v.y.toFixed(4), +v.z.toFixed(4)];
-
-  const newAcc = () => ({
-    frames: 0, tags: {}, min: { hand: 9, forearm: 9, elbow: 9, upperArm: 9, shoulder: 9, torso: 9, head: 9, leg: 9, legOpen: 9 },
-    feltMin: 9, viol: { hand: 0, forearm: 0, elbow: 0, upperArm: 0, shoulder: 0, torso: 0, head: 0, leg: 0 },
-    worst: {}, seatMin: {}, restPose: {}, minByTag: {}, track: {}, events: [],
-    chips: { samples: 0, stacks: 0, minMargin: 9, worstMargin: null, minBottom: 9, minBottomInfo: null, overlaps: {}, worstOverlap: null, types: {} },
-    reach: { n: 0, maxErr: 0, sumErr: 0, worst: null }, aboveTop: {}, idleWorst: {},
-  });
-  const CLASSES = ['hand', 'forearm', 'elbow', 'upperArm', 'shoulder', 'torso', 'head', 'leg'];
-
-  function pcLegClear(p, r, rimBottom = 0.32) {   // legs: rim ring volume (rimBottom..0.882) + pedestal/base; open under the felt
-    let c = 9;
-    const inR = inside(p.x, p.z, PC.aR, PC.bR), inF = inside(p.x, p.z, PC.aF + 0.01, PC.bF + 0.01);
-    if (inR && !inF) {
-      if (p.y > PC.geomTop) c = Math.min(c, p.y - PC.geomTop - r);
-      else if (p.y >= rimBottom) c = Math.min(c, -Math.min(p.y - rimBottom, PC.geomTop - p.y) - r);
-      else c = Math.min(c, rimBottom - p.y - r);
-    }
-    const d = Math.hypot(p.x, p.z);
-    if (d < 0.50 + r && p.y < 0.62 + r) c = Math.min(c, Math.max(p.y - 0.62, d - 0.50) - r);
-    if (p.y < 0.13 + r && inside(p.x, p.z, 0.94 + r, 0.60 + r)) c = Math.min(c, p.y - 0.13 - r);
-    return c;
-  }
-  function pcPointClear(cls, p, r) {
-    if (cls === 'leg') return pcLegClear(p, r);
-    // real table solids: felt cloth plane inside the felt ellipse, padded rail top (0.882) on the rim, free outside
-    if (inside(p.x, p.z, PC.aF, PC.bF)) return p.y - PC.feltY - r;
-    if (inside(p.x, p.z, PC.aR, PC.bR)) return p.y - PC.geomTop - r;
-    return 9;
-  }
-
-  function pcSample(world, acc, tag) {
-    if (!world || world.mode !== 'table' || !world.table || !world.avatars) return;
-    const n = world.seatCount;
-    acc.frames++; acc.tags[tag] = (acc.tags[tag] || 0) + 1;
-    let tmin = acc.minByTag[tag]; if (!tmin) tmin = acc.minByTag[tag] = { hand: 9, forearm: 9, elbow: 9, upperArm: 9, shoulder: 9, torso: 9, head: 9, leg: 9, legOpen: 9, aboveTop: 9 };
-    for (let i = 0; i < n; i++) {
-      const av = world.avatars[i]; if (!av) continue;
-      av.root.updateMatrixWorld(true);
-      const B = (nm) => { const b = av.actor.bones.get(nm); if (!b) return null; const v = new THREE.Vector3(); b.getWorldPosition(v); return v; };
-      const pel = B('Bip01_Pelvis'), sp0 = B('Bip01_Spine'), sp1 = B('Bip01_Spine1'), sp2 = B('Bip01_Spine2'), nk = B('Bip01_Neck'), hd = B('Bip01_Head');
-      const segs = [];
-      const add = (cls, part, a, b, r) => { if (a && b) segs.push({ cls, part, a, b, r }); };
-      add('torso', 'pelvis-spine', pel, sp0, 0.13); add('torso', 'spine', sp0, sp1, 0.14);
-      add('torso', 'spine1', sp1, sp2, 0.145); add('torso', 'spine2-neck', sp2, nk, 0.115);
-      if (hd && nk) {
-        add('head', 'neck-head', nk, hd, 0.075);
-        const top = hd.clone().sub(nk).normalize().multiplyScalar(0.075).add(hd);
-        add('head', 'head', hd, top, 0.10);
-      }
-      for (const s of ['L', 'R']) {
-        const sh = B(`Bip01_${s}_UpperArm`), el = B(`Bip01_${s}_Forearm`), wr = B(`Bip01_${s}_Hand`), f2 = B(`Bip01_${s}_Finger2`);
-        const th = B(`Bip01_${s}_Thigh`), ca = B(`Bip01_${s}_Calf`), ft = B(`Bip01_${s}_Foot`);
-        add('shoulder', s, sh, sh, 0.05); add('upperArm', s, sh, el, 0.048); add('elbow', s, el, el, 0.04);
-        add('forearm', s, el, wr, 0.036); add('hand', s, wr, f2 || wr, 0.036);
-        if (f2) { const tip = f2.clone().sub(wr).normalize().multiplyScalar(0.045).add(f2); add('hand', s + '-finger', f2, tip, 0.026); }
-        add('leg', s + '-thigh', th, ca, 0.065); add('leg', s + '-calf', ca, ft, 0.045);
-      }
-      const p = new THREE.Vector3();
-      for (const sg of segs) {
-        for (let k = 0; k <= 4; k++) {
-          const t = k / 4;
-          p.set(sg.a.x + (sg.b.x - sg.a.x) * t, sg.a.y + (sg.b.y - sg.a.y) * t, sg.a.z + (sg.b.z - sg.a.z) * t);
-          const c = pcPointClear(sg.cls, p, sg.r);
-          if (c < tmin[sg.cls]) tmin[sg.cls] = r4(c);
-          if (tag === 'idle' && (!acc.idleWorst[sg.cls] || c < acc.idleWorst[sg.cls].clear)) acc.idleWorst[sg.cls] = { seat: i, part: sg.part, t: r4(t), p: V3(p), clear: r4(c), g: av.gestureName || null };
-          if (sg.cls === 'leg') { const cO = pcLegClear(p, sg.r, 0.66); if (cO < tmin.legOpen) tmin.legOpen = r4(cO); if (cO < acc.min.legOpen) acc.min.legOpen = r4(cO); }
-          if (sg.cls !== 'leg' && inside(p.x, p.z, PC.aR, PC.bR)) {
-            const ct = p.y - PC.geomTop - sg.r;
-            if (ct < tmin.aboveTop) tmin.aboveTop = r4(ct);
-            if (acc.aboveTop[tag] === undefined || ct < acc.aboveTop[tag]) acc.aboveTop[tag] = r4(ct);
-          }
-          if (c < acc.min[sg.cls]) {
-            acc.min[sg.cls] = r4(c);
-            acc.worst[sg.cls] = { tag, seat: i, part: sg.part, t: r4(t), p: V3(p), clear: r4(c), g: av.gestureName || null, clip: av.actor?.action || null, gt: av.engine.g ? r4(av.engine.g.t) : null, ctx: av.engine.g ? { pickT: av.engine.ctx.pickT, pushT: av.engine.ctx.pushT, pushMode: av.engine.ctx.pushMode, chipYaw: av.engine.ctx.chipYaw, betYaw: av.engine.ctx.betYaw } : null, wr: sg.cls === 'hand' || sg.cls === 'forearm' ? V3(sg.a) : null, el: V3(sg.b) };
-          }
-          if (c < -0.002) acc.viol[sg.cls] = (acc.viol[sg.cls] || 0) + 1;
-          if (c < -0.0025 && (sg.cls === 'hand' || sg.cls === 'forearm') && acc.events.length < 30) {
-            acc.events.push({ part: sg.part, cls: sg.cls, c: r4(c), seat: i, t: r4(t), p: V3(p), g: av.gestureName || null, gt: av.engine.g ? r4(av.engine.g.t) : null, outT: r4(av.engine.outT || 0), it: av.engine._itLog || null, rest0: !!av.engine.rest });
-          }
-          if (c < -0.12 && sg.cls === 'hand' && acc.events.length < 60 && sg.part.endsWith('-finger')) {
-            acc.events.push({ t: r4(performance.now() / 1000), seat: i, part: sg.part, clear: r4(c), p: V3(p), g: av.gestureName || null, clip: av.actor?.action || null, gt: av.engine.g ? r4(av.engine.g.t) : null, mode: av.engine.ctx.pushMode || null });
-          }
-          if ((sg.cls === 'hand' || sg.cls === 'forearm' || sg.cls === 'elbow') && inside(p.x, p.z, PC.aF, PC.bF)) {
-            const fc = p.y - PC.feltY - sg.r;
-            if (fc < acc.feltMin) acc.feltMin = r4(fc);
-          }
-        }
-      }
-      if (tag === 'idle') {
-        const tr = acc.track[i] || (acc.track[i] = []);
-        if (tr.length < 140) {
-          const q = (v) => { if (!v) return null; const w = v.clone(); av.root.worldToLocal(w); return [+w.x.toFixed(3), +w.y.toFixed(3), +w.z.toFixed(3)]; };
-          tr.push([r4(performance.now() / 1000), q(B('Bip01_L_Hand')), q(B('Bip01_R_Hand')), q(B('Bip01_Head')), q(B('Bip01_Pelvis')), av.gestureName || null]);
-        }
-      }
-      // chip-action reach accuracy: wrist distance to the active pick/push target
-      {
-        const g = av.engine && av.engine.g, ctx0 = av.engine && av.engine.ctx, rest0 = av.engine && av.engine.rest;
-        const inWin = g && ((g.name === 'betPush' && g.t > 0.32 && g.t < 0.55) || ((g.name === 'call' || g.name === 'bet' || g.name === 'raise' || g.name === 'allin') && g.t > 0.36 && g.t < g.def.dur - 0.05));
-        if (inWin && ctx0 && rest0) {
-          const tgt = g.name === 'betPush' ? ctx0.pushT : ctx0.pickT;
-          if (tgt) {
-            const wr = B('Bip01_R_Hand');
-            if (wr) {
-              const w = new THREE.Vector3(tgt[0], tgt[1], tgt[2] + (rest0.bodyOffset || 0)); av.root.localToWorld(w);
-              const err = Math.hypot(wr.x - w.x, wr.y - w.y, wr.z - w.z);
-              const rch = acc.reach; rch.n++; rch.sumErr += err;
-              if (err > rch.maxErr) { rch.maxErr = r4(err); rch.worst = { tag, seat: i, g: g.name, err: r4(err) }; }
-              if (!rch.samples) rch.samples = [];
-              if (rch.samples.length < 40) rch.samples.push({ s: i, g: g.name, gt: r4(g.t), err: r4(err), wr: V3(wr), tg: V3(w), mode: g.name === 'betPush' ? ctx0.pushMode : null, lean: +(av.engine.rest ? av.engine.rest.lean : 0).toFixed(2), lift: av.engine._lastRes && av.engine._lastRes.R ? +(av.engine._lastRes.R.lift || 0).toFixed(3) : null, cl: av.engine._lastRes && av.engine._lastRes.R ? av.engine._lastRes.R.cl : null, post: av.engine._itLog && av.engine._itLog[0] ? av.engine._itLog[0].post : null, itn: av.engine._itLog ? av.engine._itLog.length : 0 });
-            }
-          }
-        }
-      }
-      if (tag === 'idle' && !acc.restPose[i]) {
-        const loc = (v) => { if (!v) return null; const q = v.clone(); av.root.worldToLocal(q); return [+q.x.toFixed(3), +q.y.toFixed(3), +q.z.toFixed(3)]; };
-        let restErr = null;
-        if (av.engine && av.engine.rest) {
-          const rW = B('Bip01_R_Hand'), rL = B('Bip01_L_Hand');
-          restErr = {};
-          if (rW) { const t = av.engine.rest.sides.R.T; const w = new THREE.Vector3(t[0], t[1], t[2] + (av.engine.rest.bodyOffset || 0)); av.root.localToWorld(w); restErr.R = r4(Math.hypot(rW.x - w.x, rW.y - w.y, rW.z - w.z)); const lr = av.engine._lastRes && av.engine._lastRes.R; if (lr) { const pv = new THREE.Vector3(lr.W[0], lr.W[1], lr.W[2]); av.root.localToWorld(pv); restErr.predR = r4(Math.hypot(rW.x - pv.x, rW.y - pv.y, rW.z - pv.z)); restErr.TW = r4(Math.hypot(pv.x - w.x, pv.y - w.y, pv.z - w.z)); restErr.reach = r4(lr.reach); restErr.rawD = r4(lr.rawD); const eB = B('Bip01_R_Forearm'), sB = B('Bip01_R_UpperArm'); if (eB && lr.E) { const pe = new THREE.Vector3(lr.E[0], lr.E[1], lr.E[2]); av.root.localToWorld(pe); restErr.predER = r4(Math.hypot(eB.x - pe.x, eB.y - pe.y, eB.z - pe.z)); } if (sB) { const pS = av.root.worldToLocal(sB.clone()); restErr.shoulder = [+pS.x.toFixed(3), +pS.y.toFixed(3), +pS.z.toFixed(3)]; if (lr.S) { const pv2 = new THREE.Vector3(lr.S[0], lr.S[1], lr.S[2]); av.root.localToWorld(pv2); restErr.shoulderErr = r4(Math.hypot(sB.x - pv2.x, sB.y - pv2.y, sB.z - pv2.z)); restErr.S_pred = lr.S.map(r4); } } } }
-          if (rL) { const t = av.engine.rest.sides.L.T; const w = new THREE.Vector3(t[0], t[1], t[2] + (av.engine.rest.bodyOffset || 0)); av.root.localToWorld(w); restErr.L = r4(Math.hypot(rL.x - w.x, rL.y - w.y, rL.z - w.z)); }
-        }
-        acc.restPose[i] = {
-          wristR: loc(B('Bip01_R_Hand')), wristL: loc(B('Bip01_L_Hand')), elbowR: loc(B('Bip01_R_Forearm')), elbowL: loc(B('Bip01_L_Forearm')),
-          finger2R: loc(B('Bip01_R_Finger2')), finger2L: loc(B('Bip01_L_Finger2')),
-          thighR: loc(B('Bip01_R_Thigh')), calfR: loc(B('Bip01_R_Calf')), footR: loc(B('Bip01_R_Foot')),
-          thighL: loc(B('Bip01_L_Thigh')), calfL: loc(B('Bip01_L_Calf')), footL: loc(B('Bip01_L_Foot')),
-          shoulderR: loc(B('Bip01_R_UpperArm')), head: loc(hd), headWorld: hd ? V3(hd) : null,
-          wristRWorld: B('Bip01_R_Hand') ? V3(B('Bip01_R_Hand')) : null, wristLWorld: B('Bip01_L_Hand') ? V3(B('Bip01_L_Hand')) : null,
-          root: V3(av.root.position), fwd: r4(av.sway.position.z), raise: r4(av.sway.position.y),
-          dbg: av.engine && av.engine._dbgArm ? { L: av.engine._dbgArm('L'), R: av.engine._dbgArm('R'), it: av.engine._itLog || null } : null, rest: av.engine && av.engine.rest ? { forward: r4(av.engine.rest.forward), lean: r4(av.engine.rest.lean), yaw: r4(av.engine.rest.yaw), anchor: av.engine.rest.anchor.map(r4), T_R: av.engine.rest.sides.R.T.map(r4), T_L: av.engine.rest.sides.L.T.map(r4) } : null, restErr,
-        };
-      }
-      // per-seat worst over the whole run
-      let sm = acc.seatMin[i];
-      if (!sm) sm = acc.seatMin[i] = { hand: 9, forearm: 9, elbow: 9, torso: 9, head: 9 };
-      for (const sg of segs) {
-        if (!(sg.cls in sm)) continue;
-        for (let k = 0; k <= 4; k++) {
-          const t = k / 4;
-          p.set(sg.a.x + (sg.b.x - sg.a.x) * t, sg.a.y + (sg.b.y - sg.a.y) * t, sg.a.z + (sg.b.z - sg.a.z) * t);
-          const c = pcPointClear(sg.cls, p, sg.r);
-          if (c < sm[sg.cls]) sm[sg.cls] = r4(c);
-        }
-      }
-    }
-    pcChips(world, acc, tag);
-  }
-
-  function pcChipRectOverlap(x, z, R, cx, cz, hw, hh, yaw = 0) {   // circle (stack) vs oriented card/plaque rect
-    const dx = x - cx, dz = z - cz, c = Math.cos(yaw), s = Math.sin(yaw);
-    const lx = dx * c - dz * s, lz = dx * s + dz * c;
-    const ox = Math.max(0, Math.abs(lx) - hw), oz = Math.max(0, Math.abs(lz) - hh);
-    return R - Math.hypot(ox, oz);
-  }
-  function pcChips(world, acc, tag) {
-    if (!world.table || !world.chips) return;
-    const a = acc.chips; a.samples++;
-    const n = world.seatCount, R = PC.stackR;
-    const stacks = [];
-    const push = (type, seat, g) => {
-      if (!g) return; g.updateWorldMatrix(true, false);
-      const v = new THREE.Vector3(); g.getWorldPosition(v);
-      stacks.push({ type, seat, x: v.x, y: v.y, z: v.z, h: g.userData && g.userData.height ? g.userData.height : 0 });
-    };
-    if (world.reserves) for (let i = 0; i < n; i++) { const r = world.reserves[i]; if (r && r.group) push('reserve', i, r.group); }
-    if (world.bets) for (let i = 0; i < n; i++) { const b = world.bets[i]; if (b && b.stack) push('bet', i, b.stack); }
-    if (world.potStack) for (const c of world.potStack.children) if (c.isGroup) push('pot', -1, c);
-    if (world._winStacks) for (const g of world._winStacks) push('win', -1, g);
-    // exclusion zones
-    const rects = [], circles = [];
-    if (world.table.potLabel && world.table.potLabel.sprite && world.table.potLabel.sprite.visible) {
-      const w = world.table.potLabel.worldW, h = world.table.potLabel.worldH;
-      rects.push({ name: 'potLabel', x: TABLE.pot.x, z: TABLE.potLabelZ, hw: w / 2, hh: h / 2, yaw: 0 });
-    }
-    if (world.table.button && world.table.button.visible) circles.push({ name: 'button', x: world.table.button.position.x, z: world.table.button.position.z, r: 0.052 });
-    for (let k = 0; k < (world.board ? world.board.length : 0); k++) { const bp = world.table.boardPos(k); rects.push({ name: 'board' + k, x: bp.x, z: bp.z, hw: 0.085, hh: 0.119, yaw: 0 }); }
-    if (world.holeCards) for (let i = 0; i < n; i++) {
-      const arr = world.holeCards[i] || [];
-      for (let k = 0; k < arr.length; k++) { const m = arr[k]; if (!m) continue; rects.push({ name: 'hole' + i + '.' + k, x: m.position.x, z: m.position.z, hw: 0.085, hh: 0.119, yaw: m.rotation ? (m.rotation.y || 0) : 0 }); }
-    }
-    // static felt props (same formulas as table3d: two drinks + bottle between the seats left of hero)
-    if (n > 2) {
-      const mid = T3.seatAngle(1, n) / 2, rr = 0.93;
-      circles.push({ name: 'drink+', x: TABLE.aFelt * rr * Math.sin(mid), z: TABLE.bFelt * rr * Math.cos(mid), r: 0.05 });
-      circles.push({ name: 'drink-', x: -TABLE.aFelt * rr * Math.sin(mid), z: TABLE.bFelt * rr * Math.cos(mid), r: 0.05 });
-      const ba = (T3.seatAngle(1, n) + T3.seatAngle(2, n)) / 2;
-      circles.push({ name: 'bottle', x: TABLE.aFelt * 0.86 * Math.sin(ba), z: TABLE.bFelt * 0.86 * Math.cos(ba), r: 0.055 });
-    }
-    for (const st of stacks) {
-      a.stacks++; a.types[st.type] = (a.types[st.type] || 0) + 1;
-      const m = ellipseDist(st.x, st.z, PC.aF, PC.bF) - R;
-      if (m < a.minMarginRaw) a.minMarginRaw = r4(m);
-      if (m < a.minMargin) { a.minMargin = r4(m); a.worstMargin = { type: st.type, seat: st.seat, x: r4(st.x), z: r4(st.z), margin: r4(m) }; }
-      if (m < PC.minMargin) a.marginViol = (a.marginViol || 0) + 1;
-      const bot = st.y - PC.feltY;
-      if (bot < a.minBottom) { a.minBottom = r4(bot); a.minBottomInfo = { type: st.type, seat: st.seat, y: r4(st.y) }; }
-      if (bot < -0.0005) a.bottomViol = (a.bottomViol || 0) + 1;
-      // resting stacks only: piles in flight (bet tween / awardPot arc) are allowed above the table and are checked when landed
-      const resting = (st.y - PC.feltY) < 0.03;
-      const hit = (zone, depth) => {
-        if (depth <= 0.0005) return;
-        a.overlaps[zone] = (a.overlaps[zone] || 0) + 1;
-        if (!a.worstOverlap || depth > a.worstOverlap.depth) a.worstOverlap = { zone, type: st.type, seat: st.seat, depth: r4(depth), p: [r4(st.x), r4(st.z)] };
-      };
-      if (resting) {
-        for (const rc of rects) hit(rc.name, pcChipRectOverlap(st.x, st.z, R, rc.x, rc.z, rc.hw, rc.hh, rc.yaw));
-        for (const ci of circles) hit(ci.name, R + ci.r - Math.hypot(st.x - ci.x, st.z - ci.z));
-      }
-      for (let j = 0; j < stacks.length; j++) {
-        const o = stacks[j]; if (o === st) continue;
-        if (!resting || (o.y - PC.feltY) >= 0.03) continue;
-        if ((st.type === 'reserve' && o.type === 'bet' && st.seat === o.seat) || (o.type === 'reserve' && st.type === 'bet' && st.seat === o.seat)) continue;   // a bet lifting off / landing on its own reserve
-        const dv = Math.min(st.y + st.h, o.y + o.h) - Math.max(st.y, o.y);
-        if (dv <= 0.001) continue;                       // vertically stacked piles (awardPot landY) are not overlapping
-        hit('stack', 2 * R - 0.006 - Math.hypot(st.x - o.x, st.z - o.z));
-      }
-    }
-    // layout check of the resting spots (reserve + bet + pot) even when stacks are absent
-    if (W.reserveSpot && W.betSpot && (tag === 'idle' || (tag || '').startsWith('chips:'))) {
-      const spots = [];
-      for (let i = 0; i < n; i++) {
-        const rs = W.reserveSpot(i, n), bs = W.betSpot(i, n);
-        spots.push({ name: 'reserve' + i, x: rs.x, z: rs.z }); spots.push({ name: 'bet' + i, x: bs.x, z: bs.z });
-      }
-      spots.push({ name: 'pot', x: TABLE.pot.x, z: TABLE.pot.z });
-      a.layout = a.layout || { minMargin: 9, worst: null, bad: {} };
-      for (const sp of spots) {
-        const m = ellipseDist(sp.x, sp.z, PC.aF, PC.bF) - R;
-        if (m < a.layout.minMargin) { a.layout.minMargin = r4(m); a.layout.worst = { name: sp.name, x: r4(sp.x), z: r4(sp.z), margin: r4(m) }; }
-        if (m < PC.minMargin) a.layout.bad[sp.name] = r4(m);
-        for (const rc of rects) { const d = pcChipRectOverlap(sp.x, sp.z, R, rc.x, rc.z, rc.hw, rc.hh, rc.yaw); if (d > 0.0005) { a.layout.bad[sp.name + '/' + rc.name] = r4(d); } }
-        for (const ci of circles) { const d = R + ci.r - Math.hypot(sp.x - ci.x, sp.z - ci.z); if (d > 0.0005) a.layout.bad[sp.name + '/' + ci.name] = r4(d); }
-        for (const o of spots) {
-          if (o === sp) continue;
-          if (sp.name.startsWith('reserve') && o.name.startsWith('reserve')) continue;
-          const d = 2 * R + 0.004 - Math.hypot(sp.x - o.x, sp.z - o.z);
-          if (d > 0.0005) a.layout.bad[sp.name + '/' + o.name] = r4(d);
-        }
-      }
-    }
-  }
-
-  function camLook(world, cp, tg, fov = 42) {
+  const CHIP_R = CH.CHIP_R;
+  const TH = { wristSpeed: 5.6, wristAccel: 260, emoteSpeed: 11.5, emoteAccel: 720, minWW: 0.012, minClear: -0.001, tipGap: 0.035, wristErr: 0.04, handOverBet: 0.075, stackOverlap: 0.004, payoutGap: 0.0018, handHover: 0.014, animCpuMs: 8.0 };
+  const out = { thresholds: TH, layout: {}, chairs: {}, idle: {}, motion: {}, emotes: [], actions: {}, chips: {}, perf: {}, ten: {}, plo: {}, fails: [] };
+  let mode = 'full';
+  try { const raw = await window.pkrAPI.read('posecheck.json'); if (raw) { const j = JSON.parse(raw); if (j && j.mode) mode = j.mode; } } catch (e) { /* default full */ }
+  const fail = (name, detail) => { const m = name + ': ' + detail; out.fails.push(m); errors.push('posecheck: ' + m); };
+  const frame = () => new Promise((res) => requestAnimationFrame(res));
+  const camLook = (world, cp, tg, fov = 42) => {
     if (!world) return;
     world.setDynamicCamera(false);
     const dx = cp[0] - tg[0], dy = cp[1] - tg[1], dz = cp[2] - tg[2];
     const dist = Math.hypot(dx, dy, dz);
     const goal = { tx: tg[0], ty: tg[1], tz: tg[2], yaw: Math.atan2(dx, dz), pitch: Math.asin(dy / dist), dist, fov };
     world.camGoal = { ...goal }; world.camState = { ...goal }; world.camK = 9;
+  };
+
+  // ---------------------------------------------------------------- pure geometry helpers
+  const CARD_HW = 0.086, CARD_HH = 0.120;
+  const PLAQUE = { hw: TABLE.potLabelW / 2, hh: TABLE.potLabelW * (100 / 360) / 2 };
+  const corners = (r) => {
+    const c = Math.cos(r.yaw || 0), s = Math.sin(r.yaw || 0), o = [];
+    for (const [lx, lz] of [[-r.hw, -r.hh], [r.hw, -r.hh], [r.hw, r.hh], [-r.hw, r.hh]]) o.push([r.x + lx * c + lz * s, r.z - lx * s + lz * c]);
+    return o;
+  };
+  const polyDepth = (A, B) => {               // SAT depth of two convex quads (arrays of [x,z])
+    let minOv = 1e9;
+    for (const P of [A, B]) for (let i = 0; i < P.length; i++) {
+      const p = P[i], q = P[(i + 1) % P.length]; let nx = -(q[1] - p[1]), nz = q[0] - p[0]; const l = Math.hypot(nx, nz) || 1; nx /= l; nz /= l;
+      let amin = 1e9, amax = -1e9, bmin = 1e9, bmax = -1e9;
+      for (const v of A) { const d = v[0] * nx + v[1] * nz; if (d < amin) amin = d; if (d > amax) amax = d; }
+      for (const v of B) { const d = v[0] * nx + v[1] * nz; if (d < bmin) bmin = d; if (d > bmax) bmax = d; }
+      const ov = Math.min(amax, bmax) - Math.max(amin, bmin);
+      if (ov <= 0) return 0;
+      if (ov < minOv) minOv = ov;
+    }
+    return minOv;
+  };
+  const rectDepth = (a, b) => polyDepth(corners(a), corners(b));
+  const circleRectDepth = (x, z, r, rc) => {
+    const c = Math.cos(rc.yaw || 0), s = Math.sin(rc.yaw || 0), dx = x - rc.x, dz = z - rc.z;
+    const lx = dx * c - dz * s, lz = dx * s + dz * c;
+    const ox = Math.max(0, Math.abs(lx) - rc.hw), oz = Math.max(0, Math.abs(lz) - rc.hh);
+    return r - Math.hypot(ox, oz);
+  };
+  const ellD = (x, z, a, b) => TF.ellipseDist(x, z, a, b, 96);
+  const seatPosOf = (i, n) => T3.seatPos(i, n);
+  const facingOf = (i, n) => T3.seatFacing(i, n);
+
+  // ---------------------------------------------------------------- 1. layout allocator sweep (pure; 6/9/10 seats)
+  const BTN_R = 0.052;
+  function checkLayout(n) {
+    const L = T3.feltLayout(n), ST = T3.LAYOUT_STACK_R;
+    const circles = [], rects = [];
+    for (let i = 0; i < n; i++) {
+      circles.push({ name: 'reserve' + i, x: L.reserve[i].x, z: L.reserve[i].z, r: ST, kind: 'spot' });
+      circles.push({ name: 'bet' + i, x: L.bet[i].x, z: L.bet[i].z, r: ST, kind: 'spot' });
+      circles.push({ name: 'button' + i, x: L.button[i].x, z: L.button[i].z, r: BTN_R, kind: 'button' });
+    }
+    circles.push({ name: 'pot', x: TABLE.pot.x, z: TABLE.pot.z, r: ST, kind: 'pot' });
+    for (const p of L.props) circles.push({ name: 'prop:' + p.name, x: p.x, z: p.z, r: p.r, kind: 'prop' });
+    for (let i = 0; i < n; i++) circles.push({ name: 'collect' + i, x: L.collect[i].x, z: L.collect[i].z, r: ST, kind: 'collect' });
+    rects.push({ name: 'plaque', x: 0, z: TABLE.potLabelZ, hw: PLAQUE.hw, hh: PLAQUE.hh, yaw: 0, kind: 'static' });
+    for (let k = 0; k < 5; k++) rects.push({ name: 'board' + k, x: (k - 2) * TABLE.boardSpacing, z: TABLE.boardZ, hw: CARD_HW + 0.003, hh: CARD_HH + 0.003, yaw: 0, kind: 'static' });
+    for (const cnt of [2, 4]) for (let i = 0; i < n; i++) for (let k = 0; k < cnt; k++) { const c = L.cards[cnt].bySeat[i][k]; rects.push({ name: 'hole' + cnt + '.' + i + '.' + k, x: c.x, z: c.z, hw: CARD_HW, hh: CARD_HH, yaw: c.yaw, kind: 'cards' + cnt, seat: i }); }
+    const bad = [];
+    let minMargin = 9, worstM = null;
+    for (const c of circles) { const m = ellD(c.x, c.z, TABLE.aFelt, TABLE.bFelt) - c.r; if (m < minMargin) { minMargin = m; worstM = { name: c.name, m: r4(m) }; } if (m < 0.012) bad.push(c.name + ' feltMargin ' + r4(m)); }
+    for (const rc of rects) { let m = 9; for (const p of corners(rc)) m = Math.min(m, ellD(p[0], p[1], TABLE.aFelt, TABLE.bFelt)); if (m < minMargin) { minMargin = m; worstM = { name: rc.name, m: r4(m) }; } if (m < 0.003) bad.push(rc.name + ' feltMargin ' + r4(m)); }
+    for (let a = 0; a < circles.length; a++) for (let b = a + 1; b < circles.length; b++) {
+      const A = circles[a], B = circles[b];
+      const d = A.r + B.r + 0.003 - Math.hypot(A.x - B.x, A.z - B.z);
+      if (d > 0.0005) bad.push(A.name + '/' + B.name + ' circ ' + r4(d));
+    }
+    for (const c of circles) for (const rc of rects) { const d = circleRectDepth(c.x, c.z, c.r, rc); if (d > 0.0005) bad.push(c.name + '/' + rc.name + ' ' + r4(d)); }
+    for (let a = 0; a < rects.length; a++) for (let b = a + 1; b < rects.length; b++) {
+      const A = rects[a], B = rects[b];
+      if (A.kind === 'cards2' && B.kind === 'cards4') continue;   // not used in the same hand
+      if (B.kind === 'cards2' && A.kind === 'cards4') continue;
+      if (A.kind === B.kind && A.kind !== 'static' && A.seat === B.seat) continue;   // a player's own hole cards are fanned
+      const d = rectDepth(A, B);
+      if (d > 0.0005) bad.push(A.name + '/' + B.name + ' rect ' + r4(d));
+    }
+    out.layout[n] = { kR2: L.cards[2].kR, kR4: L.cards[4].kR, spacing4: L.cards[4].spacing, nCircles: circles.length, nRects: rects.length, minMargin: r4(minMargin), worstMargin: worstM, conflicts: bad.length, sample: bad.slice(0, 6) };
+    if (bad.length) fail('layout ' + n + ' seats', bad.length + ' conflicts e.g. ' + bad.slice(0, 5).join('; '));
+    // chairs: footprints must not overlap each other at any seat count
+    const s = TABLE.chair.scale, hw = (TABLE.chair.width / 2 + 0.02) * s, z0 = (TABLE.chair.backZ - 0.10) * s, z1 = (TABLE.chair.armZ1 + 0.03) * s;   // footprint from the canonical chair spec
+    const chairPoly = (i) => { const p = seatPosOf(i, n), ry = facingOf(i, n), c = Math.cos(ry), sn = Math.sin(ry); return [[-hw, z0], [hw, z0], [hw, z1], [-hw, z1]].map(([lx, lz]) => [p.x + lx * c + lz * sn, p.z - lx * sn + lz * c]); };
+    const polys = []; for (let i = 0; i < n; i++) polys.push(chairPoly(i));
+    let maxChairOv = 0, minChairGap = 9, worstPair = null;
+    for (let a = 0; a < n; a++) for (let b = a + 1; b < n; b++) {
+      const ov = polyDepth(polys[a], polys[b]);
+      if (ov > maxChairOv) maxChairOv = ov;
+      let gap = 9; for (const pa of polys[a]) for (const pb of polys[b]) gap = Math.min(gap, Math.hypot(pa[0] - pb[0], pa[1] - pb[1])); if (gap < minChairGap) { minChairGap = gap; worstPair = [a, b]; }
+      if (ov > 0.002) bad.push('chair' + a + '/chair' + b + ' overlap ' + r4(ov));
+    }
+    // chairs vs pedestal base/footrest (front of the chair must stay clear of the pedestal plinth + footrest ring)
+    let minPedGap = 9;
+    for (let i = 0; i < n; i++) for (const p of polys[i]) minPedGap = Math.min(minPedGap, -ellD(p[0], p[1], 0.78 + 0.03, 0.46 + 0.03));
+    out.chairs[n] = { maxOverlap: r4(maxChairOv), bboxGap: r4(minChairGap), worstPair, pedestalClear: r4(minPedGap) };
+    if (maxChairOv > 0.002) fail('chairs ' + n, 'seat chairs overlap ' + r4(maxChairOv));
+    if (minPedGap < 0.005) fail('chairs ' + n, 'chair reaches pedestal ' + r4(minPedGap));
   }
-  async function dismissBust() {
-    for (let k = 0; k < 4; k++) { if (handleBustModal()) await delay(200); else break; }
-    const md = document.querySelector('.modal-wrap, .modal'); if (md) await delay(400);
-  }
-  async function idleShots(tag, seatCount) {
-    let world = app.store.world; if (!world || world.mode !== 'table') return;
-    await dismissBust();
-    // the close-up hides every name plate so the hands/rail are unobstructed
-    world.setCameraPreset('hero'); await delay(750); await shot('idle' + seatCount + '-hero', 140);
-    world.setCameraPreset('top'); await delay(750); await shot('idle' + seatCount + '-top', 140);
-    world.setDynamicCamera(false);
-    camLook(world, [4.3, 1.85, 0.35], [0, 0.93, 0]); await delay(260); await shot('idle' + seatCount + '-side', 140);
-    camLook(world, [-4.0, 1.75, -1.6], [0, 0.92, 0]); await delay(260); await shot('idle' + seatCount + '-side2', 140);
-    // close view on the corner seat 1 (rest hands on the rail)
-    const p = T3.seatPos(1, seatCount), r = Math.hypot(p.x, p.z) || 1, tx = -p.x / r, tz = -p.z / r, rx = -p.z / r, rz = p.x / r;
-    const plHidden = [];
-    if (world.table && world.table.plates) for (const pl of world.table.plates) { if (pl && pl.sprite && pl.sprite.visible) { pl.sprite.visible = false; plHidden.push(pl); } }
-    camLook(world, [p.x - tx * 0.10 + rx * 0.72, 1.42, p.z - tz * 0.10 + rz * 0.72], [p.x + tx * 0.58, 0.90, p.z + tz * 0.58], 40);
-    await delay(260); await shot('idle' + seatCount + '-seat1close', 110);
-    for (const pl of plHidden) pl.sprite.visible = true;
-    world.setCameraPreset('hero'); await delay(650);
-  }
-  async function startCash(kind) {
-    await app.navigate('lobby', { tab: 'cash' }, { force: true });
-    await delay(300);
+  checkLayout(6); checkLayout(9); checkLayout(10);
+
+  // ---------------------------------------------------------------- avatar vertex sampling (real skinned vertices)
+  const groupOf = (name) => {
+    if (!name) return 'other';
+    if (/Finger\d|_Hand$/.test(name)) return 'hand';
+    if (/_Forearm$/.test(name)) return 'forearm';
+    if (/_UpperArm$/.test(name)) return 'upperarm';
+    if (/Clavicle/.test(name)) return 'shoulder';
+    if (/Head$/.test(name)) return 'head';
+    if (/Neck$/.test(name)) return 'neck';
+    if (/Pelvis/.test(name)) return 'pelvis';
+    if (/Spine/.test(name)) return 'torso';
+    if (/_Thigh$/.test(name)) return 'thigh';
+    if (/_Calf$/.test(name)) return 'calf';
+    if (/_Foot$|_Toe/.test(name)) return 'foot';
+    return 'other';
+  };
+  const _miCache = new WeakMap();
+  const meshInfo = (av) => {
+    let mi = _miCache.get(av); if (mi) return mi;
+    mi = []; av.root.updateMatrixWorld(true);
+    av.actor.root.traverse((o) => {
+      if (!o.isSkinnedMesh) return;
+      const geo = o.geometry, n = geo.attributes.position.count, si = geo.attributes.skinIndex, sw = geo.attributes.skinWeight;
+      if (!si || !sw) return;
+      const dom = new Uint16Array(n);
+      for (let i = 0; i < n; i++) { let b = -1, bw = -1; for (let k = 0; k < 4; k++) { const w = sw.getComponent(i, k); if (w > bw) { bw = w; b = si.getComponent(i, k); } } dom[i] = b; }
+      const names = o.skeleton.bones.map((b) => (b.name || '').replaceAll(' ', '_'));
+      mi.push({ mesh: o, n, dom, names });
+    });
+    _miCache.set(av, mi); return mi;
+  };
+  const _v = new THREE.Vector3();
+  const newAcc = () => ({ minClear: 9, worst: null, viol: 0, byGroup: {}, frames: 0 });
+  const sampleAvatar = (av, mi, n, acc) => {
+    av.root.updateMatrixWorld(true);
+    let min = 9, worst = null;
+    for (const sm of mi) {
+      const mw = sm.mesh.matrixWorld;
+      for (let i = 0; i < sm.n; i++) {
+        sm.mesh.getVertexPosition(i, _v); _v.applyMatrix4(mw);
+        const x = _v.x, y = _v.y, z = _v.z;
+        if (y > 0.90 || y < 0.02 || Math.abs(x) > 3.6 || Math.abs(z) > 2.9) continue;   // above every solid / outside
+        const c = TF.solidClear(x, y, z, 0, n);
+        if (c < min) { const g = groupOf(sm.names[sm.dom[i]]); min = c; worst = { c: +c.toFixed(4), p: [+x.toFixed(4), +y.toFixed(4), +z.toFixed(4)], bone: sm.names[sm.dom[i]], group: g }; }
+        if (c < -0.001) { const g = groupOf(sm.names[sm.dom[i]]); acc.viol++; acc.byGroup[g] = (acc.byGroup[g] || 0) + 1; }
+        if (c < acc.minClear) { acc.minClear = c; acc.worst = { c: +c.toFixed(4), p: [+x.toFixed(4), +y.toFixed(4), +z.toFixed(4)], bone: sm.names[sm.dom[i]], group: groupOf(sm.names[sm.dom[i]]), seat: av.seatIndex, model: av.modelId }; }
+      }
+    }
+    return { min, worst };
+  };
+  const handVerts = (av, mi, fn) => {
+    av.root.updateMatrixWorld(true);
+    for (const sm of mi) {
+      const mw = sm.mesh.matrixWorld;
+      for (let i = 0; i < sm.n; i++) {
+        const nm = sm.names[sm.dom[i]]; if (!/Finger\d|_Hand$/.test(nm)) continue;
+        sm.mesh.getVertexPosition(i, _v); _v.applyMatrix4(mw);
+        fn(_v.x, _v.y, _v.z);
+      }
+    }
+  };
+  const wristW = (av, side) => { const b = av.actor.bones.get('Bip01_' + side + '_Hand'); const v = new THREE.Vector3(); b.getWorldPosition(v); return v; };
+
+  // ---------------------------------------------------------------- session helpers
+  const stopSession = async (sess, world) => {
+    try {
+      clearTimeout(sess.nextHandTimer); sess.nextHandTimer = null;
+      sess.q.length = 0; sess.w = async () => 0; sess.wTimeout = 5;
+      if (sess.setTurbo) sess.setTurbo(false);
+      if (world && typeof world.setSpeed === 'function') world.setSpeed(1);
+    } catch (e) { /* ignore */ }
+    try { world.clearHand(); } catch (e) { /* ignore */ }
+    await delay(2500);
+  };
+  const enterCash = async (seatsWanted, variantRe, { turbo = false } = {}) => {
+    await leaveTableFully(ctx);
+    await app.navigate('lobby', { tab: 'cash' }, { force: true }); await delay(280);
     const rows = Array.from(document.querySelectorAll('#cash-list .trow'));
     let row = null;
     for (const r of rows) {
       const g = (r.querySelector('.c-game') || {}).textContent || '', s = (r.querySelector('.c-stakes') || {}).textContent || '', cs = (r.querySelector('.c-seats') || {}).textContent || '';
-      if (s !== '$0.02/$0.05') continue;
-      if (kind === '10' && cs === '10' && /Hold/.test(g)) { row = r; break; }
-      if (kind === 'plo' && cs === '6' && /Omaha/.test(g)) { row = r; break; }
-      if (kind === '6' && cs === '6' && /Hold/.test(g)) { row = r; break; }
+      if (s === '$0.02/$0.05' && cs === String(seatsWanted) && variantRe.test(g)) { row = r; break; }
     }
-    if (!row) throw new Error('posecheck: table row not found for ' + kind + ' (' + rows.map((r) => [r.querySelector('.c-stakes').textContent, r.querySelector('.c-game').textContent, r.querySelector('.c-seats').textContent].join(' ')).join(' | ') + ')');
-    row.click(); await delay(160);
-    const join = document.getElementById('cash-join');
-    if (!join || join.disabled) throw new Error('posecheck: join disabled');
-    join.click();
+    if (!row) throw new Error('posecheck: cash row not found ' + seatsWanted + ' ' + variantRe);
+    row.click(); await delay(160); document.getElementById('cash-join').click();
     await ctx.waitFor(() => { const s = app.getState().session; return s && !s.closed; }, 25000, 'table session');
     const sess = app.store.session;
-    sess.setTurbo && sess.setTurbo(true);
-    return sess;
-  }
-  async function waitAvatars(world, n, timeout = 20000) {
-    const t0 = Date.now();
-    while (Date.now() - t0 < timeout) {
-      if (world && world.mode === 'table' && world.avatars && world.avatars.filter(Boolean).length >= n && world._avatarAssetsReady) return true;
-      await delay(80);
-    }
-    return false;
-  }
-
-  const out = { mode, scenes: {}, errors: [] };
-  const acc6 = newAcc();
-  let samplerOn = false, samplerTag = 'idle', samplerP = null;
-  const startSampler = (acc) => {
-    { const w0 = app.store.world; if (w0 && w0.avatars) for (const av of w0.avatars) if (av && av.engine) av.engine.debugLog = true; }
-    samplerOn = true;
-    samplerP = (async () => {
-      while (samplerOn) {
-        const t0 = performance.now();
-        try { pcSample(app.store.world, acc, samplerTag); } catch (e) { errors.push('posecheck sample: ' + ((e && e.message) || e)); }
-        const used = performance.now() - t0;
-        await delay(Math.max(20, 70 - used));
-      }
-    })();
-  };
-  const stopSampler = async () => { samplerOn = false; if (samplerP) { try { await samplerP; } catch (e) { /* ignore */ } samplerP = null; } };
-
-  try {
-    // ---- Scene 1: 6-seat NLHE, one full auto hand + clean idle ----
-    const sess6 = await startCash('6');
     const world = app.store.world;
-    if (!(await waitAvatars(world, 6))) errors.push('posecheck: 6-seat avatars not ready');
-    sess6.heroAuto = makeHeroPolicy(app.info.seed); sess6.heroAutoDelay = 60;
-    startSampler(acc6);
-    samplerTag = 'hand';
-    // wait for the first hand to finish (or 100 s)
-    const tH0 = Date.now();
-    while (Date.now() - tH0 < 100000) {
-      const s = app.getState().session;
-      if (!s || s.closed) break;
-      if (s.handNo >= 1 && s.handOver && !s.pumping && s.queue === 0) break;
-      handleBustModal();
-      await delay(120);
-    }
-    try { clearTimeout(sess6.nextHandTimer); sess6.nextHandTimer = null; } catch (e) { /* ignore */ }
-    await delay(500);
-    await dismissBust();
-    samplerTag = 'idle'; await delay(mode === 'idle' ? 6600 : 1800);
-    await stopSampler();
-    out.scenes.sixSeats = { frames: acc6.frames, tags: acc6.tags, min: acc6.min, minByTag: acc6.minByTag, feltMin: acc6.feltMin, viol: acc6.viol, worst: acc6.worst, restPose: acc6.restPose, chips: acc6.chips, reach: acc6.reach, aboveTop: acc6.aboveTop, idleWorst: acc6.idleWorst, track: mode === 'idle' ? acc6.track : undefined, events: acc6.events };
-    await idleShots('6', 6);
+    { const t0 = Date.now(); while (Date.now() - t0 < 25000) { if (world && world.mode === 'table' && world.avatars && world.avatars.filter(Boolean).length >= seatsWanted && world._avatarAssetsReady) break; await delay(80); } }
+    await delay(400);
+    if (turbo && sess.setTurbo) sess.setTurbo(true);
+    return { sess, world: app.store.world };
+  };
+  const listAvatars = (world) => {
+    const arr = world.avatars.map((av, i) => av ? { av, i, dealer: false } : null).filter(Boolean);
+    if (world._dealerAvatar) arr.push({ av: world._dealerAvatar, i: 'dealer', dealer: true });
+    return arr;
+  };
 
-    if (mode !== 'idle') {
-      // ---- Scene 2: scripted actions + emotes on the idle 6-seat table (collision sweep of every track) ----
-      const accA = newAcc();
-      startSampler(accA);
-      const w = app.store.world;
-      const act = async (seat, name) => { samplerTag = 'act:' + name; try { await w.act(seat, name); } catch (e) { errors.push('posecheck act ' + name + ': ' + ((e && e.message) || e)); } };
-      samplerTag = 'act:raise'; const pRaise = w.act(1, 'raise'); await delay(300); await shot('act-raise-pick', 20); await pRaise; await delay(120);
-      samplerTag = 'act:betpush'; const pBet = w.bet(1, Math.max(0.2, Math.min(1, (w.stacks[1] || 2) * 0.25))); await delay(260); await shot('act-betpush', 10); await pBet; await delay(150);
-      samplerTag = 'act:fold'; const pFold = w.act(2, 'fold'); await delay(430); await shot('act-fold', 10); await pFold;
-      samplerTag = 'act:win'; const pWin = w.act(3, 'win'); await delay(480); await shot('act-win', 10); await pWin;
-      await act(4, 'lose'); await act(5, 'check'); await act(1, 'think'); await act(2, 'show'); await act(3, 'trick'); await act(4, 'push'); await act(5, 'pull'); await act(1, 'deal');
-      for (const nm of ['nod', 'nod2', 'lookdown', 'shake', 'tiltm', 'wave', 'leanback', 'sleep']) { samplerTag = 'act:' + nm; try { w.avatars[2].playAction(nm); } catch (e) { /* ignore */ } await delay(650); }
-      // all 16 social emotes (and the two big clap / thanks gestures), sampled non-blocking
-      const EM = ['applaud', 'goodhand', 'goodcall', 'goodfold', 'goodluck', 'badluck', 'laugh', 'cry', 'cool', 'tilt', 'zzz', 'thanks', 'oops', 'grr', 'party', 'shipit'];
-      for (const id of EM) {
-        samplerTag = 'emote:' + id;
-        try { w.avatars[3].emote(id, { yaw: 0.1, pitch: 0.1 }); } catch (e) { errors.push('posecheck emote ' + id + ': ' + ((e && e.message) || e)); }
-        await delay(id === 'applaud' ? 1050 : 820);
-        if (id === 'applaud') { await w.emote(3, 'applaud'); }
+  // ================================================================ 2. 6-seat NLHE: idle geometry, rest hands, shots
+  let { sess, world } = await enterCash(6, /Hold/, { turbo: true });
+  await stopSession(sess, world);
+  const n6 = world.seatCount;
+  await delay(2400);   // let the seated idle pose settle completely (root/arm solvers, gaze) before measuring
+  {
+    const acc = newAcc(); const list = listAvatars(world).map((l) => ({ ...l, mi: meshInfo(l.av) }));
+    const per = {}; const t0 = performance.now(); let frames = 0;
+    while (performance.now() - t0 < 1600) {
+      await frame(); frames++;
+      for (const l of list) { const s = sampleAvatar(l.av, l.mi, n6, acc); const e = per[l.i] || (per[l.i] = { minClear: 9, worst: null }); if (s.min < e.minClear) { e.minClear = r4(s.min); e.worst = s.worst; } }
+    }
+    acc.frames = frames; if (acc.frames < 10) fail('idle6 frames', 'only ' + frames + ' frames sampled');
+    for (const k of Object.keys(per)) per[k].minClear = r4(per[k].minClear);
+    out.idle.six = { frames, minClear: r4(acc.minClear), viol: acc.viol, byGroup: acc.byGroup, worst: acc.worst, perSeat: per };
+    if (acc.minClear < TH.minClear) fail('idle6 collision', 'min ' + r4(acc.minClear) + ' ' + JSON.stringify(acc.worst));
+    // hands rest ON the leather pad (not hovering, not penetrating): vertical gap of hand/finger skin over the pad band
+    const hands = {};
+    for (const l of list) {
+      if (l.dealer) continue;
+      let minGap = 9, over = 0, maxGap = -9;
+      handVerts(l.av, l.mi, (x, y, z) => {
+        if (!TF.insideEllipse(x, z, TABLE.aRail, TABLE.bRail)) return;
+        if (Math.abs(y - TABLE.feltY) > 0.3) return;
+        const top = TF.tableTopAt(x, z, n6); if (top == null || top < TABLE.padTop - 0.001) return;   // leather / piping / stitch / cup tops
+        const g = y - top; over++; if (g < minGap) minGap = g; if (g > maxGap) maxGap = g;
+      });
+      hands[l.i] = { model: l.av.modelId, vertsOverPad: over, minGap: r4(minGap), maxGap: r4(maxGap), cal: l.av._restCal || null, restR: l.av.engine.rest && l.av.engine.rest.sides.R && l.av.engine.rest.sides.R.T.map(r4), restY: l.av.engine.rest && r4(l.av.engine.rest.restY), engGap: l.av.engine._handLeatherGap ? r4(l.av.engine._handLeatherGap('R')) : null, lift: l.av.engine._liftPrev && r4(l.av.engine._liftPrev.R), light: l.av.engine._light, swayZ: r4(l.av.sway.position.z), wristR: (() => { const v = new THREE.Vector3(); l.av.actor.bones.get('Bip01_R_Hand').getWorldPosition(v); return [r4(v.x), r4(v.y), r4(v.z)]; })() };
+      if (over === 0) fail('hand rest ' + l.i, 'no hand vertex over the leather pad');
+      else if (minGap < -0.001) fail('hand rest ' + l.i, 'hand inside pad ' + r4(minGap));
+      else if (minGap > TH.handHover) fail('hand rest ' + l.i, 'hand hovers ' + r4(minGap) + ' above the pad');
+    }
+    out.idle.handsOnRail = hands;
+    // shots (idle 6)
+    try {
+      world.setDynamicCamera(false);
+      world.setCameraPreset('hero'); await delay(700); await shot('idle6-hero', 120);
+      world.setCameraPreset('top'); await delay(700); await shot('idle6-top', 120);
+      camLook(world, [4.3, 1.85, 0.35], [0, 0.93, 0], 42); await delay(280); await shot('idle6-side', 120);
+      camLook(world, [-4.0, 1.75, -1.6], [0, 0.92, 0], 42); await delay(280); await shot('idle6-side2', 120);
+      camLook(world, [1.5, 0.60, 2.42], [0.0, 0.88, 0.55], 46); await delay(280); await shot('idle6-low', 120);
+      camLook(world, [0.02, 1.30, -3.15], [0, 0.92, -1.25], 40); await delay(280); await shot('idle6-dealer', 120);
+      camLook(world, [1.35, 1.12, -2.5], [-0.1, 0.95, -1.35], 36); await delay(280); await shot('idle6-dealerclose', 120);
+      camLook(world, [1.9, 1.05, 2.3], [0.55, 0.92, 0.75], 36); await delay(280); await shot('idle6-seatclose', 120);
+      world.setCameraPreset('hero'); await delay(600);
+    } catch (e) { errors.push('posecheck shot6: ' + ((e && e.message) || e)); }
+  }
+
+  // ================================================================ 3. idle not frozen / peek != idle
+  {
+    const av = world.avatars[4];
+    const names = ['Bip01_Head', 'Bip01_Neck', 'Bip01_Spine', 'Bip01_Spine1', 'Bip01_R_UpperArm', 'Bip01_L_UpperArm', 'Bip01_R_Forearm', 'Bip01_L_Forearm', 'Bip01_R_Hand', 'Bip01_L_Hand'];
+    const snap = () => names.map((nm) => { const b = av.actor.bones.get(nm); return b ? [b.quaternion.x, b.quaternion.y, b.quaternion.z, b.quaternion.w] : [0, 0, 0, 1]; });
+    const diff = (a, b, idxs) => { let m = 0; for (const k of (idxs || a.map((_, i) => i))) { const q1 = a[k], q2 = b[k]; const d = Math.min(1, Math.abs(q1[0] * q2[0] + q1[1] * q2[1] + q1[2] * q2[2] + q1[3] * q2[3])); const ang = 2 * Math.acos(d); if (ang > m) m = ang; } return m; };
+    const idle = []; for (let k = 0; k < 55; k++) { await frame(); idle.push(snap()); }
+    let idleMove = 0, idleArm = 0; for (let k = 3; k < 55; k++) { idleMove = Math.max(idleMove, diff(idle[k], idle[0])); idleArm = Math.max(idleArm, diff(idle[k], idle[0], [4, 5, 6, 7, 8, 9])); }
+    const peekRet = av.playAction('peek');
+    const pk = []; for (let k = 0; k < 55; k++) { await frame(); pk.push(snap()); }
+    let pkAll = 0, pkArm = 0, pkHead = 0;
+    for (let k = 2; k < 55; k++) { const ref = idle[Math.min(idle.length - 1, k)]; pkAll = Math.max(pkAll, diff(pk[k], ref)); pkArm = Math.max(pkArm, diff(pk[k], ref, [4, 5, 6, 7, 8, 9])); pkHead = Math.max(pkHead, diff(pk[k], ref, [0, 1, 2, 3])); }
+    out.idle.notFrozen = { av: 4, idleMove: r4(idleMove), idleArm: r4(idleArm), peekRet, peekVsIdle: r4(pkAll), armDiff: r4(pkArm), headDiff: r4(pkHead), active: av.engine.active };
+    if (idleMove < 0.004) fail('idle frozen', 'idle bones moved only ' + r4(idleMove) + ' rad over 55 frames');
+    if (pkArm < 0.15) fail('peek == idle', 'arm bones differ only ' + r4(pkArm) + ' rad');
+    { const t0 = performance.now(); while (performance.now() - t0 < 2000 && av.engine.g) await frame(); }
+    av.engine.interrupt(); await delay(450);
+  }
+  if (mode === 'idle') {
+    try { await leaveTableFully(ctx); } catch (e) { /* ignore */ }
+    return out;
+  }
+
+  // ================================================================ 4. wrist speed/accel + collision during a normal call + push
+  const runSeq = async (av, mi, n, seq, opts = {}) => {
+    const res = { steps: [], maxSpeed: 0, maxAccel: 0, maxStep: 0, minWW: 9, minClear: 9, worst: null, viol: 0, frames: 0, maxDt: 0 };
+    const acc = { minClear: 9, worst: null, viol: 0, byGroup: {} };
+    let prev = { L: wristW(av, 'L').clone(), R: wristW(av, 'R').clone() }, prevV = { L: 0, R: 0 }, tp = performance.now();
+    for (const st of seq) {
+      if (st.emote) av.emote(st.name, st.opts || {}); else av.playAction(st.name, st.opts || {});
+      const t0 = performance.now(); let ok = false;
+      let stepMaxV = 0, stepMaxAcc = 0, stepMaxStep = 0;
+      while (performance.now() - t0 < st.ms) {
+        await frame(); av.root.updateMatrixWorld(true);
+        const now = performance.now(); const dtRaw = Math.max(1 / 240, Math.min(0.25, (now - tp) / 1000)); tp = now; if (dtRaw > res.maxDt) res.maxDt = dtRaw; const dt = dtRaw; const dtA = Math.max(dtRaw, 1 / 60);
+        if (!ok) { const a = av.engine; if (st.emote ? a.active === st.name : (a.g || a.outT > 0 || a.lastPlayed === st.name || (res.steps.length === 0 && a.active === st.name))) ok = true; }
+        const w = { L: wristW(av, 'L'), R: wristW(av, 'R') };
+        for (const s of ['L', 'R']) {
+          const d = w[s].distanceTo(prev[s]), v = d / dt;
+          if (v > stepMaxV) stepMaxV = v; if (v > res.maxSpeed) res.maxSpeed = v;
+          const a2 = Math.abs(v - prevV[s]) / dtA; if (a2 > stepMaxAcc) stepMaxAcc = a2; if (a2 > res.maxAccel) res.maxAccel = a2;
+          if (d > res.maxStep) res.maxStep = d;
+          prevV[s] = v; prev[s] = w[s].clone();
+        }
+        const ww = w.L.distanceTo(w.R); if (ww < res.minWW) res.minWW = ww;
+        const sMin = sampleAvatar(av, mi, n, acc);
+        res.frames++;
+        if (st.onFrame) st.onFrame({ w, dt, minim: sMin, ww });
       }
+      const stRes = { name: st.name, ran: av.engine.active || av.engine.lastPlayed, lastPlayed: av.engine.lastPlayed, maxSpeed: r4(stepMaxV), maxAccel: Math.round(stepMaxAcc), maxStep: r4(stepMaxStep) };
+      if (st.onEnd) Object.assign(stRes, st.onEnd());
+      res.steps.push(stRes);
+    }
+    res.minClear = acc.minClear; res.worst = acc.worst; res.viol = acc.viol; res.byGroup = acc.byGroup;
+    return res;
+  };
+
+  out.motion.gestures = [];
+  for (const i of [0, 1, 3, 5]) {
+    const av = world.avatars[i]; if (!av) continue;
+    const mi = meshInfo(av);
+    const co = world._chipOrigin(i), bp = world.table.betPos(i);
+    const tg = world._chipTargets(av, i, co, bp);
+    const base = { pickT: tg.pickT, pickDir: tg.pickDir, pushT: tg.pushT, pushDir: tg.pushDir };
+    const f0 = av.engine.failCount;
+    // reach / fingertip contact probes
+    const pickWorld = new THREE.Vector3(base.pickT[0], base.pickT[1], base.pickT[2]); av.root.localToWorld(pickWorld);
+    const pushWorld = new THREE.Vector3(base.pushT[0], base.pushT[1], base.pushT[2]); av.root.localToWorld(pushWorld);
+    const reachInfo = {};
+    const tipGapToStack = () => {
+      let gap = 9; handVerts(av, mi, (x, y, z) => { const r = Math.hypot(x - co.x, z - co.z); const g = Math.hypot(Math.max(0, r - CHIP_R), Math.max(0, y - tg.stackTop)); if (g < gap) gap = g; });
+      return gap;
+    };
+    const betHandDist = (yMax) => {
+      let d = 9; handVerts(av, mi, (x, y, z) => { if (y > yMax) return; const h = Math.hypot(x - bp.x, z - bp.z); if (h < d) d = h; });
+      return d;
+    };
+    let pickEval = null, pushBest = 9, pushWristBest = 9, pushXZBest = 9, pickTipGap = 9, pickWristErr = 9, pickXZ = 9, pickDY = 9;
+    const seqs = [];
+    seqs.push({ tag: 'call->push', steps: [
+      { name: 'call', opts: base, ms: 500, onEnd: () => { const w = wristW(av, 'R'); pickXZ = Math.hypot(w.x - pickWorld.x, w.z - pickWorld.z); pickDY = w.y - pickWorld.y; pickWristErr = w.distanceTo(pickWorld); pickTipGap = tipGapToStack(); const lr = av.engine._lastRes && av.engine._lastRes.R; return { pickXZ: r4(pickXZ), pickDY: r4(pickDY), wristErr: r4(pickWristErr), tipGap: r4(pickTipGap), rawD: lr ? r4(lr.rawD) : null, reach: lr ? r4(lr.reach) : null }; } },
+      { name: 'betpush', opts: { ...base, mode: 'call' }, ms: 1050, onFrame: ({ w }) => { const e = w.R.distanceTo(pushWorld); if (e < pushWristBest) pushWristBest = e; const e2 = Math.hypot(w.R.x - pushWorld.x, w.R.z - pushWorld.z); if (e2 < pushXZBest) pushXZBest = e2; const d = betHandDist(TABLE.feltY + 0.13); if (d < pushBest) pushBest = d; } },
+    ] });
+    seqs.push({ tag: 'raise->push', steps: [ { name: 'raise', opts: base, ms: 500 }, { name: 'betpush', opts: { ...base, mode: 'bet' }, ms: 1050 } ] });
+    seqs.push({ tag: 'interrupted', steps: [ { name: 'call', opts: base, ms: 170 }, { name: 'betpush', opts: { ...base, mode: 'call' }, ms: 1050 } ] });
+    seqs.push({ tag: 'consecutive', steps: [ { name: 'call', opts: base, ms: 300 }, { name: 'bet', opts: base, ms: 300 }, { name: 'betpush', opts: { ...base, mode: 'bet' }, ms: 360 }, { name: 'betpush2', opts: { ...base, mode: 'bet' }, ms: 360 }, { name: 'betpush', opts: { ...base, mode: 'bet' }, ms: 950 } ] });
+    for (const seq of seqs) {
+      const res = await runSeq(av, mi, n6, seq.steps);
+      const rec = { seat: i, model: av.modelId, tag: seq.tag, ...res, speed: r4(res.maxSpeed), accel: Math.round(res.maxAccel), step: r4(res.maxStep), minWW: r4(res.minWW), minClear: r4(res.minClear) };
+      out.motion.gestures.push(rec);
+      if (res.maxSpeed > TH.wristSpeed) fail('wrist speed s' + i + ' ' + seq.tag, r4(res.maxSpeed) + ' m/s');
+      if (res.maxAccel > TH.wristAccel) fail('wrist accel s' + i + ' ' + seq.tag, Math.round(res.maxAccel) + ' m/s2');
+      if (res.minWW < TH.minWW) fail('wrist-wrist s' + i + ' ' + seq.tag, r4(res.minWW) + ' m');
+      if (res.minClear < TH.minClear) fail('gesture collision s' + i + ' ' + seq.tag, 'min ' + r4(res.minClear) + ' ' + JSON.stringify(res.worst));
+      const expect = seq.steps.map((x) => x.name);
+      for (let k = 0; k < expect.length; k++) { const r = res.steps[k]; if (!r || r.ran == null) fail('gesture ran s' + i + ' ' + seq.tag, 'step ' + k + ' no track'); }
+    }
+    if (pickXZ > TH.wristErr) fail('pick reach s' + i, 'wrist misses pick target horizontally by ' + r4(pickXZ));
+    if (pickDY > 0.06 || pickDY < -0.012) fail('pick reach Y s' + i, 'wrist height off the pick target by ' + r4(pickDY));
+    if (pickTipGap > TH.tipGap) fail('pick fingertip s' + i, 'hand is ' + r4(pickTipGap) + ' from the stack top / rim');
+    if (pushXZBest > TH.wristErr) fail('push reach s' + i, 'wrist misses push target horizontally by ' + r4(pushXZBest));
+    if (pushBest > TH.handOverBet) fail('push contact s' + i, 'hand stays ' + r4(pushBest) + ' from the bet spot');
+    if (av.engine.failCount > f0) fail('engine reported collision failure s' + i, JSON.stringify(av.engine.lastFail));
+    out.motion.reach = out.motion.reach || [];
+    out.motion.reach.push({ seat: i, model: av.modelId, pickXZ: r4(pickXZ), pickDY: r4(pickDY), pickErr3D: r4(pickWristErr), pickTipGap: r4(pickTipGap), pushXZ: r4(pushXZBest), pushErr3D: r4(pushWristBest), pushHandDist: r4(pushBest), pickW: [+tg.pickW[0].toFixed(3), +tg.pickW[1].toFixed(3), +tg.pickW[2].toFixed(3)], stackTop: r4(tg.stackTop) });
+    av.engine.stop(true); await delay(450);
+  }
+
+  // ================================================================ 5. all 16 emotes to completion
+  {
+    const av = world.avatars[3]; const mi = meshInfo(av);
+    const EM = [['applaud', 2.85], ['thanks', 2.55], ['laugh', 2.5], ['goodhand', 1.7], ['goodcall', 1.7], ['goodfold', 1.6], ['goodluck', 1.75], ['badluck', 1.9], ['party', 2.0], ['shipit', 1.95], ['tilt', 1.7], ['grr', 1.75], ['cry', 2.05], ['oops', 1.65], ['cool', 2.05], ['zzz', 2.05]];
+    for (const [id, dur] of EM) {
+      const f0 = av.engine.failCount; const acc = newAcc();
+      av.emote(id, { yaw: 0.1, pitch: 0.1 });
+      let prev = { L: wristW(av, 'L').clone(), R: wristW(av, 'R').clone() }, prevV = { L: 0, R: 0 }, tp = performance.now();
+      let maxSpeed = 0, maxAcc = 0, maxStep = 0, minWW = 9, seen = false, completed = false, ran = null, frames = 0, stepAt = null;
+      const t0 = performance.now();
+      while (performance.now() - t0 < (dur + 1.2) * 1000) {
+        await frame(); av.root.updateMatrixWorld(true);
+        const now = performance.now(); const dtRaw = Math.max(1 / 240, Math.min(0.25, (now - tp) / 1000)); tp = now; const dt = dtRaw; const dtA = Math.max(dtRaw, 1 / 60);
+        if (av.engine.active === id) { seen = true; ran = id; }
+        const w = { L: wristW(av, 'L'), R: wristW(av, 'R') };
+        for (const s of ['L', 'R']) { const d = w[s].distanceTo(prev[s]), v = d / dt; if (v > maxSpeed) maxSpeed = v; if (d > maxStep) { maxStep = d; const e = av.engine; stepAt = { s, at: r4((now - t0) / 1000), gt: e.g ? r4(e.g.t) : null, gn: e.g ? e.g.name : null, outT: r4(e.outT || 0), k: r4(e._torsoK), tc: e._torsoClr == null ? null : r4(e._torsoClr), lr: e._lastRes && e._lastRes[s] ? [r4(e._lastRes[s].lift), e._lastRes[s].poleLift, r4(e._lastRes[s].rawD || 0), r4(e._lastRes[s].reach || 0)] : null }; } const a2 = Math.abs(v - prevV[s]) / dtA; if (a2 > maxAcc) maxAcc = a2; prevV[s] = v; prev[s] = w[s].clone(); }
+        const ww = w.L.distanceTo(w.R); if (ww < minWW) minWW = ww;
+        sampleAvatar(av, mi, n6, acc); frames++;
+        if (seen && !av.engine.active) { completed = true; break; }
+      }
+      await delay(90);
+      const res = { id, dur, ran, completed, frames, maxSpeed: r4(maxSpeed), maxAccel: Math.round(maxAcc), maxStep: r4(maxStep), minWW: r4(minWW), minClear: r4(acc.minClear), viol: acc.viol, worst: acc.worst, failDelta: av.engine.failCount - f0, stepAt, k: r4(av.engine._torsoK), tc: av.engine._torsoClr == null ? null : r4(av.engine._torsoClr), pinfo: av.engine._probeInfo ? { n: av.engine._probeInfo.cached, ta: (av.engine._probes && av.engine._probes.torsoAll || []).length } : null };
+      out.emotes.push(res);
+      if (ran !== id) fail('emote ' + id + ' did not run', 'ran=' + ran);
+      if (!completed) fail('emote ' + id + ' cut short', 'frames=' + frames + ' active=' + av.engine.active);
+      if (maxSpeed > TH.emoteSpeed) fail('emote ' + id + ' wrist speed', r4(maxSpeed) + ' m/s');
+      if (maxAcc > TH.emoteAccel) fail('emote ' + id + ' wrist accel', Math.round(maxAcc) + ' m/s2');
+      if (minWW < TH.minWW) fail('emote ' + id + ' wrists collide', r4(minWW) + ' m');
+      if (acc.minClear < TH.minClear) fail('emote ' + id + ' collision', 'min ' + r4(acc.minClear) + ' ' + JSON.stringify(acc.worst));
+      if (res.failDelta > 0) fail('emote ' + id + ' engine fail', JSON.stringify(av.engine.lastFail));
+    }
+    // emote screenshots
+    try {
+      world.setCameraPreset('hero'); await delay(500);
+      for (const [id, wait] of [['shipit', 800], ['applaud', 900], ['thanks', 800]]) {
+        av.emote(id, { yaw: 0.15, pitch: 0.1 }); await delay(wait); await shot('emote-' + id, 20);
+        const t1 = performance.now(); while (performance.now() - t1 < 3500 && av.engine.g) await frame();
+        await delay(250);
+      }
+    } catch (e) { errors.push('posecheck emote shots: ' + ((e && e.message) || e)); }
+  }
+
+  // ================================================================ 6. action mapping (playAction + world.act): every name runs a track
+  {
+    const av = world.avatars[2]; const co = world._chipOrigin(2), bp = world.table.betPos(2); const tg = world._chipTargets(av, 2, co, bp);
+    const opts = { pickT: tg.pickT, pickDir: tg.pickDir, pushT: tg.pushT, pushDir: tg.pushDir, mode: 'bet' };
+    const cases = [['check', 'check'], ['fold', 'fold'], ['call', 'call'], ['bet', 'bet'], ['raise', 'raise'], ['allin', 'allin'], ['post', 'betPush'], ['betpush', 'betPush'], ['betpush2', 'betPush'], ['win', 'win'], ['lose', 'lose'], ['show', 'show'], ['peek', 'show'], ['think', 'think'], ['deal', 'deal'], ['collect', 'pull'], ['push', 'push'], ['pull', 'pull'], ['trick', 'trick'], ['shuffle', 'trick'], ['roll', 'trick'], ['nod', 'nod'], ['nod2', 'nod2'], ['lookdown', 'lookdown'], ['shake', 'shake'], ['tiltm', 'tiltm'], ['wave', 'wave'], ['leanback', 'leanback'], ['sleep', 'sleep']];
+    out.actions.tracks = [];
+    for (const [name, expect] of cases) {
+      const hold = ['call', 'bet', 'raise', 'allin'].includes(name);
+      const ret = av.playAction(name, opts);
+      await frame();
+      const ran = av.engine.lastPlayed, active = av.engine.active;
+      let completed = false, how = '';
+      if (hold) { await delay(300); const was = av.engine.active; av.engine.interrupt(); completed = was === expect; how = 'interrupted'; }
+      else { const t0 = performance.now(); while (performance.now() - t0 < 3600) { await frame(); if (!av.engine.active && av.engine.lastCompleted) { completed = av.engine.lastCompleted === expect; break; } } how = 'finished'; }
+      out.actions.tracks.push({ name, expect, ret, ran, active, completed, how });
+      if (!ret) fail('action ' + name, 'playAction returned ' + ret);
+      if (ran !== expect) fail('action ' + name, 'ran ' + ran + ' expected ' + expect);
+      if (!completed) fail('action ' + name + ' not completed', 'how=' + how + ' lastCompleted=' + av.engine.lastCompleted);
+      await delay(140);
+    }
+    // world.act path
+    const av4 = world.avatars[4];
+    out.actions.world = [];
+    const wmap = { check: 'check', fold: 'fold', win: 'win', lose: 'lose', show: 'show', peek: 'show', think: 'think', push: 'push', pull: 'pull', deal: 'deal', collect: 'pull', nod: 'nod', nod2: 'nod2', lookdown: 'lookdown', shake: 'shake', tiltm: 'tiltm', wave: 'wave', leanback: 'leanback', sleep: 'sleep' };
+    for (const nm of Object.keys(wmap)) {
+      const prevLast = av4.engine.lastPlayed; const prevG = av4.engine.g ? av4.engine.g.name : null;
+      const t0 = performance.now();
+      const p = world.act(4, nm);
+      let ran = null;
+      while (performance.now() - t0 < 600) {
+        await frame();
+        const g = av4.engine.g ? av4.engine.g.name : null;
+        if (g && g !== prevG) { ran = g; break; }
+        if (av4.engine.lastPlayed && av4.engine.lastPlayed !== prevLast && !g) { ran = av4.engine.lastPlayed; break; }
+      }
+      await Promise.race([p, delay(2600)]);
+      out.actions.world.push({ name: nm, ran, expect: wmap[nm] });
+      if (ran !== wmap[nm]) fail('world.act ' + nm, 'ran ' + ran + ' expected ' + wmap[nm]);
+      await delay(160);
+      if (av4.engine.g) { av4.engine.stop(true); await delay(350); }
+    }
+    // action screenshots on seat 1 (call/pick, push, fold) + win on seat 3
+    try {
+      world.setDynamicCamera(false); world.setCameraPreset('hero'); await delay(500);
+      av.engine.stop(true); await delay(300);
+      const av1 = world.avatars[1]; const co1 = world._chipOrigin(1), bp1 = world.table.betPos(1); const tg1 = world._chipTargets(av1, 1, co1, bp1);
+      av1.playAction('call', { pickT: tg1.pickT, pickDir: tg1.pickDir }); await delay(470); await shot('act-pick', 20);
+      const pb = world.bet(1, 0.35); await delay(330); await shot('act-betpush', 10); await pb; await delay(200);
+      const pf = world.act(2, 'fold'); await delay(430); await shot('act-fold', 10); await pf;
+      const pw = world.act(3, 'win'); await delay(500); await shot('act-win', 10); await pw;
       await delay(300);
-      // explicit chip-placement sweep: all seats' bets + big pot clusters + dealer button
-      try {
-        w.clearHand();
-        for (let i = 1; i < 6; i++) { await w.bet(i, 0.05 * (i + 1) * 2); }
-        w.setPot(950); await delay(250);
-        samplerTag = 'chips:bets+pot'; await delay(400);
-        await shot('chips-bets-pot', 80);
-        w.setPot(120); await delay(150); samplerTag = 'chips:pot120'; await delay(200);
-        w.clearHand(); w.setPot(0); await delay(120);
-      } catch (e) { errors.push('posecheck chips: ' + ((e && e.message) || e)); }
-      await stopSampler();
-      out.scenes.actions = { frames: accA.frames, tags: accA.tags, min: accA.min, minByTag: accA.minByTag, feltMin: accA.feltMin, viol: accA.viol, worst: accA.worst, chips: accA.chips, reach: accA.reach, aboveTop: accA.aboveTop };
-      await leaveTableFully(ctx);
-      await delay(350);
-
-      // ---- Scene 3: PLO 6 seats (4 hole cards) ----
-      const accP = newAcc();
-      try {
-        const sessP = await startCash('plo');
-        const wp = app.store.world;
-        await waitAvatars(wp, 6);
-        sessP.heroAuto = makeHeroPolicy(app.info.seed); sessP.heroAutoDelay = 60;
-        startSampler(accP); samplerTag = 'hand';
-        const t0 = Date.now();
-        while (Date.now() - t0 < 45000) {
-          const s = app.getState().session; if (!s || s.closed) break;
-          if (s.handNo >= 1 && s.heroTurn) break;
-          handleBustModal(); await delay(110);
-        }
-        await delay(700);
-        try { clearTimeout(sessP.nextHandTimer); sessP.nextHandTimer = null; } catch (e) { /* ignore */ }
-        samplerTag = 'idle'; await delay(1100);
-        await stopSampler();
-        out.scenes.plo = { frames: accP.frames, tags: accP.tags, min: accP.min, minByTag: accP.minByTag, feltMin: accP.feltMin, viol: accP.viol, worst: accP.worst, chips: accP.chips, reach: accP.reach, aboveTop: accP.aboveTop };
-        await shot('plo-idle', 150);
-        await leaveTableFully(ctx); await delay(350);
-      } catch (e) { errors.push('posecheck PLO: ' + ((e && e.message) || e)); await stopSampler(); }
-
-      // ---- Scene 4: 10 seats NLHE ----
-      const accT = newAcc();
-      try {
-        const sessT = await startCash('10');
-        const wt = app.store.world;
-        await waitAvatars(wt, 10);
-        sessT.heroAuto = makeHeroPolicy(app.info.seed); sessT.heroAutoDelay = 60;
-        startSampler(accT); samplerTag = 'hand';
-        const t0 = Date.now();
-        while (Date.now() - t0 < 75000) {
-          const s = app.getState().session; if (!s || s.closed) break;
-          if (s.handNo >= 1 && s.handOver && !s.pumping && s.queue === 0) break;
-          handleBustModal(); await delay(120);
-        }
-        try { clearTimeout(sessT.nextHandTimer); sessT.nextHandTimer = null; } catch (e) { /* ignore */ }
-        await delay(500);
-        samplerTag = 'idle'; await delay(1600);
-        await stopSampler();
-        out.scenes.tenSeats = { frames: accT.frames, tags: accT.tags, min: accT.min, minByTag: accT.minByTag, feltMin: accT.feltMin, viol: accT.viol, worst: accT.worst, restPose: accT.restPose, chips: accT.chips, reach: accT.reach, aboveTop: accT.aboveTop, events: accT.events };
-        await idleShots('10', 10);
-        await leaveTableFully(ctx); await delay(350);
-      } catch (e) { errors.push('posecheck 10 seats: ' + ((e && e.message) || e)); await stopSampler(); }
-
-      // ---- Scene 5: store / standing avatar (stand transition + reactions) ----
-      try {
-        await app.navigate('avatar', {}, { force: true });
-        await delay(1300);
-        const accS = { frames: 0, minY: 9, worst: null, maxXZ: 0 };
-        let on = true; const sp = (async () => {
-          while (on) {
-            const ww = app.store.world;
-            const av = ww && ww.wardrobe && ww.wardrobe.avatar;
-            if (av) {
-              av.root.updateMatrixWorld(true);
-              for (const nm of ['Bip01_Head', 'Bip01_Neck', 'Bip01_Pelvis', 'Bip01_L_Foot', 'Bip01_R_Foot', 'Bip01_L_Hand', 'Bip01_R_Hand', 'Bip01_L_Forearm', 'Bip01_R_Forearm']) {
-                const b = av.actor.bones.get(nm); if (!b) continue;
-                const v = new THREE.Vector3(); b.getWorldPosition(v);
-                if (nm === 'Bip01_L_Foot' || nm === 'Bip01_R_Foot') { if (v.y < accS.minY) { accS.minY = r4(v.y); accS.worst = { b: nm, p: V3(v) }; } }
-              }
-              accS.frames++;
-            }
-            await delay(70);
-          }
-        })();
-        await delay(1000);
-        try { app.store.world.presentLook('hair'); } catch (e) { /* ignore */ }
-        await delay(1200);
-        await shot('store-idle', 120);
-        try { app.store.world.presentLook('glasses'); } catch (e) { /* ignore */ }
-        await delay(1500);
-        on = false; await sp;
-        out.scenes.store = accS;
-      } catch (e) { errors.push('posecheck store: ' + ((e && e.message) || e)); }
-    }
-  } catch (e) {
-    try { await stopSampler(); } catch (e2) { /* ignore */ }
-    errors.push('posecheck: ' + ((e && e.stack) || e));
+    } catch (e) { errors.push('posecheck act shots: ' + ((e && e.message) || e)); }
+    try { world.clearHand(); } catch (e) { /* ignore */ }
+    await delay(600);
   }
-  try { await stopSampler(); } catch (e) { /* ignore */ }
-  // pure layout sweep for 6 / 9 / 10 seats (corner seats included)
-  if (W.reserveSpot && W.betSpot) {
-    out.layout = {};
-    for (const n of [6, 9, 10]) {
-      const L = { minMargin: 9, worst: null, bad: {}, spots: [] };
-      const spots = [];
-      for (let i = 0; i < n; i++) {
-        const rs = W.reserveSpot(i, n), bs = W.betSpot(i, n);
-        spots.push({ name: 'reserve' + i, x: rs.x, z: rs.z, kind: 'reserve' }); spots.push({ name: 'bet' + i, x: bs.x, z: bs.z, kind: 'bet' });
+
+  // ================================================================ 7. chips: payout transitions, bet start, collect
+  // stack inspector: every leaf/merged stack currently in the chip group
+  const chipStacks = (world) => {
+    const res = [];
+    const walk = (g) => {
+      for (const ch of g.children) {
+        if (ch.userData && typeof ch.userData.height === 'number') res.push({ x: ch.position.x, y: ch.position.y, z: ch.position.z, h: ch.userData.height, amount: ch.userData.amount, name: ch.name || '' });
+        else if (ch.isGroup) walk(ch);
       }
-      spots.push({ name: 'pot', x: TABLE.pot.x, z: TABLE.pot.z, kind: 'pot' });
-      const rects = [{ name: 'potLabel', x: TABLE.pot.x, z: TABLE.potLabelZ, hw: TABLE.potLabelW / 2, hh: TABLE.potLabelW * (100 / 360) / 2 }];
-      for (let k = 0; k < 5; k++) { const bp = T3 ? { x: (k - 2) * TABLE.boardSpacing, z: TABLE.boardZ } : null; rects.push({ name: 'board' + k, x: bp.x, z: bp.z, hw: 0.085, hh: 0.119 }); }
-      const circles = [];
-      const mid = T3.seatAngle(1, n) / 2, rr = 0.93;
-      circles.push({ name: 'drink+', x: TABLE.aFelt * rr * Math.sin(mid), z: TABLE.bFelt * rr * Math.cos(mid), r: 0.05 });
-      circles.push({ name: 'drink-', x: -TABLE.aFelt * rr * Math.sin(mid), z: TABLE.bFelt * rr * Math.cos(mid), r: 0.05 });
-      const ba = (T3.seatAngle(1, n) + T3.seatAngle(2, n)) / 2;
-      circles.push({ name: 'bottle', x: TABLE.aFelt * 0.86 * Math.sin(ba), z: TABLE.bFelt * 0.86 * Math.cos(ba), r: 0.055 });
-      for (let ds = 0; ds < n; ds++) { const th = T3.seatAngle(ds, n) - 0.32; circles.push({ name: 'button' + ds, x: 1.36 * Math.sin(th), z: 0.64 * Math.cos(th), r: 0.052 }); }
-      for (const sp of spots) {
-        const m = ellipseDist(sp.x, sp.z, PC.aF, PC.bF) - PC.stackR;
-        sp.margin = r4(m);
-        if (m < L.minMargin) { L.minMargin = r4(m); L.worst = { name: sp.name, x: r4(sp.x), z: r4(sp.z), margin: r4(m) }; }
-        if (m < PC.minMargin) L.bad[sp.name] = r4(m);
-        for (const rc of rects) { const d = pcChipRectOverlap(sp.x, sp.z, PC.stackR, rc.x, rc.z, rc.hw, rc.hh, 0); if (d > 0.0005) L.bad[sp.name + '/' + rc.name] = r4(d); }
-        for (const ci of circles) { const d = PC.stackR + ci.r - Math.hypot(sp.x - ci.x, sp.z - ci.z); if (d > 0.0005) L.bad[sp.name + '/' + ci.name] = r4(d); }
-        for (const o of spots) {
-          if (o === sp) continue;
-          if (sp.kind === 'reserve' && o.kind === 'reserve') continue;
-          const d = 2 * PC.stackR + 0.004 - Math.hypot(sp.x - o.x, sp.z - o.z);
-          if (d > 0.0005) L.bad[sp.name + '/' + o.name] = r4(d);
-        }
+    };
+    walk(world.chips.group);
+    return res;
+  };
+  const stackOverlap = (a, b) => {
+    const dv = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+    if (dv <= 0.002) return 0;                              // vertically stacked / touching piles are fine
+    return (2 * T3.LAYOUT_STACK_R - 0.006) - Math.hypot(a.x - b.x, a.z - b.z);
+  };
+  const sampleChips = async (world, ms, acc) => {
+    const t0 = performance.now();
+    while (performance.now() - t0 < ms) {
+      await frame();
+      const st = chipStacks(world);
+      for (let a = 0; a < st.length; a++) for (let b = a + 1; b < st.length; b++) {
+        const d = stackOverlap(st[a], st[b]);
+        if (d > TH.stackOverlap) { acc.overlaps++; if (!acc.worst || d > acc.worst.depth) acc.worst = { depth: r4(d), a: [r4(st[a].x), r4(st[a].y), r4(st[a].z), r4(st[a].h)], b: [r4(st[b].x), r4(st[b].y), r4(st[b].z), r4(st[b].h)], t: r4((performance.now() - t0) / 1000) }; }
       }
-      L.spots = spots.map((s) => ({ name: s.name, x: r4(s.x), z: r4(s.z), margin: s.margin }));
-      out.layout[n] = L;
+      acc.frames++;
+    }
+  };
+  const newChipAcc = () => ({ overlaps: 0, worst: null, frames: 0 });
+  const leafGaps = (group) => {              // vertical gaps between the stacked leaf piles of a merged/wrapped stack
+    const leaves = [];
+    const walk = (g, y) => { for (const ch of g.children) { if (ch.userData && typeof ch.userData.height === 'number') leaves.push({ y: y + ch.position.y, h: ch.userData.height }); else if (ch.isGroup) walk(ch, y + ch.position.y); } };
+    walk(group, 0);
+    leaves.sort((a, b) => a.y - b.y);
+    let maxGap = 0; for (let k = 1; k < leaves.length; k++) { const gap = leaves[k].y - (leaves[k - 1].y + leaves[k - 1].h); if (Math.abs(gap) > Math.abs(maxGap)) maxGap = gap; }
+    return { leaves: leaves.length, maxGap: r4(maxGap), bottom: r4(leaves.length ? leaves[0].y : 0), top: r4(leaves.length ? leaves[leaves.length - 1].y + leaves[leaves.length - 1].h : 0) };
+  };
+  out.chips = {};
+  {
+    // A: normal award on top of an existing reserve (the reviewer's 27 mm gap case)
+    world.clearHand(); world.setStacks([0, 5, 12.5, 5, 0, 0]);
+    world.potAmount = 3.25; world._syncPot();
+    const oldRes = world.reserves[2]; const oldH = oldRes && oldRes.group ? oldRes.group.userData.height : 0;
+    const baseY = TABLE.feltY + 0.002;
+    const accA = newChipAcc(); const pA = world.awardPot([2], [3.25]);
+    await sampleChips(world, 3200, accA); await pA; await frame();
+    const lands = (world._winLands || []).filter((e) => e.seat === 2);
+    const landed = lands.map((e) => ({ bottom: r4(e.group.position.y), expectTop: r4(baseY + oldH + e.yOffRel), gap: r4(e.group.position.y - (baseY + oldH + e.yOffRel)), amount: r4(e.amount) }));
+    const maxLandGap = landed.reduce((m, l) => Math.max(m, Math.abs(l.gap)), 0);
+    await shot('payout-landed', 20);
+    world.setStacks([0, 5, 15.75, 5, 0, 0]); await frame(); await delay(120);
+    const res2 = world.reserves[2]; const lg = res2 && res2.group ? leafGaps(res2.group) : null;
+    const accA2 = newChipAcc(); await sampleChips(world, 320, accA2);
+    out.chips.payout = { oldH: r4(oldH), lands: landed, maxLandGap: r4(maxLandGap), merged: lg, reserveAmount: res2 ? res2.amount : null, winStacksLeft: (world._winStacks || []).length, overlaps: accA.overlaps + accA2.overlaps, worstOverlap: accA.worst || accA2.worst, stackCountAtOrigin: chipStacks(world).filter((s) => Math.hypot(s.x - world._chipOrigin(2).x, s.z - world._chipOrigin(2).z) < 0.03).length };
+    if (accA.overlaps + accA2.overlaps > 0) fail('payout overlap', JSON.stringify(accA.worst || accA2.worst));
+    if (maxLandGap > TH.payoutGap) fail('payout gap', 'landed piles sit ' + r4(maxLandGap) + ' above the reserve top');
+    if (!lg || lg.leaves < 2 || Math.abs(lg.maxGap) > TH.payoutGap) fail('payout merge gap', JSON.stringify(lg));
+    if (!res2 || Math.abs(res2.amount - 15.75) > 0.001) fail('payout amount', res2 ? res2.amount : null);
+    if ((world._winStacks || []).length) fail('payout temp stacks remain', (world._winStacks || []).length);
+    if (out.chips.payout.stackCountAtOrigin !== 1) fail('payout split stacks', out.chips.payout.stackCountAtOrigin + ' stacks at the seat origin');
+    // B: all-in winner with no old reserve: new reserve + win stack must be ONE stack at the felt
+    world.clearHand(); world.setStacks([0, 0, 0, 0, 0, 0]); world.potAmount = 100; world._syncPot();
+    const accB = newChipAcc(); const pB = world.awardPot([3], [100]);
+    await sampleChips(world, 3600, accB); await pB; await frame();
+    const landsB = (world._winLands || []).filter((e) => e.seat === 3).map((e) => ({ bottom: r4(e.group.position.y), gapToFelt: r4(e.group.position.y - baseY), amount: r4(e.amount) }));
+    world.setStacks([0, 0, 0,100, 0, 0]); await frame(); await delay(120);
+    const res3 = world.reserves[3]; const lg3 = res3 && res3.group ? leafGaps(res3.group) : null;
+    const accB2 = newChipAcc(); await sampleChips(world, 320, accB2);
+    out.chips.allin = { lands: landsB, merged: lg3, amount: res3 ? res3.amount : null, winStacksLeft: (world._winStacks || []).length, overlaps: accB.overlaps + accB2.overlaps, worstOverlap: accB.worst || accB2.worst, stackCountAtOrigin: chipStacks(world).filter((s) => Math.hypot(s.x - world._chipOrigin(3).x, s.z - world._chipOrigin(3).z) < 0.03).length };
+    if (accB.overlaps + accB2.overlaps > 0) fail('allin payout overlap', JSON.stringify(accB.worst || accB2.worst));
+    if (!lg3 || lg3.leaves < 1 || Math.abs(lg3.maxGap) > TH.payoutGap || Math.abs(lg3.bottom) > TH.payoutGap) fail('allin payout merge', JSON.stringify(lg3));
+    if (!res3 || Math.abs(res3.amount - 100) > 0.001) fail('allin payout amount', res3 ? res3.amount : null);
+    if (out.chips.allin.stackCountAtOrigin !== 1) fail('allin split stacks', out.chips.allin.stackCountAtOrigin + ' stacks at the seat origin');
+    if ((world._winStacks || []).length) fail('allin temp stacks remain', (world._winStacks || []).length);
+    if (landsB.some((l) => Math.abs(l.gapToFelt) > TH.payoutGap)) fail('allin landing', JSON.stringify(landsB));
+    // C: split pot to two winners
+    world.clearHand(); world.setStacks([0, 5, 10, 5, 7, 0]); world.potAmount = 3; world._syncPot();
+    const accC = newChipAcc(); const pC = world.awardPot([2, 4], [1.5, 1.5]);
+    await sampleChips(world, 3200, accC); await pC; await frame();
+    world.setStacks([0, 5, 11.5, 5, 8.5, 0]); await frame(); await delay(120);
+    const lgC2 = world.reserves[2] && world.reserves[2].group ? leafGaps(world.reserves[2].group) : null;
+    const lgC4 = world.reserves[4] && world.reserves[4].group ? leafGaps(world.reserves[4].group) : null;
+    const accC2 = newChipAcc(); await sampleChips(world, 320, accC2);
+    out.chips.split = { merged2: lgC2, merged4: lgC4, overlaps: accC.overlaps + accC2.overlaps, worstOverlap: accC.worst || accC2.worst, amounts: [world.reserves[2] && world.reserves[2].amount, world.reserves[4] && world.reserves[4].amount] };
+    if (accC.overlaps + accC2.overlaps > 0) fail('split payout overlap', JSON.stringify(accC.worst || accC2.worst));
+    for (const [lgx, amt, seat] of [[lgC2, 11.5, 2], [lgC4, 8.5, 4]]) {
+      if (!lgx || lgx.leaves < 2 || Math.abs(lgx.maxGap) > TH.payoutGap) fail('split payout merge ' + seat, JSON.stringify(lgx));
+      if (!world.reserves[seat] || Math.abs(world.reserves[seat].amount - amt) > 0.001) fail('split payout amount ' + seat, world.reserves[seat] && world.reserves[seat].amount);
     }
   }
-  out.pc = PC;
+  {
+    // D: bet start (chips leave the reserve on the hand's pick pose), bet add (stacked on top), collectBets
+    world.clearHand(); world.setStacks([3, 4, 12, 5, 6, 7]); await delay(250);
+    const av2 = world.avatars[2]; const co = world._chipOrigin(2), bp = world.table.betPos(2);
+    const tg = world._chipTargets(av2, 2, co, bp);
+    const accD = newChipAcc();
+    await world.act(2, 'call');                     // hand ends at the stack, holds 0.75 s (contact window)
+    const resBefore = world.reserves[2].amount;
+    const pBet = world.bet(2, 0.5);
+    let syncErr = null, syncAt = null; let prevAmt = resBefore;
+    { const t0 = performance.now(); while (performance.now() - t0 < 900) {
+        await frame();
+        const cur = world.reserves[2] ? world.reserves[2].amount : 0;
+        if (cur < prevAmt - 1e-6 && syncErr == null) { const w = wristW(av2, 'R'); syncErr = w.distanceTo(new THREE.Vector3(tg.pickW[0], tg.pickW[1], tg.pickW[2])); const E2 = av2.engine; syncAt = { t: r4((performance.now() - t0) / 1000), reserve: r4(cur), w: [r4(w.x), r4(w.y), r4(w.z)], pickW: tg.pickW.map(r4), g: E2.g ? [E2.g.name, r4(E2.g.t)] : null, outT: r4(E2.outT || 0), outDur: E2.outDur, visT: E2._vis && E2._vis.R && E2._vis.R.T.map(r4), outReqT: E2._outReq && E2._outReq.R && E2._outReq.R.T.map(r4), reqT: E2._lastReq && E2._lastReq.R && E2._lastReq.R.T.map(r4), ctxPick: E2.ctx.pickT && E2.ctx.pickT.map(r4), ctxPush: E2.ctx.pushT && E2.ctx.pushT.map(r4), bodyOff: r4(E2._bodyOff || 0), root: [r4(av2.root.position.x), r4(av2.root.position.y), r4(av2.root.position.z), r4(av2.root.rotation.y)] }; prevAmt = cur; }
+        const st = chipStacks(world);
+        for (let a = 0; a < st.length; a++) for (let b = a + 1; b < st.length; b++) { const d = stackOverlap(st[a], st[b]); if (d > TH.stackOverlap) { accD.overlaps++; if (!accD.worst || d > accD.worst.depth) accD.worst = { depth: r4(d), a: [r4(st[a].x), r4(st[a].y), r4(st[a].z), r4(st[a].h)], b: [r4(st[b].x), r4(st[b].y), r4(st[b].z), r4(st[b].h)], t: r4((performance.now() - t0) / 1000) }; } }
+      } }
+    await pBet; await delay(80);
+    const bet2a = world.bets[2] ? leafGaps(world.bets[2].stack) : null;
+    const accD2 = newChipAcc(); await sampleChips(world, 260, accD2);
+    // second bet by the same seat -> gAdd lands on the previous bet stack, physically stacked
+    const pBet2 = world.bet(2, 1.1);
+    await sampleChips(world, 760, accD2); await pBet2; await delay(60);
+    const bet2b = world.bets[2] ? leafGaps(world.bets[2].stack) : null;
+    const accD3 = newChipAcc(); await sampleChips(world, 260, accD3);
+    // other seats bet, then collect
+    await world.bet(1, 0.25); await world.bet(4, 0.6); await delay(120);
+    const betAmountsBefore = world.bets.map((b) => (b ? r4(b.amount) : null));
+    const potBefore = world.potAmount;
+    const accD4 = newChipAcc(); const pCol = world.collectBets();
+    await sampleChips(world, 900, accD4); await pCol; await delay(80);
+    const accD5 = newChipAcc(); await sampleChips(world, 320, accD5);
+    const betsLeft = world.bets.filter(Boolean).length;
+    const potStacks = world.potStack ? leafGaps(world.potStack) : null;
+    out.chips.bet = { reserveBefore: r4(resBefore), reserveAfter: r4(world.reserves[2] ? world.reserves[2].amount : 0), syncErr: syncErr == null ? null : r4(syncErr), syncAt, betFirst: bet2a, betAdded: bet2b, betAmount: betAmountsBefore, collectPotDelta: r4(world.potAmount - potBefore), betsLeft, potStack: potStacks, overlaps: accD.overlaps + accD2.overlaps + accD3.overlaps + accD4.overlaps + accD5.overlaps, worstOverlap: accD.worst || accD2.worst || accD3.worst || accD4.worst || accD5.worst, frames: accD.frames + accD2.frames + accD3.frames + accD4.frames + accD5.frames };
+    const totOv = out.chips.bet.overlaps;
+    if (totOv > 0) fail('chip stacks overlap during bet/collect', JSON.stringify(out.chips.bet.worstOverlap));
+    if (syncErr == null) fail('bet sync', 'reserve never decreased during bet');
+    else if (syncErr > 0.06) fail('bet sync', 'hand ' + r4(syncErr) + ' m from the stack when the chips leave');
+    if (world.bets.filter(Boolean).length) fail('collect left bets', world.bets.filter(Boolean).length);
+    if (out.chips.bet.collectPotDelta < 0.5) fail('collect pot delta', out.chips.bet.collectPotDelta);
+    for (const [nm, lgx] of [['betFirst', bet2a], ['betAdded', bet2b]]) { if (!lgx) fail('bet stack ' + nm, 'missing'); else if (nm === 'betAdded' && (lgx.leaves < 2 || Math.abs(lgx.maxGap) > 0.002)) fail('bet merge gap', JSON.stringify(lgx)); }
+    try { await shot('chips-collected', 40); } catch (e) { /* ignore */ }
+    try { world.clearHand(); } catch (e) { /* ignore */ }
+    await delay(500);
+  }
+
+  // ================================================================ 8. 10-seat table: busy-hand fps, idle geometry, reach
+  await enterCash(10, /Hold/, { turbo: false });
+  sess = app.store.session; world = app.store.world;
+  {
+    // perf: leave the bots playing for 31 s; also time the animation/IK engine CPU per frame
+    try { if (sess.setTurbo) sess.setTurbo(false); } catch (e) { /* ignore */ }
+    const engs = listAvatars(world).map((l) => l.av.engine);
+    const origUpd = engs.map((e) => e.update); let animMs = 0; const engParts = { solve: 0, layers: 0, rest: 0, calls: {} };
+    engs.forEach((e, i) => { e.update = function (dt) { const t = performance.now(); const r = origUpd[i].call(this, dt); animMs += performance.now() - t; engParts.solve += this._msSolve || 0; engParts.layers += this._msLayers || 0; if (this._ms) { engParts.ik = (engParts.ik || 0) + this._ms.ik; engParts.apply = (engParts.apply || 0) + this._ms.apply; engParts.meas = (engParts.meas || 0) + this._ms.meas; engParts.probe = (engParts.probe || 0) + this._ms.probe; engParts.full = (engParts.full || 0) + this._ms.full; } const k = (this.g ? this.g.name : (this.outT > 0 ? 'out' : 'idle')) + (this._light ? 'L' : ''); engParts.calls[k] = (engParts.calls[k] || 0) + 1; return r; }; });
+    const ft = []; let last = performance.now(), maxCalls = 0, maxTris = 0, hands0 = sess.handNo || 0;
+    const t0 = performance.now();
+    while (performance.now() - t0 < 31000) {
+      await frame(); const now = performance.now(); ft.push(now - last); last = now;
+      const r = world.renderer && world.renderer.info ? world.renderer.info.render : null;
+      if (r) { if (r.calls > maxCalls) maxCalls = r.calls; if (r.triangles > maxTris) maxTris = r.triangles; }
+    }
+    engs.forEach((e, i) => { e.update = origUpd[i]; });
+    ft.sort((a, b) => a - b);
+    const avg = ft.reduce((a, b) => a + b, 0) / ft.length, p = (q) => ft[Math.min(ft.length - 1, Math.floor(ft.length * q))];
+    const animPerFrame = animMs / Math.max(1, ft.length);
+    out.perf.tenSeat = { frames: ft.length, fps: r4(1000 / avg), avgMs: r4(avg), p50: r4(p(0.5)), p95: r4(p(0.95)), p99: r4(p(0.99)), maxMs: r4(ft[ft.length - 1]), draws: maxCalls, tris: maxTris, handsPlayed: (sess.handNo || 0) - hands0, animMsPerFrame: r4(animPerFrame), animMsPerAvatarFrame: r4(animPerFrame / Math.max(1, engs.length)), engParts: { solveMsPerFrame: r4(engParts.solve / Math.max(1, ft.length)), layersMsPerFrame: r4(engParts.layers / Math.max(1, ft.length)), ik: r4((engParts.ik || 0) / Math.max(1, ft.length)), apply: r4((engParts.apply || 0) / Math.max(1, ft.length)), meas: r4((engParts.meas || 0) / Math.max(1, ft.length)), probe: r4((engParts.probe || 0) / Math.max(1, ft.length)), full: r4((engParts.full || 0) / Math.max(1, ft.length)), calls: engParts.calls }, avatars: engs.length, note: 'rAF fps depends on the GPU/driver of the test host (software GL here); animMsPerFrame is engine CPU' };
+    if (animPerFrame > TH.animCpuMs) fail('animation CPU', r4(animPerFrame) + ' ms/frame for ' + engs.length + ' avatars');
+    if (maxCalls > 900 || maxTris > 2600000) fail('render budget', maxCalls + ' draws / ' + maxTris + ' tris');
+    if (1000 / avg < 8) fail('performance 10-seat', 'avg ' + r4(1000 / avg) + ' fps over 31 s (host renderer)');
+    await stopSession(sess, world);
+    const n10 = world.seatCount;
+    const acc = newAcc(); const list = listAvatars(world).map((l) => ({ ...l, mi: meshInfo(l.av) }));
+    const per = {}; const ti = performance.now(); let frames = 0;
+    while (performance.now() - ti < 1400) {
+      await frame(); frames++;
+      for (const l of list) { const s = sampleAvatar(l.av, l.mi, n10, acc); const e = per[l.i] || (per[l.i] = { minClear: 9, worst: null }); if (s.min < e.minClear) { e.minClear = r4(s.min); e.worst = s.worst; } }
+    }
+    out.ten.idle = { frames, minClear: r4(acc.minClear), viol: acc.viol, byGroup: acc.byGroup, worst: acc.worst, perSeat: per };
+    if (acc.minClear < TH.minClear) fail('idle10 collision', 'min ' + r4(acc.minClear) + ' ' + JSON.stringify(acc.worst));
+    out.ten.reach = [];
+    for (const i of [0, 2, 5, 8]) {
+      const av = world.avatars[i]; if (!av) continue;
+      const mi = meshInfo(av);
+      const co = world._chipOrigin(i), bp = world.table.betPos(i);
+      const tg = world._chipTargets(av, i, co, bp);
+      const base = { pickT: tg.pickT, pickDir: tg.pickDir, pushT: tg.pushT, pushDir: tg.pushDir };
+      const pickWorld = new THREE.Vector3(base.pickT[0], base.pickT[1], base.pickT[2]); av.root.localToWorld(pickWorld);
+      const pushWorld = new THREE.Vector3(base.pushT[0], base.pushT[1], base.pushT[2]); av.root.localToWorld(pushWorld);
+      let pickErr = 9, pickXZ = 9, pickDY = 9, tipGap = 9, pushErrBest = 9, pushXZBest = 9, handBest = 9, rawD = null, reach = null;
+      let wErr = 9;
+      const seq = [
+        { name: 'call', opts: base, ms: 520, onEnd: () => { const w = wristW(av, 'R'); pickErr = w.distanceTo(pickWorld); pickXZ = Math.hypot(w.x - pickWorld.x, w.z - pickWorld.z); pickDY = w.y - pickWorld.y; handVerts(av, mi, (x, y, z) => { const r = Math.hypot(x - co.x, z - co.z); const g = Math.hypot(Math.max(0, r - CHIP_R), Math.max(0, y - tg.stackTop)); if (g < tipGap) tipGap = g; }); const lr = av.engine._lastRes && av.engine._lastRes.R; if (lr) { rawD = lr.rawD; reach = lr.reach; } return { wristErr: r4(pickErr), pickXZ: r4(pickXZ), pickDY: r4(pickDY), tipGap: r4(tipGap) }; } },
+        { name: 'betpush', opts: { ...base, mode: 'call' }, ms: 1020, onFrame: ({ w }) => { const e = w.R.distanceTo(pushWorld); if (e < pushErrBest) pushErrBest = e; const e2 = Math.hypot(w.R.x - pushWorld.x, w.R.z - pushWorld.z); if (e2 < pushXZBest) pushXZBest = e2; handVerts(av, mi, (x, y, z) => { if (y > TABLE.feltY + 0.14) return; const h = Math.hypot(x - bp.x, z - bp.z); if (h < handBest) handBest = h; }); } },
+      ];
+      const res = await runSeq(av, mi, n10, seq);
+      const rec = { seat: i, model: av.modelId, pickXZ: r4(pickXZ), pickDY: r4(pickDY), pickErr: r4(pickErr), tipGap: r4(tipGap), pushXZ: r4(pushXZBest), pushErr: r4(pushErrBest), handOverBet: r4(handBest), rawD: rawD == null ? null : r4(rawD), reach: reach == null ? null : r4(reach), reachRatio: (rawD != null && reach) ? r4(rawD / reach) : null, maxSpeed: r4(res.maxSpeed), maxAccel: Math.round(res.maxAccel), minWW: r4(res.minWW), minClear: r4(res.minClear), worst: res.worst };
+      out.ten.reach.push(rec);
+      if (pickXZ > TH.wristErr) fail('10-seat pick reach s' + i, 'xz ' + r4(pickXZ));
+      if (pickDY > 0.06 || pickDY < -0.012) fail('10-seat pick reach Y s' + i, r4(pickDY));
+      if (tipGap > TH.tipGap) fail('10-seat fingertip s' + i, r4(tipGap));
+      if (pushXZBest > TH.wristErr) fail('10-seat push reach s' + i, 'xz ' + r4(pushXZBest));
+      if (handBest > TH.handOverBet) fail('10-seat push contact s' + i, r4(handBest));
+      if (res.maxSpeed > TH.wristSpeed) fail('10-seat wrist speed s' + i, r4(res.maxSpeed));
+      if (res.maxAccel > TH.wristAccel) fail('10-seat wrist accel s' + i, Math.round(res.maxAccel));
+      if (res.minWW < TH.minWW) fail('10-seat wrist-wrist s' + i, r4(res.minWW));
+      if (res.minClear < TH.minClear) fail('10-seat collision s' + i, 'min ' + r4(res.minClear) + ' ' + JSON.stringify(res.worst));
+      av.engine.stop(true); await delay(450);
+    }
+    try {
+      world.setDynamicCamera(false);
+      world.setCameraPreset('hero'); await delay(700); await shot('idle10-hero', 120);
+      world.setCameraPreset('top'); await delay(700); await shot('idle10-top', 120);
+      camLook(world, [4.6, 1.9, 0.4], [0, 0.93, 0], 42); await delay(280); await shot('idle10-side', 120);
+      camLook(world, [1.55, 0.60, 2.55], [0.0, 0.88, 0.6], 46); await delay(280); await shot('idle10-low', 120);
+      camLook(world, [2.55, 1.2, -2.35], [0.75, 0.9, -0.8], 38); await delay(280); await shot('idle10-chairs', 120);
+      camLook(world, [-2.3, 1.15, 1.7], [-0.9, 0.92, 0.85], 36); await delay(280); await shot('idle10-seatnc', 120);
+    } catch (e) { errors.push('posecheck shot10: ' + ((e && e.message) || e)); }
+  }
+
+  // ================================================================ 9. PLO 6-seat: 4 hole cards live + layout
+  await enterCash(6, /Omaha/, { turbo: true });
+  sess = app.store.session; world = app.store.world;
+  await stopSession(sess, world);
+  {
+    const n = world.seatCount;
+    const cards = ['As', 'Kd', 'Qh', 'Jc'];
+    for (let i = 0; i < n; i++) { try { await world.dealHole(i, cards, i === 0); } catch (e) { errors.push('posecheck PLO dealHole ' + i + ': ' + ((e && e.message) || e)); } }
+    await delay(300);
+    const L = T3.feltLayout(n);
+    const bad = []; let maxPosErr = 0, countOK = true;
+    for (let i = 0; i < n; i++) {
+      const arr = world.holeCards[i] || [];
+      if (arr.length !== 4) { countOK = false; bad.push('seat' + i + ' has ' + arr.length + ' cards'); continue; }
+      for (let k = 0; k < 4; k++) {
+        const m = arr[k], e = L.cards[4].bySeat[i][k];
+        if (!m) { bad.push('seat' + i + ' card' + k + ' missing'); continue; }
+        const pe = Math.hypot(m.position.x - e.x, m.position.z - e.z); if (pe > maxPosErr) maxPosErr = pe;
+        if (pe > 0.002) bad.push('seat' + i + ' card' + k + ' pos off ' + r4(pe));
+      }
+    }
+    // live hole rects vs everything else on the felt
+    const rects = []; for (let i = 0; i < n; i++) { const arr = world.holeCards[i] || []; for (let k = 0; k < arr.length; k++) { const m = arr[k]; if (m) rects.push({ name: 'hole' + i + '.' + k, seat: i, x: m.position.x, z: m.position.z, hw: CARD_HW, hh: CARD_HH, yaw: m.rotation ? (m.rotation.y || 0) : 0 }); } }
+    const others = [{ name: 'plaque', x: 0, z: TABLE.potLabelZ, hw: PLAQUE.hw, hh: PLAQUE.hh, yaw: 0 }];
+    for (let k = 0; k < 5; k++) others.push({ name: 'board' + k, x: (k - 2) * TABLE.boardSpacing, z: TABLE.boardZ, hw: CARD_HW + 0.003, hh: CARD_HH + 0.003, yaw: 0 });
+    for (const r of rects) {
+      for (const p of corners(r)) if (ellD(p[0], p[1], TABLE.aFelt, TABLE.bFelt) < 0.003) { bad.push(r.name + ' outside felt'); break; }
+      for (const rc of others) { const d = rectDepth(r, rc); if (d > 0.0005) bad.push(r.name + '/' + rc.name + ' ' + r4(d)); }
+      for (const i of [0, 1]) for (const p of [L.reserve[i], L.bet[i], L.button[i], L.collect[i]]) { const d = circleRectDepth(p.x, p.z, i === 2 ? BTN_R : T3.LAYOUT_STACK_R, r); if (d > 0.0005) bad.push(r.name + '/spot ' + r4(d)); }
+      for (const p of L.props) { const d = circleRectDepth(p.x, p.z, p.r, r); if (d > 0.0005) bad.push(r.name + '/prop ' + p.name + ' ' + r4(d)); }
+      for (const ci of [{ name: 'pot', ...TABLE.pot, r: T3.LAYOUT_STACK_R }]) { const d = circleRectDepth(ci.x, ci.z, ci.r, r); if (d > 0.0005) bad.push(r.name + '/pot ' + r4(d)); }
+    }
+    for (let a = 0; a < rects.length; a++) for (let b = a + 1; b < rects.length; b++) { if (rects[a].seat === rects[b].seat) continue; const d = rectDepth(rects[a], rects[b]); if (d > 0.0005) bad.push(rects[a].name + '/' + rects[b].name + ' ' + r4(d)); }
+    out.plo = { seats: n, cardsPerSeat: (world.holeCards[0] || []).length, countOK, maxPosErr: r4(maxPosErr), conflicts: bad.length, sample: bad.slice(0, 6), kR4: L.cards[4].kR };
+    if (!countOK || bad.length || maxPosErr > 0.002) fail('PLO layout', bad.slice(0, 6).join('; ') || ('maxPosErr ' + r4(maxPosErr)));
+    try {
+      world.setDynamicCamera(false); world.setCameraPreset('top'); await delay(650); await shot('plo-idle', 120);
+      world.setCameraPreset('hero'); await delay(650); await shot('plo-hero', 120);
+    } catch (e) { errors.push('posecheck plo shot: ' + ((e && e.message) || e)); }
+    try { world.clearHand(); } catch (e) { /* ignore */ }
+    await delay(400);
+  }
+
+  // ================================================================ 10. crate layout cross-check with live world (6-seat) not needed: layout(6/9/10) above
+  // final summary
+  try { world.setDynamicCamera(true); } catch (e) { /* ignore */ }
+  out.summary = { fails: out.fails.length, layout: Object.keys(out.layout).map((k) => k + ':' + out.layout[k].conflicts), idle6Min: out.idle.six && out.idle.six.minClear, idle10Min: out.ten.idle && out.ten.idle.minClear, emotesDone: out.emotes.filter((e) => e.completed).length + '/' + out.emotes.length, fps: out.perf.tenSeat && out.perf.tenSeat.fps, draws: out.perf.tenSeat && out.perf.tenSeat.draws, tris: out.perf.tenSeat && out.perf.tenSeat.tris };
+  try { await leaveTableFully(ctx); } catch (e) { /* ignore */ }
   return out;
 }
 
@@ -3758,6 +4230,7 @@ export async function runTest(app) {
     else if (script === 'rngsplit') extra = await runRngSplit(ctx);
     else if (script === 'film2027') extra = await runFilm2027(ctx);
     else if (script === 'posecheck') extra = await runPoseCheck(ctx);
+    else if (script === 'audit') extra = await runAudit(ctx);
     else {
       // unknown script → fall back to smoke
       pending.push('unknown script "' + script + '" — ran smoke instead');

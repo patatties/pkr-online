@@ -169,17 +169,29 @@ export function addSofa(b, M, o = {}) {
 }
 
 // --------------------------------------------------------------- plants ------
-export function leafGeo(len = 0.5, wid = 0.14, arch = 0.18, fold = 0.035, segL = 7, segW = 4) {
+export function leafGeo(len = 0.5, wid = 0.14, arch = 0.18, fold = 0.035, segL = 10, segW = 6, o = {}) {
+  // Curved, cupped leaf blade with a midrib ridge, tip droop and optional twist/side sweep.
+  // opts: cup (cross-section cup depth), twist (rad along length), rib (midrib ridge), serrate (leaflet
+  // notches for palm fronds), bend (sideways sweep), tip (extra tip curl).
   const P = [], U = [], I = [];
+  const cup = o.cup ?? 0.55, twist = o.twist ?? 0, rib = o.rib ?? 0.22, serrate = o.serrate ?? 0, bend = o.bend ?? 0, tip = o.tip ?? 0.45;
   for (let i = 0; i <= segL; i++) {
     const t = i / segL;
-    // leaf outline: wide near 35%, pointed tip
-    const w = wid * Math.sin(Math.pow(t, 0.72) * Math.PI) * (1 - t * 0.25);
+    // outline: rounded base, widest around 35%, long pointed tip; alternating rows narrow for palm leaflets
+    let w = wid * Math.sin(Math.pow(t, 0.66) * Math.PI) * (1 - t * 0.2);
+    if (serrate && i > 0 && i < segL) w *= i % 2 ? (1 - serrate) : 1;
+    if (w < 1e-4) w = 1e-4;
+    const zArch = -arch * len * (0.22 * t + 0.78 * Math.pow(t, 1.7) + tip * Math.pow(t, 4.5));
+    const sweep = bend * len * t * t;
+    const th = twist * t, ct = Math.cos(th), st = Math.sin(th);
     for (let j = 0; j <= segW; j++) {
-      const v = j / segW - 0.5;
-      const yv = v * 2 * w;
-      const zv = -arch * t * t * len + fold * (1 - Math.abs(v) * 2) * (1 - t * 0.5) - 0.04 * Math.abs(v) * 2 * t;
-      P.push(t * len, yv, zv); U.push(t, v + 0.5);
+      const v = j / segW - 0.5, nv = v * 2;
+      const yv = nv * w;
+      const cupZ = fold * cup * (1 - nv * nv) * (0.35 + 0.65 * Math.sin(Math.PI * Math.min(1, t * 1.15)))
+        - fold * 0.5 * nv * nv * (0.25 + 0.75 * t)
+        + fold * rib * Math.exp(-nv * nv * 30);
+      P.push(t * len, yv * ct - cupZ * st + sweep, zArch + yv * st + cupZ * ct);
+      U.push(t, v + 0.5);
     }
   }
   for (let i = 0; i < segL; i++) for (let j = 0; j < segW; j++) {
@@ -195,7 +207,7 @@ export function leafGeo(len = 0.5, wid = 0.14, arch = 0.18, fold = 0.035, segL =
 export function addPlant(b, M, o) {
   const s = o.s ?? 1, x = o.x, z = o.z, style = o.style || 'palm';
   const potMat = o.potMat || M.pot, leafA = o.leafA || M.leafA, leafB = o.leafB || M.leafB, rim = o.rimMat || potMat, soil = o.soilMat || M.soil;
-  const sy = o.y || 0;
+  const sy = o.y || 0, ls = o.leafScale || 1;
   const potProf = o.pot === 'urn'
     ? [[0.0, 0], [0.20, 0], [0.22, 0.02], [0.16, 0.10], [0.20, 0.26], [0.27, 0.42], [0.29, 0.50], [0.33, 0.53], [0.34, 0.56], [0.30, 0.58], [0.28, 0.56]]
     : [[0.0, 0], [0.17, 0], [0.19, 0.02], [0.23, 0.22], [0.245, 0.40], [0.26, 0.43], [0.26, 0.46], [0.235, 0.46], [0.23, 0.43]];
@@ -204,41 +216,49 @@ export function addPlant(b, M, o) {
   b.add(new THREE.TorusGeometry(0.247 * s, 0.017 * s, 8, 30), rim, { x, y: sy + (o.pot === 'urn' ? 0.545 : 0.452) * s, z, rx: Math.PI / 2 });
   b.add(new THREE.CylinderGeometry(0.225 * s, 0.225 * s, 0.03 * s, 24), soil, { x, y: sy + (potH - 0.04) * s, z });
   const topY = sy + (potH - 0.03) * s;
-  const leafG = leafGeo(1, 0.17, style === 'ficus' ? 0.16 : 0.26, 0.045, 7, 4);
   let s2 = 7919 + Math.round(x * 31 + z * 17);
   const rnd = () => { s2 = (s2 * 1664525 + 1013904223) >>> 0; return s2 / 4294967296; };
   if (style === 'palm') {
-    // short trunk + big arching fronds from the crown + lower drooping fronds
+    // short trunk + many arching pinnate fronds: narrower, strongly cupped/curved blades with leaflet notches
     const trunkH = (0.42 + rnd() * 0.12) * s;
     const tp = [new THREE.Vector3(x, topY - 0.05 * s, z), new THREE.Vector3(x + 0.02 * s, topY + trunkH * 0.45, z - 0.015 * s), new THREE.Vector3(x - 0.015 * s, topY + trunkH, z + 0.02 * s)];
     b.add(tube(tp, 0.03 * s, 8, { tubular: 10 }), M.trunk || leafB, { cast: true });
-    b.add(new THREE.SphereGeometry(0.048 * s, 12, 10), M.trunk || leafB, { x: tp[2].x, y: tp[2].y, z: tp[2].z, sy: 0.8 });
+    b.add(new THREE.SphereGeometry(0.052 * s, 12, 10), M.trunk || leafB, { x: tp[2].x, y: tp[2].y, z: tp[2].z, sy: 0.8 });
     const crown = tp[2];
-    const fronds = 24 + Math.floor(rnd() * 5);
+    const fronds = 30 + Math.floor(rnd() * 6);
     for (let i = 0; i < fronds; i++) {
       const a = (i / fronds) * TAU + rnd() * 0.3;
       const upper = i % 3 !== 0;
-      const tilt = upper ? 0.22 + rnd() * 0.42 : 0.95 + rnd() * 0.35;
-      const len = (upper ? 0.56 + rnd() * 0.3 : 0.44 + rnd() * 0.22) * s * (o.leafScale || 1);
-      const wid = (0.2 + rnd() * 0.06) * (o.leafScale || 1) * s;
-      const geo = leafGeo(len, wid, upper ? 0.42 : 0.3, 0.05 * s, 9, 4);
+      const tilt = upper ? 0.22 + rnd() * 0.46 : 0.94 + rnd() * 0.38;
+      const len = (upper ? 0.6 + rnd() * 0.3 : 0.44 + rnd() * 0.22) * s * ls;
+      const wid = (0.1 + rnd() * 0.045) * ls * s;
+      const geo = leafGeo(len, wid, upper ? 0.5 : 0.36, 0.085 * s * ls, 13, 4, {
+        cup: 0.72, twist: (rnd() < 0.5 ? 1 : -1) * (0.3 + rnd() * 0.35), rib: 0.3, serrate: 0.3,
+        bend: (rnd() - 0.5) * 0.3, tip: 0.42,
+      });
       b.add(geo, i % 2 ? leafA : leafB, { x: crown.x, y: crown.y, z: crown.z, ry: a, rz: -tilt, rx: (rnd() - 0.5) * 0.3, cast: true, recv: true });
     }
+    // a few upright young spears in the centre
+    for (let i = 0; i < 4; i++) {
+      const a = (i / 4) * TAU + 0.4;
+      const geo = leafGeo((0.34 + rnd() * 0.12) * s * ls, (0.075 + rnd() * 0.02) * ls * s, 0.24, 0.06 * s * ls, 10, 4, { cup: 0.8, twist: 0.4, rib: 0.3, serrate: 0.24, bend: 0.1, tip: 0.5 });
+      b.add(geo, i % 2 ? leafB : leafA, { x: crown.x, y: crown.y, z: crown.z, ry: a, rz: -0.12 - rnd() * 0.2, rx: (rnd() - 0.5) * 0.2, cast: true, recv: true });
+    }
   } else {
-    // ficus: slender trunk + alternate oval leaves along upper stem
+    // ficus: slender trunk + alternate oval leaves along the upper stem (cupped, curved, varied sizes)
     const trunkH = (0.75 + rnd() * 0.15) * s;
     const bend = 0.05 * s;
     const tp = [new THREE.Vector3(x, topY - 0.05 * s, z), new THREE.Vector3(x + bend, topY + trunkH * 0.4, z + 0.02 * s), new THREE.Vector3(x - bend * 0.5, topY + trunkH * 0.75, z - bend * 0.4), new THREE.Vector3(x + bend * 0.4, topY + trunkH, z + bend * 0.2)];
     b.add(tube(tp, 0.025 * s, 8, { tubular: 12 }), M.trunk || leafB, {});
-    const n = 48;
+    const n = 58;
     for (let i = 0; i < n; i++) {
-      const t = 0.28 + (i / n) * 0.72;
+      const t = 0.26 + (i / n) * 0.74;
       const a = i * 2.39996 + rnd() * 0.4;
-      const py = topY + trunkH * t, pr = (1 - t * 0.55) * 0.03 * s;
+      const py = topY + trunkH * t, pr = (1 - t * 0.55) * 0.034 * s;
       const px = x + Math.sin(t * 5) * bend * 0.5, pz = z + Math.cos(t * 4) * bend * 0.3;
-      const len = (0.23 + rnd() * 0.11) * s * (o.leafScale || 1), wid = (0.115 + rnd() * 0.04) * s * (o.leafScale || 1);
-      const geo = leafGeo(len, wid, 0.22, 0.026 * s, 6, 4);
-      b.add(geo, i % 2 ? leafA : leafB, { x: px + Math.cos(a) * pr, y: py, z: pz + Math.sin(a) * pr, ry: -a, rz: 0.35 + rnd() * 0.5, rx: (rnd() - 0.5) * 0.5, cast: true, recv: true });
+      const len = (0.22 + rnd() * 0.1) * s * ls, wid = (0.088 + rnd() * 0.032) * s * ls;
+      const geo = leafGeo(len, wid, 0.28, 0.045 * s * ls, 9, 4, { cup: 0.72, twist: (rnd() - 0.5) * 0.6, rib: 0.28, bend: (rnd() - 0.5) * 0.35, tip: 0.5 });
+      b.add(geo, i % 2 ? leafA : leafB, { x: px + Math.cos(a) * pr, y: py, z: pz + Math.sin(a) * pr, ry: -a, rz: 0.32 + rnd() * 0.5, rx: (rnd() - 0.5) * 0.5, cast: true, recv: true });
     }
   }
   // contact blob is added by the room
@@ -382,7 +402,7 @@ export function addSconce(b, M, o) {
   // candle cup + shade (flared) + emissive bulb + crystal drop
   const bulbMat = o.bulbMat || M.glowBulb || M.gold, crystalMat = o.crystalMat || M.crystal || M.gold;
   A(lathe([[0.045, 0.0], [0.05, 0.012], [0.03, 0.03], [0.024, 0.055], [0.03, 0.06]], 16), gold, 0, -0.025, 0.235, 0.0, 0);
-  A(lathe([[0.032, 0.055], [0.062, 0.10], [0.10, 0.20], [0.108, 0.225], [0.10, 0.225]], 18), shade, 0, -0.025, 0.235);
+  A(lathe([[0.032, 0.055], [0.062, 0.10], [0.10, 0.20], [0.108, 0.225], [0.10, 0.233], [0.0, 0.23]], 18), shade, 0, -0.025, 0.235);
   A(new THREE.SphereGeometry(0.026, 12, 10), bulbMat, 0, 0.10, 0.235);
   A(new THREE.OctahedronGeometry(0.024, 0), crystalMat, 0, -0.12, 0.235, 0.3);
   // warm halo disc on the wall

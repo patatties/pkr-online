@@ -544,6 +544,34 @@ export function windowCanvas(kind = 'night', W = 384, H = 512) {
   });
 }
 
+// wall-mirror glass canvas: cool dim reflection gradient, soft diagonal sheen bands, warm room glows, edge falloff
+export function mirrorCanvas(W = 256, H = 384) {
+  return cached(`mirror|${W}|${H}`, () => {
+    const { c, ctx } = mkCanvas(W, H);
+    const g = ctx.createLinearGradient(0, 0, W, H);
+    g.addColorStop(0, '#9fb9c6'); g.addColorStop(0.35, '#d6e6ec'); g.addColorStop(0.52, '#7e99a8');
+    g.addColorStop(0.78, '#a9c3cf'); g.addColorStop(1, '#5f7a89');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    for (const [x, y, r, col] of [[0.28, 0.78, 0.55, 'rgba(255,196,120,0.24)'], [0.72, 0.62, 0.5, 'rgba(255,220,170,0.15)'], [0.5, 0.16, 0.55, 'rgba(38,56,76,0.4)']]) {
+      const rg = ctx.createRadialGradient(W * x, H * y, 2, W * x, H * y, W * r);
+      rg.addColorStop(0, col); rg.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = rg; ctx.fillRect(0, 0, W, H);
+    }
+    ctx.save(); ctx.translate(W / 2, H / 2); ctx.rotate(-0.5);
+    for (const [xx, ww, a] of [[-46, 24, 0.22], [6, 10, 0.15], [64, 36, 0.1]]) {
+      const lg = ctx.createLinearGradient(xx - ww, 0, xx + ww, 0);
+      lg.addColorStop(0, 'rgba(255,255,255,0)'); lg.addColorStop(0.5, `rgba(255,255,255,${a})`); lg.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = lg; ctx.fillRect(xx - ww, -H, ww * 2, H * 2);
+    }
+    ctx.restore();
+    const vg = ctx.createLinearGradient(0, 0, 0, H);
+    vg.addColorStop(0, 'rgba(10,18,24,0.42)'); vg.addColorStop(0.12, 'rgba(0,0,0,0)');
+    vg.addColorStop(0.88, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(10,18,24,0.34)');
+    ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+    return c;
+  });
+}
+
 // soft radial glow disc used behind wall sconces (alpha falls off to zero, no hard circle edge)
 export function haloCanvas(S = 128) {
   return cached('halo-soft', () => {

@@ -244,8 +244,11 @@ export function woodFloorTexture(base = '#b07a48', dark = '#8a5a32', planks = 8,
   for (let row = 0; row < planks; row++) {
     const offset = (row % 2) * (S / 3) + rnd() * 140;
     const joints = [0, (S * (0.3 + rnd() * 0.25)), (S * (0.62 + rnd() * 0.2))].map((v) => (v + offset) % S).sort((a, b) => a - b);
-    for (let k = 0; k < 3; k++) {
-      const x0 = k === 2 ? 0 : joints[k]; const x1 = k === 2 ? joints[0] : joints[k + 1];
+    // four spans tile the full row width 0..S: [0, j0], [j0, j1], [j1, j2], [j2, S] (the last one used to be left black)
+    const spans = [[0, joints[0]], [joints[0], joints[1]], [joints[1], joints[2]], [joints[2], S]];
+    for (let k = 0; k < spans.length; k++) {
+      const x0 = spans[k][0]; const x1 = spans[k][1];
+      if (x1 - x0 < 1) continue;
       const drawPlank = (xa, xb) => {
         const f = (rnd() - 0.5) * 0.15;
         const col = shade(f > 0 ? base : dark, Math.abs(f));
@@ -279,7 +282,8 @@ export function woodFloorTexture(base = '#b07a48', dark = '#8a5a32', planks = 8,
         ctx.fillStyle = 'rgba(20,10,4,0.24)'; ctx.fillRect(xa, row * ph + ph - 5, xb - xa, 5);
       };
       drawPlank(x0, x1);
-      ctx.fillStyle = 'rgba(30,16,6,0.5)'; ctx.fillRect(x1 - 1.4, row * ph, 2.8, ph);
+      // dark joint line at the start of every plank (wraps over the row seam at x=0..1.4)
+      ctx.fillStyle = 'rgba(30,16,6,0.5)'; ctx.fillRect(x0 - 1.4, row * ph, 2.8, ph);
     }
     ctx.fillStyle = 'rgba(28,14,6,0.55)'; ctx.fillRect(0, row * ph - 1.2, S, 2.4);
     ctx.fillStyle = 'rgba(255,235,200,0.10)'; ctx.fillRect(0, row * ph + 2, S, 2);

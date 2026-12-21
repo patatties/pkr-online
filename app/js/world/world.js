@@ -9,7 +9,7 @@ import { Chips3D, chipBreakdown, CHIP_H } from './chips3d.js';
 import { Avatar } from './avatar.js';
 import { validateAvatarConfig, defaultAvatarConfig, EMOTE_BY_ID } from './avatarData.js';
 import { ensureAvatarAssets, avatarAssets } from './seat/avatarAssets.js';
-import { reserveSpot, betSpot, holeCardSpot } from './anim/tablefit.js';
+import { reserveSpot, betSpot, holeCardSpot, feltLayout } from './anim/tablefit.js';
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const easeInOut = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
@@ -50,7 +50,8 @@ const WARDROBE_CAM = { tx: 0.66, ty: 1.048, tz: 0.0, yaw: 0.0, pitch: 0.03, dist
 
 // Dealer sits at the top-centre of the table on the far long side, directly opposite the hero
 // camera (the seat layout keeps the top-centre slot free for him). Verified inside the HUD-safe framing.
-const DEALER_SPOT = { x: 0, z: -1.16 };
+// Position lives in the canonical TABLE spec (table3d.js) so the collider and chair agree.
+const DEALER_SPOT = { x: 0, z: -1.54 };
 function dealerConfig(n) {
   // dealer look from the catalog: Lars (bm04) short crop / espresso for 6 seats, Nora (fp02) high knot / chestnut for 10
   return validateAvatarConfig(n > 6
@@ -856,6 +857,7 @@ export class PKRWorld {
     this.bets = new Array(n).fill(null); this.reserves = new Array(n).fill(null);
     this.board = []; this.boardMeshes = [];
     this.potStack = null; this.potAmount = 0;
+    this._winStacks = []; this._winLands = []; this._chipAct = new Array(n).fill(null);
     this.dealer = -1; this.activeSeat = -1;
     this.dynamic = false; this._dynPlateSeat = null; this._handActive = false; this._heroTurn = false;
     this.preset = 'hero';
@@ -1169,7 +1171,7 @@ export class PKRWorld {
     }
     // register immediately so clearHand() can release these meshes; a stale continuation below is a no-op
     this.holeCards[i] = meshes; this.holeCount[i] = count; this.holeFaceUp[i] = false;
-    if (i === 0) { const hp = holeCardSpot(0, (count - 1) / 2, count, this.seatCount); try { this.avatars[0] && this.avatars[0].engine.lookAtWorld(hp.x, TABLE.feltY, hp.z, 1.3); } catch (_) {} }
+    if (i === 0) { const hp = holeCardSpot(0, count >> 1, count, this.seatCount); try { this.avatars[0] && this.avatars[0].engine.lookAtWorld(hp.x, TABLE.feltY, hp.z, 1.3); } catch (_) {} }
     for (let k = 1; k < count; k++) this.tw.add({ dur: 1, delay: k * 110, onComplete: () => { if (!this._stale(token)) this._sfx('deal'); } });
     await this._gate('dealHole');
     await Promise.all(jobs);
@@ -1342,6 +1344,37 @@ export class PKRWorld {
     if (!this.table || !this.chips) return;
     const old = this.reserves[i];
     const want = Math.max(0, Number(this.stacks && this.stacks[i]) || 0);
+    const lands = (this._winLands || []).filter((e) => e.seat === i);
+    if (lands.length) {
+      // pot-award piles that just landed on this seat's old reserve: ONE coherent transition into the final reserve
+      const oldAmt = old ? old.amount : 0;
+      const winAmt = lands.reduce((s, e) => s + e.amount, 0);
+      if (Math.abs(oldAmt + winAmt - want) < 0.011) {
+        const og = this._chipOrigin(i);
+        const wrap = new THREE.Group(); wrap.name = 'reserve-merged';
+        wrap.position.set(og.x, TABLE.feltY + 0.002, og.z);
+        let h = 0;
+        if (old && old.group) { old.group.position.set(0, 0, 0); old.group.rotation.set(0, 0, 0); wrap.add(old.group); h = (old.group.userData && old.group.userData.height) || 0; }
+        for (const e of lands) {
+          const g = e.group;
+          if (g.parent) g.parent.remove(g);
+          g.position.set(e.lx - og.x, h, e.lz - og.z); g.rotation.set(0, 0, 0); g.scale.setScalar(1);
+          wrap.add(g); h += e.height + 0.0006;
+          if (this._winStacks) this._winStacks = this._winStacks.filter((x) => x !== g);
+        }
+        wrap.userData = { height: h, amount: want };
+        this.chips.group.add(wrap);
+        this.reserves[i] = { group: wrap, amount: want };
+      } else {
+        // final total differs (refund / odd chip): drop temp piles + old reserve and show the final stack in one frame
+        for (const e of lands) { if (e.group.parent) e.group.parent.remove(e.group); if (this._winStacks) this._winStacks = this._winStacks.filter((x) => x !== e.group); }
+        if (old && old.group && old.group.parent) old.group.parent.remove(old.group);
+        this.reserves[i] = null;
+        this._setReserve(i, want);
+      }
+      this._winLands = this._winLands.filter((e) => e.seat !== i);
+      return;
+    }
     if (old && Math.abs(old.amount - want) < 0.0005 && old.group && old.group.parent) return;
     if (old && old.group && old.group.parent) old.group.parent.remove(old.group);
     this.reserves[i] = null;
@@ -1377,6 +1410,32 @@ export class PKRWorld {
   // the player's own (reserve) stack spot: on the felt inside the rail, collision-checked and reachable from the seat
   _chipOrigin(i) { return reserveSpot(i, this.seatCount); }
 
+  /** avatar-root-local direction (x left, y up, z forward) from world point a to world point b */
+  _dirLocal(av, a, b) {
+    const dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
+    const l = Math.hypot(dx, dy, dz) || 1;
+    const r = av.root.rotation.y, c = Math.cos(r), s = Math.sin(r);
+    return [(dx * c - dz * s) / l, dy / l, (dx * s + dz * c) / l];
+  }
+  // wrist targets for a chip action: the WRIST stops just behind the stack (toward the player) so the real
+  // fingertips/palm skin touch the stack top; 'dir' points from the wrist at the chips.
+  _chipTargets(av, seat, co, bp) {
+    const p = seatPos(seat, this.seatCount);
+    const unit = (tx, tz) => { const dx = tx - p.x, dz = tz - p.z, l = Math.hypot(dx, dz) || 1; return [dx / l, dz / l]; };
+    const resH = this.reserves && this.reserves[seat] && this.reserves[seat].group ? (this.reserves[seat].group.userData.height || 0.05) : 0.05;
+    const stackTop = TABLE.feltY + 0.002 + Math.max(0.03, Math.min(0.14, resH));
+    const fP = unit(co.x, co.z), fB = unit(bp.x, bp.z);
+    const PICK_BACK = 0.094, PICK_UP = 0.046, PUSH_BACK = 0.095;
+    const pickW = [co.x - fP[0] * PICK_BACK, stackTop + PICK_UP, co.z - fP[1] * PICK_BACK];
+    const pushW = [bp.x - fB[0] * PUSH_BACK, TABLE.feltY + 0.075, bp.z - fB[1] * PUSH_BACK];
+    return {
+      pickT: this._rootLocal(av, pickW[0], pickW[1], pickW[2]),
+      pickDir: this._dirLocal(av, pickW, [co.x, stackTop + 0.004, co.z]),
+      pushT: this._rootLocal(av, pushW[0], pushW[1], pushW[2]),
+      pushDir: this._dirLocal(av, pushW, [bp.x, TABLE.feltY + 0.028, bp.z]),
+      pickW, pushW, stackTop,
+    };
+  }
   _syncPot() {
     if (!this.table || !this.chips) return;
     if (this.potStack) { this.chips.group.remove(this.potStack); this.potStack = null; }
@@ -1429,7 +1488,7 @@ export class PKRWorld {
     if (this.potStack) { if (this.potStack.parent) this.potStack.parent.remove(this.potStack); this.potStack = null; }
     this.potAmount = 0; this.table.setPotLabel(null);
     for (const g of (this._winStacks || [])) { if (g && g.parent) g.parent.remove(g); }
-    if (this._winStacks) this._winStacks.length = 0;
+    this._winStacks = []; this._winLands = [];
     this.activeSeat = -1; if (this.table.setActive) this.table.setActive(-1);
     this._handActive = false; this._actedThisHand = 0; this._heroTurn = false; this._handEndedAt = -1e9;
     if (this._chipAct) this._chipAct.fill(null);
@@ -1459,14 +1518,22 @@ export class PKRWorld {
     const ca = this._chipAct && this._chipAct[i]; const fresh = !!(ca && (performance.now() - ca.at) < 1800);
     const mode = fresh ? (ca.kind === 'allin' ? 'allin' : ca.kind === 'call' ? 'call' : 'bet') : 'post';
     if (fresh) this._chipAct[i] = null;
-    if (avb && avb.playAction) { try { const pushT = this._rootLocal(avb, bp.x, fy + 0.035, bp.z); avb.playAction(fresh ? 'betpush' : 'post', Object.assign({ pushT, mode }, fresh ? {} : { pickT: null })); } catch (e) { this._warnOnce('betpush', e); } }
+    if (avb && avb.playAction) {
+      try {
+        const tg = this._chipTargets(avb, i, og, bp);
+        avb.playAction(fresh ? 'betpush' : 'post', Object.assign({ pushT: tg.pushT, pushDir: tg.pushDir, mode }, fresh ? {} : { pickT: null }));
+      } catch (e) { this._warnOnce('betpush', e); }
+    }
     if (add <= 0.0001) { if (this.bets[i]) this.table.setBetLabel(i, formatChips(amt)); return; }
-    // chips leave the visible reserve in the same motion
+    // chips leave the visible reserve in the same motion: the taken chips rest ON TOP of the remaining reserve
+    // during the hand's push lead-in (no overlap), then fly to the bet spot and land on the previous bet stack.
     const curRes = this.reserves[i] ? this.reserves[i].amount : 0;
     this._setReserve(i, Math.max(0, curRes - add));
+    const remH = (this.reserves[i] && this.reserves[i].group && this.reserves[i].group.userData.height) || 0;
     const prevH = prev && prev.stack ? (prev.stack.userData.height || 0) : 0;
     const gAdd = this.chips.createStack(add, { seed: i * 3 + 2 + (token % 5) });
-    gAdd.position.set(og.x, fy + 0.002, og.z);
+    const y0 = fy + 0.002 + remH, y1 = fy + 0.002 + prevH;
+    gAdd.position.set(og.x, y0, og.z);
     this.chips.group.add(gAdd);
     this.bets[i] = { stack: gAdd, amount: amt, flying: true };
     this.table.setBetLabel(i, null);
@@ -1475,24 +1542,35 @@ export class PKRWorld {
       dur: 380, delay: 110, ease: easeOut,           // the hand starts the push first, then the chips leave the reserve
       onUpdate: (p) => {
         if (this._stale(token) || !gAdd.parent) return;
-        gAdd.position.set(lerp(og.x, bp.x, p), fy + 0.002 + Math.sin(Math.PI * p) * 0.045 + prevH * p, lerp(og.z, bp.z, p));
+        // stay ON TOP of the remaining reserve until horizontally clear of it (reserve and bet spot are only ~12 cm
+        // apart, so the chips lift first, glide over the stack rim and only descend onto the bet stack at the end)
+        const s = Math.max(0, Math.min(1, (p - 0.86) / 0.14)); const se = s * s * (3 - 2 * s);
+        gAdd.position.set(lerp(og.x, bp.x, p), y0 + (y1 - y0) * se + 0.022 * Math.sin(Math.PI * p), lerp(og.z, bp.z, p));
       },
-      onComplete: () => { if (this._stale(token) || !gAdd.parent) return; gAdd.position.set(bp.x, fy + 0.002 + prevH, bp.z); this._chips(1); },
+      onComplete: () => { if (this._stale(token) || !gAdd.parent) return; gAdd.position.set(bp.x, y1, bp.z); this._chips(1); },
     });
     if (this._stale(token)) return;
-    // merge with an earlier bet at this spot into one stack of the total
-    let finalStack = gAdd;
+    // merge with an earlier bet stack: the new chips stay stacked physically on top (no rebuild pop)
     if (prev && prev.stack) {
-      const old = prev.stack; if (old.parent) old.parent.remove(old);
-      const merged = this.chips.createStack(amt, { seed: i * 3 + 5 });
+      const old = prev.stack;
+      const merged = new THREE.Group(); merged.name = 'bet-merged';
       merged.position.set(bp.x, fy + 0.002, bp.z);
-      this.chips.group.add(merged);
+      if (old.parent) old.parent.remove(old);
+      old.position.set(0, 0, 0); merged.add(old);
       if (gAdd.parent) gAdd.parent.remove(gAdd);
-      finalStack = merged;
-    } else { gAdd.position.set(bp.x, fy + 0.002, bp.z); }
-    if (this.bets[i] && this.bets[i].stack === gAdd) {
-      this.bets[i] = { stack: finalStack, amount: amt };
-      if (finalStack.parent) this.table.setBetLabel(i, formatChips(amt));
+      gAdd.position.set(0, prevH + 0.0004, 0); merged.add(gAdd);
+      merged.userData = { height: prevH + 0.0004 + (gAdd.userData.height || 0), amount: amt };
+      this.chips.group.add(merged);
+      if (this.bets[i] && (this.bets[i].stack === gAdd || this.bets[i].stack === old)) {
+        this.bets[i] = { stack: merged, amount: amt };
+        if (merged.parent) this.table.setBetLabel(i, formatChips(amt));
+      }
+    } else {
+      gAdd.position.set(bp.x, y1, bp.z);
+      if (this.bets[i] && this.bets[i].stack === gAdd) {
+        this.bets[i] = { stack: gAdd, amount: amt };
+        if (gAdd.parent) this.table.setBetLabel(i, formatChips(amt));
+      }
     }
   }
 
@@ -1500,19 +1578,24 @@ export class PKRWorld {
     if (!this.table || !this.chips) return;
     const jobs = []; let total = 0, any = false;
     const token = this._handToken || 0;
-    const pp = this.table.potPos();
+    const fy = TABLE.feltY;
+    const slots = (feltLayout(this.seatCount).collect || []);
+    let k = 0;
     for (let i = 0; i < this.seatCount; i++) {
       const b = this.bets[i]; if (!b) continue;
       any = true; total += b.amount; this.bets[i] = null;
       this.table.setBetLabel(i, null);
       const st = b.stack; const sx = st.position.x, sz = st.position.z;
+      const sl = slots[i] || this.table.potPos();
+      const delay = k * 85; k++;
       jobs.push(this.tw.add({
-        dur: 430, delay: i * 22, ease: easeInOut,
+        dur: 300, delay, ease: easeInOut,
         onUpdate: (p) => {
           if (this._stale(token)) { if (st.parent) st.parent.remove(st); return; }
           if (!st.parent) return;
-          st.position.set(lerp(sx, pp.x, p), TABLE.feltY + 0.002 + Math.sin(Math.PI * p) * 0.02, lerp(sz, pp.z, p));
-          st.scale.setScalar(1 - 0.25 * p);
+          const arc = Math.sin(Math.PI * Math.pow(p, 0.42));
+          st.position.set(lerp(sx, sl.x, p), fy + 0.002 + arc * 0.235, lerp(sz, sl.z, p));
+          st.scale.setScalar(1 - 0.3 * p);
         },
         onComplete: () => { if (st.parent) st.parent.remove(st); },
       }));
@@ -1530,9 +1613,10 @@ export class PKRWorld {
 
   // Clean up the chip piles that landed on the winners' stack origins in the previous awardPot.
   _clearWinStacks() {
-    if (!this._winStacks) { this._winStacks = []; return; }
+    if (!this._winStacks) { this._winStacks = []; }
     for (const g of this._winStacks) { if (g && g.parent) g.parent.remove(g); }
     this._winStacks.length = 0;
+    this._winLands = [];
   }
 
   // Deterministic timing for the pot-award sweep (seconds). The chip sound gets exactly this length:
@@ -1595,6 +1679,11 @@ export class PKRWorld {
 
     // ---- build the flying piles (one per breakdown group per winner, round-robin so split pots alternate) ----
     const baseY = TABLE.feltY + 0.002;
+    const winAward = winners.map((w, wi) => (shares ? shares[wi] : amount / winners.length));
+    const visSum = partsList.map((p) => p.reduce((s, q) => s + q.count * q.denom, 0) || 1);
+    const nPiles = Math.max(1, ...partsList.map((p) => p.length));
+    const startR = nPiles <= 1 ? 0 : nPiles === 2 ? 0.055 : nPiles === 3 ? 0.066 : nPiles === 4 ? 0.076 : nPiles === 5 ? 0.090 : 0.106;
+    const blockDX = 2 * startR + 0.13;
     // every pile must land within D: single-pile sweep nearly fills D, multi-pile sweeps stagger and the last lands at D
     let flight = Math.max(0.34, Math.min(0.95, 0.42 * D + 0.28));
     if (T.piles === 1) flight = Math.max(0.34, D * 0.93);
@@ -1610,16 +1699,24 @@ export class PKRWorld {
         const og = this._chipOrigin(w);
         const g = this.chips._denomStack(part.denom, part.count, 11 + wi * 5 + pi * 3);
         // the flying pile lands ON TOP of the winner's current reserve stack (never inside it); next piles stack above
-        if (!landBase.has(w)) { const rr = this.reserves[w], rg = rr && rr.group; landBase.set(w, rg && rg.userData && rg.userData.height ? rg.userData.height + 0.001 : 0); }
-        const yOff = landBase.get(w) + (landY.get(w) || 0);
-        landY.set(w, (landY.get(w) || 0) + part.count * CHIP_H + 0.0006);
-        const lx = og.x + Math.sin(pi * 2.1 + wi * 3.3) * 0.004, lz = og.z + Math.cos(pi * 1.7 + wi * 2.9) * 0.004;
-        const sx = pp.x + (wi - (winners.length - 1) / 2) * 0.03, sz = pp.z + (pi % 2 ? 0.02 : -0.02);
+        if (!landBase.has(w)) { const rr = this.reserves[w], rg = rr && rr.group; landBase.set(w, rg && rg.userData && rg.userData.height ? rg.userData.height : 0); }
+        const yOffRel = landY.get(w) || 0;
+        const yOff = landBase.get(w) + yOffRel;
+        landY.set(w, yOffRel + part.count * CHIP_H + 0.0006);
+        const lx = og.x + Math.sin(pi * 2.1 + wi * 3.3) * 0.0012, lz = og.z + Math.cos(pi * 1.7 + wi * 2.9) * 0.0012;
+        // starting piles sit spread around the pot spot (never overlapping each other while they lift off)
+        const baseSX = pp.x + (wi - (winners.length - 1) / 2) * blockDX;
+        const ang = (Math.PI * 2 * pi) / nPiles + wi * 0.6;
+        const sx = nPiles === 1 ? baseSX : baseSX + Math.cos(ang) * startR;
+        const sz = nPiles === 1 ? pp.z : pp.z + Math.sin(ang) * startR;
         const delay = order * step;
         const spin = (wi % 2 ? -1 : 1) * (2.2 + 0.35 * pi);
-        const arc = 0.20 + Math.min(0.34, 0.12 + Math.hypot(lx - sx, lz - sz) * 0.07);
+        const arc = 0.24 + Math.min(0.34, 0.12 + Math.hypot(lx - sx, lz - sz) * 0.07);
         g.position.set(sx, baseY, sz);
         this.chips.group.add(g); this._winStacks.push(g);
+        // amount = this pile's share of the winner's award (sums exactly to what the winner receives -> the landed
+        // piles are promoted into the final reserve without a rebuild)
+        this._winLands.push({ seat: w, group: g, amount: winAward[wi] * (part.count * part.denom) / visSum[wi], yOffRel, lx, lz, height: part.count * CHIP_H });
         lastLand = Math.max(lastLand, delay + flight);
         order++;
         flights.push(this.tw.add({
@@ -1627,7 +1724,7 @@ export class PKRWorld {
           onUpdate: (p) => {
             if (g.parent !== this.chips.group || this._stale(token)) return;
             const a = Math.sin(Math.PI * p);
-            g.position.set(sx + (lx - sx) * p, baseY + Math.sin(Math.PI * p) * arc + yOff * p * p, sz + (lz - sz) * p);
+            g.position.set(sx + (lx - sx) * p, baseY + Math.sin(Math.PI * Math.pow(p, 0.6)) * arc + yOff * p * p, sz + (lz - sz) * p);
             g.rotation.set(a * 0.26, spin * p, a * 0.2 * (spin > 0 ? 1 : -1));
             const sc = 0.82 + 0.18 * Math.min(1, p * 1.25) + 0.06 * a;
             g.scale.set(sc, 0.9 + 0.1 * Math.min(1, p * 1.25), sc);
@@ -1676,20 +1773,25 @@ export class PKRWorld {
     const i = +seatIndex;
     const av = this.avatars[i];
     if (!this.table || !av) return;
-    const map = { fold: 'fold', check: 'check', call: 'call', bet: 'bet', raise: 'raise', allin: 'allin', win: 'win', lose: 'lose', show: 'show', think: 'think', trick: 'trick', shuffle: 'shuffle', roll: 'trick', flick: 'trick' };
+    const map = {
+      fold: 'fold', check: 'check', call: 'call', bet: 'bet', raise: 'raise', allin: 'allin', win: 'win', lose: 'lose',
+      show: 'show', peek: 'show', think: 'think', trick: 'trick', shuffle: 'shuffle', roll: 'trick', flick: 'trick',
+      push: 'push', pull: 'pull', collect: 'pull', deal: 'deal',
+      nod: 'nod', nod2: 'nod2', lookdown: 'lookdown', shake: 'shake', tiltm: 'tiltm', wave: 'wave', leanback: 'leanback', sleep: 'sleep',
+    };
     let name = map[action];
     if (action === 'roll' || action === 'flick' || action === 'shuffle') name = action;
     if (!name) name = 'check';
     let opts;
-    if (name === 'call' || name === 'bet' || name === 'raise' || name === 'allin') {
+    const chipAct = name === 'call' || name === 'bet' || name === 'raise' || name === 'allin';
+    if (chipAct) {
       const co = this._chipOrigin(i), bp = this.table.betPos(i);
       const a1 = this._lookTo(i, co.x, co.z, TABLE.feltY), a2 = this._lookTo(i, bp.x, bp.z, TABLE.feltY);
-      // exact world-space targets for the IK: the top of this player's real reserve stack, and the bet spot
-      const resH = this.reserves && this.reserves[i] && this.reserves[i].group ? (this.reserves[i].group.userData.height || 0.05) : 0.05;
-      const pickY = TABLE.feltY + 0.02 + Math.max(0.03, Math.min(0.12, resH * 0.6));
-      opts = { chipYaw: a1.yaw, betYaw: a2.yaw, pickT: this._rootLocal(av, co.x, pickY, co.z), pushT: this._rootLocal(av, bp.x, TABLE.feltY + 0.03, bp.z) };
+      // exact world-space wrist targets: the hand reaches the top of this player's real reserve stack (fingertips
+      // on the chips, wrist just behind it) and then pushes to the bet spot
+      const tg = this._chipTargets(av, i, co, bp);
+      opts = { chipYaw: a1.yaw, betYaw: a2.yaw, pickT: tg.pickT, pushT: tg.pushT, pickDir: tg.pickDir, pushDir: tg.pushDir };
     }
-    const chipAct = name === 'call' || name === 'bet' || name === 'raise' || name === 'allin';
     if (chipAct) { if (!this._chipAct) this._chipAct = new Array(this.seatCount).fill(null); this._chipAct[i] = { kind: name, at: performance.now() }; }
     const hidePlate = chipAct || name === 'fold' || name === 'check';
     if (hidePlate && i !== 0 && this._dynPlateSeat == null && this.table.plates && this.table.plates[i]) this._dynPlate(i);   // nameplate never covers the acting hands

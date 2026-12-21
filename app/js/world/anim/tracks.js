@@ -27,6 +27,7 @@ const IN = (side) => (side === 'R' ? 1 : -1);
 const T0 = [0, 0, 0], T1 = [0, 0, 0], T2 = [0, 0, 0], T3 = [0, 0, 0], D0 = [0, 0, 0], D1 = [0, 0, 0], D2 = [0, 0, 0];
 const mix3 = (out, a, b, u) => { out[0] = a[0] + (b[0] - a[0]) * u; out[1] = a[1] + (b[1] - a[1]) * u; out[2] = a[2] + (b[2] - a[2]) * u; return out; };
 const set3 = (out, x, y, z) => { out[0] = x; out[1] = y; out[2] = z; return out; };
+const norm3 = (v) => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
 const POLE_R = [-0.6, -0.55, -0.05], POLE_L = [0.6, -0.55, -0.05];
 /** wrist target reaching toward direction yaw (root-local: + = left) at distance d from the shoulder, height y */
 const reach3 = (out, side, yaw, d, y) => { const sx = side === 'R' ? -0.19 : 0.19; return set3(out, sx + d * Math.sin(yaw), y, 0.06 + d * Math.cos(yaw)); };
@@ -45,7 +46,7 @@ const C_HEART = [0.030, 1.050, 0.278], C_BELLY = [-0.075, 0.905, 0.230];   // on
 const C_FIST_R = [-0.32, 1.60, 0.18], C_FIST_L = [0.32, 1.60, 0.18];
 
 // ------------------------------------------------------------------ APPLAUD --
-const CLAPS = [0.64, 0.95, 1.23, 1.53, 1.93];
+const CLAPS = [0.64, 1.02, 1.38, 1.76, 2.22];
 function clapOpen(t) {
   if (t <= 0.36 || t >= CLAPS[CLAPS.length - 1]) return 0;
   let a = 0.36;
@@ -215,16 +216,17 @@ function chipPushPose(t, ctx, P, mode) {
   const rW = ctx.restW('R'), lW = ctx.restW('L');
   if (ctx.pickT) set3(T0, ctx.pickT[0], ctx.pickT[1], ctx.pickT[2]); else reach3(T0, 'R', cy, 0.44, 0.88);
   mix3(T2, rW, T0, toStack);
-  // palm down, fingers slightly toward the stack
-  set3(D0, 0.05, -0.35, 0.94);
+  // palm down, fingers toward the stack (direction computed from the real stack position when available)
+  const pd = ctx.pickDir ? norm3(ctx.pickDir) : null;
+  if (pd) { D0[0] = pd[0]; D0[1] = pd[1]; D0[2] = pd[2]; } else set3(D0, 0.05, 0.16, 0.98);
   ctx.ik(P, 'R', T2, [-0.6, -0.5, 0.05], D0, 0.0);
   const pinch = 0.5 * pick + 0.5 * hold;
-  fingers(P, 'R', 0.16 + 0.45 * pinch, 0.10 + 0.20 * pick, 0.15 + 0.40 * pinch);
+  fingers(P, 'R', 0.14 + 0.24 * pinch, 0.10 + 0.14 * pick, 0.14 + 0.18 * pinch);   // gentle pinch: tips rest on the stack top, never dive into the cloth
   if (allin) {
     if (ctx.pickT) set3(T0, ctx.pickT[0] + 0.05, ctx.pickT[1], ctx.pickT[2] - 0.02); else set3(T0, 0.06, 0.86, 0.42);
     mix3(T1, lW, T0, toStack);
-    ctx.ik(P, 'L', T1, [0.6, -0.5, 0.05], [-0.05, -0.35, 0.94], 0.0);
-    fingers(P, 'L', 0.20 + 0.45 * pinch, 0.10 + 0.20 * pick, 0.15 + 0.40 * pinch);
+    ctx.ik(P, 'L', T1, [0.6, -0.5, 0.05], D0, 0.0);
+    fingers(P, 'L', 0.16 + 0.26 * pinch, 0.10 + 0.14 * pick, 0.15 + 0.22 * pinch);
   }
   addLR(P, 'BrowDown', 0.10 * (pick + hold));
   addM(P, 'MouthPressLeft', 0.12 * pick); addM(P, 'MouthPressRight', 0.12 * pick);
@@ -255,11 +257,15 @@ function betPushPose(t, ctx, P) {   // second half of ONE continuous chip action
     if (ctx.pushT) set3(T0, ctx.pushT[0], ctx.pushT[1], ctx.pushT[2]); else reach3(T0, 'R', by, 0.56, 0.82);
     mix3(T1, rW, T0, push * (1 - 0.8 * back) + back * 0.15);
   }
-  ctx.ik(P, 'R', T1, [-0.6, -0.35, 0.05], [0.05, -0.35 + 0.3 * back, 0.94], 0.0);
-  fingers(P, 'R', 0.30 + 0.25 * (1 - rel) - 0.2 * rel + 0.15 * back, 0.10 + 0.30 * rel, 0.30);
+  const pd = ctx.pickDir ? norm3(ctx.pickDir) : [0.05, 0.16, 0.98], qd = ctx.pushDir ? norm3(ctx.pushDir) : [0.05, 0.16, 0.98];
+  mix3(D0, pd, qd, push);
+  // release: fingers relax toward the open palm direction while the hand returns
+  D0[0] = D0[0] + (0.05 - D0[0]) * back; D0[1] = D0[1] + (-0.35 + 0.3 * back - D0[1]) * back; D0[2] = D0[2] + (0.94 - D0[2]) * back;
+  ctx.ik(P, 'R', T1, [-0.6, -0.35, 0.05], D0, 0.0);
+  fingers(P, 'R', 0.22 + 0.18 * (1 - rel) - 0.14 * rel + 0.12 * back, 0.10 + 0.24 * rel, 0.24);
   if (allin) {
     const lW = ctx.restW('L');
-    if (ctx.pickT && ctx.pushT) { const px = ctx.pickT[0] + 0.05, pz = ctx.pickT[2] - 0.02, qx = ctx.pushT[0] - 0.04, qz = ctx.pushT[2] - 0.03; mix3(T2, [px, ctx.pickT[1], pz], [qx, ctx.pushT[1], qz], push); T2[1] += 0.03 * Math.sin(Math.PI * push); mix3(T3, T2, lW, back * back); ctx.ik(P, 'L', T3, [0.6, -0.5, 0.05], [-0.05, -0.35 + 0.3 * back, 0.94], 0.0); }
+    if (ctx.pickT && ctx.pushT) { const px = ctx.pickT[0] + 0.05, pz = ctx.pickT[2] - 0.02, qx = ctx.pushT[0] - 0.04, qz = ctx.pushT[2] - 0.03; mix3(T2, [px, ctx.pickT[1], pz], [qx, ctx.pushT[1], qz], push); T2[1] += 0.03 * Math.sin(Math.PI * push); mix3(T3, T2, lW, back * back); ctx.ik(P, 'L', T3, [0.6, -0.5, 0.05], D0, 0.0); }
     fingers(P, 'L', 0.30 + 0.25 * (1 - rel) - 0.2 * rel + 0.15 * back, 0.10 + 0.30 * rel, 0.30);
   }
 }
@@ -526,8 +532,9 @@ function coolPose(t, ctx, P) {   // sink broad and slanted back, sweep the arms 
   setB(P, 'Bip01 Spine', 0.16 * e, 0.06 * e, 0.05 * e * (1 - 0.5 * drop), 0); setB(P, 'Bip01 Spine1', 0.12 * e, 0.08 * e, -0.06 * drop, 0); setB(P, 'Bip01 Spine2', 0.06 * e, 0.06 * e, -0.03 * drop, 0);
   setB(P, 'Bip01 Neck', 0.05 * e, 0, 0, 0); setB(P, 'Bip01 Head', 0.14 * e, 0.16 * e, 0.04 * e, 0);
   const rW = ctx.restW('R'), lW = ctx.restW('L');
-  mix3(T0, rW, [0.09, 1.055, 0.20], cross); ctx.ik(P, 'R', T0, [-0.6, -0.45, 0.25]); fingers(P, 'R', 0.35 * cross + 0.1, 0.1, 0.3 * cross);
-  mix3(T1, lW, [-0.09, 1.015, 0.165], cross); ctx.ik(P, 'L', T1, [0.6, -0.45, 0.25]); fingers(P, 'L', 0.30 * cross + 0.1, 0.1, 0.3 * cross);
+  // hands sweep in front of the chest on their OWN side (never crossing: R stays at -x, L at +x)
+  mix3(T0, rW, [-0.085, 1.055, 0.19], cross); ctx.ik(P, 'R', T0, [-0.6, -0.45, 0.25]); fingers(P, 'R', 0.35 * cross + 0.1, 0.1, 0.3 * cross);
+  mix3(T1, lW, [0.085, 1.015, 0.16], cross); ctx.ik(P, 'L', T1, [0.6, -0.45, 0.25]); fingers(P, 'L', 0.30 * cross + 0.1, 0.1, 0.3 * cross);
   addLR(P, 'MouthSmile', 0.45 * e); addLR(P, 'CheekSquint', 0.25 * e); addM(P, 'BrowOuterUp', 0.2 * e); addM(P, 'EyeSquintLeft', 0.3 * e); addM(P, 'EyeSquintRight', 0.3 * e);
 }
 function zzzPose(t, ctx, P) {   // palms together beside one cheek, head dozes off, startles awake

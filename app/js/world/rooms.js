@@ -10,7 +10,7 @@ import {
   MatStore, Builder, bevelBox, lathe, tube, ellipseTube, ellipseBand, stripUpFaces, TAU,
 } from './env/kit.js';
 import {
-  carpetCanvas, rugCanvas, windowCanvas, haloCanvas, envTex,
+  carpetCanvas, rugCanvas, windowCanvas, haloCanvas, envTex, mirrorCanvas,
 } from './env/tex.js';
 import {
   addClubChair, addSofa, addPlant, addBottle, addGlass, addPicture, curtainGeo, addBookRow, addSconce,
@@ -41,6 +41,28 @@ function blobMat(opacity = 0.6) {
 function haloMat(color = '#ffc07a', opacity = 0.55) {
   const t = envTex('halo-soft', haloCanvas, { repeat: [1, 1], aniso: 4 });
   return new THREE.MeshBasicMaterial({ map: t, transparent: true, opacity, depthWrite: false, color, toneMapped: false });
+}
+function mirrorMat(name = 'mirror') {
+  const t = envTex('mirror-env', mirrorCanvas, { repeat: [1, 1], aniso: 4 });
+  const m = new THREE.MeshStandardMaterial({ map: t, color: '#e4f0f5', roughness: 0.06, metalness: 0.55, emissive: '#ffffff', emissiveMap: t, emissiveIntensity: 0.34 });
+  m.name = name; return m;
+}
+// ornate framed wall mirror (world-space; frame merged into the room builder, glass plane on its own material)
+function addMirror(b, o) {
+  const { x, y, z, ry = 0, w = 0.9, h = 1.3, frameMat, innerMat, mat } = o;
+  b.add(bevelBox(w + 0.2, h + 0.2, 0.07, 0.03, 0.025, 3, 2), frameMat, { x, y, z, ry, cast: false });
+  b.add(bevelBox(w + 0.11, h + 0.11, 0.09, 0.02, 0.02, 3, 2), innerMat, { x, y, z, ry, cast: false });
+  b.add(bevelBox(w + 0.03, h + 0.03, 0.05, 0.01, 0.012, 2, 1), frameMat, { x, y, z, ry, cast: false });
+  // crest + corner rosettes
+  b.add(bevelBox(w * 0.46, 0.075, 0.09, 0.03, 0.016, 3, 2), frameMat, { x, y: y + h / 2 + 0.155, z, ry, cast: false });
+  for (const sx of [-1, 1]) b.add(new THREE.SphereGeometry(0.046, 12, 10), frameMat, { x: x + sx * Math.cos(ry) * (w / 2 + 0.02), y: y + h / 2 + 0.09, z: z - sx * Math.sin(ry) * (w / 2 + 0.02), ry, sy: 0.9, cast: false });
+  const sn = Math.sin(ry), cs = Math.cos(ry), off = 0.056;
+  b.add(new THREE.PlaneGeometry(w - 0.04, h - 0.04), mat, { x: x + sn * off, y, z: z + cs * off, ry, cast: false, recv: false });
+}
+function tint(hex, k) {
+  const n = parseInt(hex.slice(1), 16);
+  const f = (v) => Math.max(0, Math.min(255, Math.round(k > 0 ? v + (255 - v) * k : v * (1 + k))));
+  return `#${((1 << 24) + (f(n >> 16) << 16) + (f((n >> 8) & 255) << 8) + f(n & 255)).toString(16).slice(1)}`;
 }
 function blob(b, mat, w, d, x, z, y = 0.018) {
   b.add(new THREE.PlaneGeometry(1, 1), mat, { x, y, z, rx: -Math.PI / 2, sx: w, sy: d, cast: false, recv: false });
@@ -164,21 +186,32 @@ function addRug(b, M, o) {
 
 function addCeilingDetail(b, S, o) {
   const { W, D, H } = S;
-  const { beamMat, goldMat, cols = 4, rows = 2, bulbMat, housingMat, trimMat, spots = true, rosette = true, spotPair = true, zMinOverride } = o;
+  const { beamMat, goldMat, cols = 4, rows = 2, bulbMat, housingMat, trimMat, spots = true, rosette = true, spotPair = true, zMinOverride, border = false } = o;
   const zMax = o.full ? (o.zMax ?? D / 2) : Math.min(o.zMax ?? -1.35, -1.35);
   const zMin = zMinOverride ?? -D / 2;
   if (zMax - zMin < 0.7) return;
   const depth = zMax - zMin, zc = (zMin + zMax) / 2;
   const bd = 0.15, bw = 0.15;
+  const header = o.header !== false;
+  const beam = (geo, x, y, z) => b.add(stripUpFaces(geo), beamMat, { x, y, z, cast: false, recv: false });
   for (let r = 0; r <= rows; r++) {
     const z = zMin + (r / rows) * depth;
-    b.add(stripUpFaces(new THREE.BoxGeometry(W, bd, bw)), beamMat, { y: H - bd / 2 - 0.003, z, cast: false, recv: false });
-    b.add(stripUpFaces(new THREE.BoxGeometry(W - 0.02, 0.02, 0.026)), goldMat, { y: H - bd - 0.008, z, cast: false, recv: false });
+    // the front edge row is a deeper header beam, so the coffered zone ends on a deliberate finished edge
+    const edge = header && r === rows;
+    const hd = edge ? 0.24 : bd, hw = edge ? 0.26 : bw;
+    beam(new THREE.BoxGeometry(W, hd, hw), 0, H - hd / 2 - 0.003, z);
+    b.add(stripUpFaces(new THREE.BoxGeometry(W - 0.02, 0.02, 0.026)), goldMat, { y: H - hd - 0.008, z, cast: false, recv: false });
   }
   for (let c = 0; c <= cols; c++) {
     const x = -W / 2 + (c / cols) * W;
-    b.add(stripUpFaces(new THREE.BoxGeometry(bw, bd, depth)), beamMat, { x, y: H - bd / 2 - 0.003, z: zc, cast: false, recv: false });
+    beam(new THREE.BoxGeometry(bw, bd, depth), x, H - bd / 2 - 0.003, zc);
     b.add(stripUpFaces(new THREE.BoxGeometry(0.026, 0.02, depth)), goldMat, { x, y: H - bd - 0.008, z: zc, cast: false, recv: false });
+  }
+  if (border) {
+    // perimeter beams framing the detailed ceiling tray (back wall + side walls inside the zone)
+    const bh = 0.2, bwt = 0.22;
+    for (const sx of [-1, 1]) beam(new THREE.BoxGeometry(bwt, bh, depth), sx * (W / 2 - bwt / 2), H - bh / 2 - 0.003, zc);
+    beam(new THREE.BoxGeometry(W, bh, bwt), 0, H - bh / 2 - 0.003, zMin + bwt / 2);
   }
   for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
     const cx = -W / 2 + (c + 0.5) * (W / cols), cz = zMin + (r + 0.5) * (depth / rows);
@@ -206,6 +239,8 @@ function buildLounge(opts) {
   const P = {
     gold: M.metal('lng-gold', '#d8ac52', { rough: 0.24, metal: 0.96 }),
     goldDim: M.metal('lng-goldD', '#a8853e', { rough: 0.32, metal: 0.9 }),
+    goldCeil: M.metal('lng-goldC', '#b8954a', { rough: 0.62, metal: 0.38 }),
+    ceilBeam: M.wood('lng-cbeam', '#1b2836', { seed: 5, repeat: [3, 1], rough: 0.82, normal: 0.8 }),
     chrome: M.metal('lng-chrome', '#c9cdd2', { rough: 0.18, metal: 0.95 }),
     dark: M.paint('lng-dark', '#0c1117', { rough: 0.45, metal: 0.35 }),
     black: M.paint('lng-black', '#070a0d', { rough: 0.55 }),
@@ -232,8 +267,8 @@ function buildLounge(opts) {
     book3: M.paint('book3', '#b8964a', { rough: 0.85 }), book4: M.paint('book4', '#e2d8c2', { rough: 0.85 }),
     book5: M.paint('book5', '#274a3c', { rough: 0.85 }),
     matBoard: M.paint('lng-mat', '#e9e1d0', { rough: 0.9 }),
-    leafA: M.paint('leafA', '#24604c', { rough: 0.62, side: THREE.DoubleSide }),
-    leafB: M.paint('leafB', '#33806a', { rough: 0.62, side: THREE.DoubleSide }),
+    leafA: M.paint('leafA', '#24604c', { rough: 0.5, side: THREE.DoubleSide }),
+    leafB: M.paint('leafB', '#33806a', { rough: 0.5, side: THREE.DoubleSide }),
     trunk: M.paint('trunk', '#4a3626', { rough: 0.85 }),
     soil: M.paint('soil', '#2a1d14', { rough: 0.95 }),
     pot: M.paint('lng-pot', '#1b2a38', { rough: 0.35, metal: 0.25 }),
@@ -268,7 +303,7 @@ function buildLounge(opts) {
   for (const lx of [-5.42, -2.42, 2.42, 5.42]) addPilaster(b, S.walls.front, { lx, y0: 1.05, H, mat: P.pil, gold: P.goldDim });
 
   // coffered ceiling (far half only: the hero/top cameras sit above the ceiling plane)
-  addCeilingDetail(b, S, { beamMat: P.rail, goldMat: P.gold, cols: 4, rows: 2, bulbMat: P.glowBulb, housingMat: P.dark, trimMat: P.gold, spotPair: true });
+  addCeilingDetail(b, S, { beamMat: P.ceilBeam, goldMat: P.goldCeil, cols: 4, rows: 2, bulbMat: P.glowBulb, housingMat: P.dark, trimMat: P.goldCeil, spotPair: true, header: true, border: true });
 
   // rug + floor blobs
   addRug(b, M, { kind: 'loungeRug', w: 7.6, d: 5.35, z: 0.04, fringe: '#e8dcc0', binding: '#0c1c27' });
@@ -463,7 +498,7 @@ function buildLounge(opts) {
   const key = keySpot(root, '#eef6ff', 27, [-0.3, 3.28, 0.85], [0, 0.8, -0.1], opts);
   const fill = fillSpot(root, '#dcecff', 7.5, [1.0, 4.6, 3.4], [0, 0.9, 0.0]);
   const frontFill = pLight(root, '#dcecff', 4.4, 13, 0, 3.0, 1.6, 1.5);
-  const rim = pLight(root, '#4f9eff', 2.6, 10, 0, 2.15, -3.0, 1.6);
+  const rim = pLight(root, '#7fb6ff', 2.0, 10, 0.55, 1.9, -2.65, 1.6);
   const lampL = pLight(root, '#ffcf8c', 3.4, 10, -W / 2 + 0.62, 1.86, -1.95, 1.6);
   const barL = pLight(root, '#ffbe6e', 2.0, 8, W / 2 - 1.3, 1.85, -D / 2 + 1.72, 1.7);
   const nicheL = pLight(root, '#ffc27a', 2.0, 7, -3.5, 1.95, -D / 2 + 0.8, 1.7);
@@ -474,7 +509,7 @@ function buildLounge(opts) {
   const lights = [key, fill, frontFill, rim, lampL, barL, nicheL, sideL, credL, seatL, seatR];
   return finish(root, b, lights, key, () => {
     const t = performance.now() * 0.001;
-    rim.intensity = 2.6 + Math.sin(t * 0.8) * 0.24;
+    rim.intensity = 2.0 + Math.sin(t * 0.8) * 0.2;
     frontFill.intensity = 4.4 + Math.sin(t * 1.1) * 0.1;
     nicheL.intensity = 2.0 + Math.sin(t * 2.3) * 0.08;
   });
@@ -513,6 +548,13 @@ function addChandelier(b, M, x, y, z, s, c) {
   void glass;
 }
 
+function addCeilingRose(b, x, z, H, mat, r = 0.42) {
+  // stepped plaster/brass ceiling medallion around a fixture mount (down-facing profile)
+  b.add(lathe([[0.0, 0.0], [r, 0.0], [r * 1.04, -0.014], [r * 0.94, -0.034], [r * 0.66, -0.052], [r * 0.34, -0.06], [0.0, -0.062]], 34), mat, { x, y: H, z, cast: false, recv: false });
+  b.add(new THREE.TorusGeometry(r * 0.96, 0.017, 7, 34), mat, { x, y: H - 0.038, z, rx: Math.PI / 2, cast: false, recv: false });
+  b.add(lathe([[0.0, 0.0], [0.13, 0.0], [0.15, -0.01], [0.12, -0.032], [0.0, -0.036]], 20), mat, { x, y: H - 0.06, z, cast: false, recv: false });
+}
+
 function buildCasino(opts) {
   const root = new THREE.Group(); root.name = 'room-casino';
   const M = new MatStore(); const b = new Builder();
@@ -521,6 +563,8 @@ function buildCasino(opts) {
   const P = {
     gold: M.metal('cas-gold', '#dcae4c', { rough: 0.24, metal: 0.96 }),
     goldGlow: M.metal('cas-goldG', '#f5c368', { rough: 0.28, metal: 0.7, emissive: '#ffb44a', emissiveIntensity: 1.3 }),
+    goldCeil: M.metal('cas-goldC', '#b9923f', { rough: 0.58, metal: 0.42 }),
+    ceilBeam: M.wood('cas-cbeam', '#2b130d', { seed: 43, repeat: [3, 1], rough: 0.78, normal: 1.0 }),
     dark: M.paint('cas-dark', '#120b09', { rough: 0.5, metal: 0.3 }),
     wood: M.wood('cas-wood', '#431f15', { seed: 31, repeat: [1.5, 1.5], rough: 0.42, normal: 1.3 }),
     woodD: M.wood('cas-woodD', '#29120c', { seed: 33, repeat: [1.5, 1.5], rough: 0.48, normal: 1.3 }),
@@ -547,14 +591,14 @@ function buildCasino(opts) {
     book3: M.paint('book3', '#b8964a', { rough: 0.85 }), book4: M.paint('book4', '#e2d8c2', { rough: 0.85 }),
     book5: M.paint('book5', '#274a3c', { rough: 0.85 }),
     matBoard: M.paint('cas-mat', '#2a1a12', { rough: 0.9 }),
-    leafA: M.paint('leafA', '#235a37', { rough: 0.62, side: THREE.DoubleSide }),
-    leafB: M.paint('leafB', '#337a4a', { rough: 0.62, side: THREE.DoubleSide }),
+    leafA: M.paint('leafA', '#235a37', { rough: 0.5, side: THREE.DoubleSide }),
+    leafB: M.paint('leafB', '#337a4a', { rough: 0.5, side: THREE.DoubleSide }),
     trunk: M.paint('trunk', '#4a3626', { rough: 0.85 }),
     soil: M.paint('soil', '#2a1d14', { rough: 0.95 }),
     pot: M.paint('cas-pot', '#b98d3f', { rough: 0.28, metal: 0.82 }),
     rope: M.plain('cas-rope', '#a01f2a', { rough: 0.88, seed: 19 }),
     halo: haloMat('#ffc07a', 0.5),
-    mirror: M.paint('cas-mirror', '#b6d0dc', { rough: 0.06, metal: 0.9, emissive: '#6f93a8', emissiveIntensity: 0.38 }),
+    mirror: mirrorMat('cas-mirror'),
   };
   const lea = M.leather('cas-lea', '#4c161d', { seed: 21, repeat: [2.2, 2.2], rough: 0.48, normal: 2.2 });
   const leaD = M.leather('cas-leaD', '#2b0c11', { seed: 25, repeat: [2.2, 2.2], rough: 0.46, normal: 2.2 });
@@ -582,9 +626,12 @@ function buildCasino(opts) {
   for (const lx of [-5.42, -2.42, 2.42, 5.42]) addPilaster(b, S.walls.front, { lx, y0: 1.07, H, mat: P.pil, gold: P.gold });
 
   // ceiling coffers + chandeliers
-  addCeilingDetail(b, S, { beamMat: P.woodD, goldMat: P.gold, cols: 4, rows: 2, bulbMat: P.glowBulb, housingMat: P.dark, trimMat: P.gold, spotPair: true });
-  addChandelier(b, M, 0, 3.44, -2.75, 1.08, { gold: P.gold, glow: P.glowBulb, crystal: P.crystal, glass: P.glass, candle: P.paperCandle || (P.paperCandle = M.paint('cas-candle', '#f7e3b2', { rough: 0.5, emissive: '#ffe0a0', emissiveIntensity: 1.3 })) });
-  addChandelier(b, M, -3.3, 3.44, -1.15, 0.72, { gold: P.gold, glow: P.glowBulb, crystal: P.crystal, glass: P.glass, candle: P.paperCandle });
+  addCeilingDetail(b, S, { beamMat: P.ceilBeam, goldMat: P.goldCeil, cols: 4, rows: 2, bulbMat: P.glowBulb, housingMat: P.dark, trimMat: P.goldCeil, spotPair: true, header: true, border: true });
+  // ceiling roses under the chandelier mounts (finished junction, no blown-out canopy edge)
+  addCeilingRose(b, 0, -2.75, H, P.goldCeil, 0.46);
+  addCeilingRose(b, -3.3, -1.15, H, P.goldCeil, 0.36);
+  addChandelier(b, M, 0, H - 0.062, -2.75, 1.08, { gold: P.gold, glow: P.glowBulb, crystal: P.crystal, glass: P.glass, candle: P.paperCandle || (P.paperCandle = M.paint('cas-candle', '#f7e3b2', { rough: 0.5, emissive: '#ffe0a0', emissiveIntensity: 1.3 })) });
+  addChandelier(b, M, -3.3, H - 0.062, -1.15, 0.72, { gold: P.gold, glow: P.glowBulb, crystal: P.crystal, glass: P.glass, candle: P.paperCandle });
 
   // rug + floor blobs
   addRug(b, M, { kind: 'casinoRug', w: 7.9, d: 5.9, z: 0.04, fringe: '#e8d2a2', binding: '#2a080c' });
@@ -615,44 +662,35 @@ function buildCasino(opts) {
     blob(b, blobFurn, 1.7, 1.7, cx, cz, 0.019);
   }
 
-  // back wall: sconces, paintings, mirrors, curtains, console
-  for (const sx of [-2.1, 0, 2.1]) addSconce(b, M, { x: sx, y: 2.26, z: -D / 2 + 0.03, ry: 0, goldMat: P.gold, shadeMat: P.glowWarm, haloMat: P.halo, bulbMat: P.glowBulb, crystalMat: P.crystal });
-  for (const sx of [-1, 1]) for (const sz of [-1.7, 0.9]) addSconce(b, M, { x: sx * (W / 2 - 0.03), y: 2.26, z: sz, ry: sx * -Math.PI / 2, goldMat: P.gold, shadeMat: P.glowWarm, haloMat: P.halo, bulbMat: P.glowBulb, crystalMat: P.crystal });
-  addPicture(art, M, { builder: b, kind: 'sunset', w: 1.12, h: 1.42, x: -4.05, y: 2.15, z: -D / 2 + 0.075, ry: 0, frameMat: P.gold, matMat: P.matBoard, glow: 0.16, profile: 'deco' });
-  addPicture(art, M, { builder: b, kind: 'flowers', w: 0.94, h: 1.28, x: 4.06, y: 2.15, z: -D / 2 + 0.075, ry: 0, frameMat: P.gold, matMat: P.matBoard, glow: 0.16, profile: 'deco' });
-  addPicture(art, M, { builder: b, kind: 'poker', w: 1.05, h: 1.35, x: W / 2 - 0.075, y: 2.1, z: -1.7, ry: -Math.PI / 2, frameMat: P.gold, matMat: P.matBoard, glow: 0.18, profile: 'deco' });
-  addPicture(art, M, { builder: b, kind: 'abstract', w: 1.05, h: 1.35, x: -W / 2 + 0.075, y: 2.1, z: 1.0, ry: Math.PI / 2, frameMat: P.gold, matMat: P.matBoard, glow: 0.14, profile: 'deco' });
-  addPicture(art, M, { builder: b, kind: 'deco', w: 0.95, h: 1.25, x: -W / 2 + 0.075, y: 2.12, z: -2.2, ry: Math.PI / 2, frameMat: P.gold, matMat: P.matBoard, glow: 0.14, profile: 'deco' });
-  // gold-framed mirrors
-  for (const [mx, mz, ry] of [[-W / 2 + 0.075, -1.7, Math.PI / 2], [1.0, -D / 2 + 0.075, 0]]) {
-    const g = new THREE.Group(); g.position.set(mx, 2.16, mz); g.rotation.y = ry; art.add(g);
-    const mm = new THREE.Mesh(new THREE.PlaneGeometry(0.7, 1.12), P.mirror);
-    g.add(mm);
-    // layered gold / dark-wood frame (front of the mirror plane)
-    b.add(bevelBox(0.9, 1.34, 0.07, 0.03, 0.025, 3, 2), P.gold, { x: mx, y: 2.16, z: mz, ry, cast: false });
-    b.add(bevelBox(0.82, 1.26, 0.09, 0.02, 0.02, 3, 2), P.woodD, { x: mx, y: 2.16, z: mz, ry, cast: false });
-    b.add(bevelBox(0.94, 0.06, 0.085, 0.02, 0.016, 3, 2), P.goldGlow, { x: mx, y: 2.86, z: mz, ry, cast: false });
-    // the mirror plane sits in front of the frame boxes
-    mm.position.z = 0.09;
-  }
+  // back wall: sconces on the pilasters, art centred in the bays, mirrors, curtains, console
+  for (const sx of [-2.02, 2.02]) addSconce(b, M, { x: sx, y: 2.26, z: -D / 2 + 0.085, ry: 0, goldMat: P.gold, shadeMat: P.glowWarm, haloMat: P.halo, bulbMat: P.glowBulb, crystalMat: P.crystal });
+  for (const sx of [-1, 1]) addSconce(b, M, { x: sx * (W / 2 - 0.085), y: 2.26, z: 0, ry: sx * -Math.PI / 2, goldMat: P.gold, shadeMat: P.glowWarm, haloMat: P.halo, bulbMat: P.glowBulb, crystalMat: P.crystal });
+  addPicture(art, M, { builder: b, kind: 'sunset', w: 1.0, h: 1.28, x: -3.66, y: 2.15, z: -D / 2 + 0.075, ry: 0, frameMat: P.gold, matMat: P.matBoard, glow: 0.16, profile: 'deco' });
+  addPicture(art, M, { builder: b, kind: 'flowers', w: 0.86, h: 1.14, x: 3.66, y: 2.15, z: -D / 2 + 0.075, ry: 0, frameMat: P.gold, matMat: P.matBoard, glow: 0.16, profile: 'deco' });
+  addMirror(b, { x: 0, y: 2.16, z: -D / 2 + 0.075, ry: 0, w: 0.96, h: 1.4, frameMat: P.goldGlow, innerMat: P.woodD, mat: P.mirror });
+  // side-wall art, each centred in an applied panel bay (pilasters at lx = ±2.6 / 0)
+  addPicture(art, M, { builder: b, kind: 'poker', w: 0.8, h: 1.0, x: W / 2 - 0.075, y: 2.2, z: -1.3, ry: -Math.PI / 2, frameMat: P.gold, matMat: P.matBoard, glow: 0.18, profile: 'deco' });
+  addPicture(art, M, { builder: b, kind: 'abstract', w: 0.84, h: 1.04, x: -W / 2 + 0.075, y: 2.2, z: 1.3, ry: Math.PI / 2, frameMat: P.gold, matMat: P.matBoard, glow: 0.14, profile: 'deco' });
+  addPicture(art, M, { builder: b, kind: 'deco', w: 0.82, h: 1.02, x: -W / 2 + 0.075, y: 2.2, z: -3.9, ry: Math.PI / 2, frameMat: P.gold, matMat: P.matBoard, glow: 0.14, profile: 'deco' });
+  addMirror(b, { x: -W / 2 + 0.075, y: 2.2, z: -1.3, ry: Math.PI / 2, w: 0.74, h: 1.04, frameMat: P.goldGlow, innerMat: P.woodD, mat: P.mirror });
   // velvet curtains in the back alcoves (full-height drapes, tie-backs, pelmet)
-  for (const cx of [-4.75, 4.75]) {
+  for (const cx of [-4.92, 4.92]) {
     const mat = P.velvet, matD = P.velvetD;
     for (const side of [-1, 1]) {
-      const cg = curtainGeo(0.62, 2.36, 4, 0.06, 0.35, Math.round(cx * 7 + side));
-      b.add(cg, side < 0 ? mat : matD, { x: cx + side * 0.34, y: 0.86, z: -D / 2 + 0.17, ry: 0, cast: true, recv: true });
+      const cg = curtainGeo(0.52, 2.36, 4, 0.055, 0.35, Math.round(cx * 7 + side));
+      b.add(cg, side < 0 ? mat : matD, { x: cx + side * 0.28, y: 0.86, z: -D / 2 + 0.17, ry: 0, cast: true, recv: true });
     }
     // pelmet + rod + finials + tiebacks
-    b.add(bevelBox(1.66, 0.16, 0.16, 0.03, 0.02, 3, 2), P.woodD, { x: cx, y: 3.28, z: -D / 2 + 0.17 });
-    b.add(new THREE.BoxGeometry(1.6, 0.03, 0.03), P.gold, { x: cx, y: 3.2, z: -D / 2 + 0.24 });
-    b.add(lathe([[0.0, 0], [0.05, 0.02], [0.075, 0.09], [0.02, 0.14]], 12), P.gold, { x: cx - 0.86, y: 3.3, z: -D / 2 + 0.17, rz: Math.PI / 2 });
-    b.add(lathe([[0.0, 0], [0.05, 0.02], [0.075, 0.09], [0.02, 0.14]], 12), P.gold, { x: cx + 0.86, y: 3.3, z: -D / 2 + 0.17, rz: -Math.PI / 2 });
-    b.add(new THREE.TorusGeometry(0.345, 0.022, 8, 20, Math.PI), P.gold, { x: cx, y: 1.58, z: -D / 2 + 0.255, rx: Math.PI / 2 });
-    blob(b, blobFurn, 1.9, 0.8, cx, -D / 2 + 0.4, 0.019);
+    b.add(bevelBox(1.32, 0.16, 0.16, 0.03, 0.02, 3, 2), P.woodD, { x: cx, y: 3.28, z: -D / 2 + 0.17 });
+    b.add(new THREE.BoxGeometry(1.24, 0.03, 0.03), P.gold, { x: cx, y: 3.2, z: -D / 2 + 0.24 });
+    b.add(lathe([[0.0, 0], [0.05, 0.02], [0.075, 0.09], [0.02, 0.14]], 12), P.gold, { x: cx - 0.68, y: 3.3, z: -D / 2 + 0.17, rz: Math.PI / 2 });
+    b.add(lathe([[0.0, 0], [0.05, 0.02], [0.075, 0.09], [0.02, 0.14]], 12), P.gold, { x: cx + 0.68, y: 3.3, z: -D / 2 + 0.17, rz: -Math.PI / 2 });
+    b.add(new THREE.TorusGeometry(0.27, 0.02, 8, 20, Math.PI), P.gold, { x: cx, y: 1.58, z: -D / 2 + 0.235, rx: Math.PI / 2 });
+    blob(b, blobFurn, 1.5, 0.8, cx, -D / 2 + 0.4, 0.019);
   }
   // back-right console with bottles + glasses
   {
-    const cx = 3.55, cz = -D / 2 + 0.34, w = 1.7;
+    const cx = 3.38, cz = -D / 2 + 0.34, w = 1.6;
     b.add(bevelBox(w, 0.6, 0.46, 0.03, 0.02, 3, 2), P.wood, { x: cx, y: 0.5, z: cz });
     b.add(bevelBox(w + 0.08, 0.05, 0.52, 0.02, 0.014, 3, 2), P.marbleW, { x: cx, y: 0.83, z: cz });
     for (const dx of [-0.55, 0, 0.55]) {
@@ -733,19 +771,19 @@ function buildCasino(opts) {
   const hemi = new THREE.HemisphereLight('#ffe1c8', '#3a181c', 0.54); root.add(hemi);
   const key = keySpot(root, '#ffe7c8', 25, [0, 3.24, 0.62], [0, 0.8, -0.1], opts);
   const fill = fillSpot(root, '#ffdcb8', 8.0, [0.8, 4.6, 3.3], [0, 0.9, 0.0]);
-  const chLight = pLight(root, '#ffcf8e', 4.4, 11, 0, 2.5, -2.3, 1.7);
-  const sconceL = pLight(root, '#ffc27c', 2.5, 8, -2.1, 2.52, -D / 2 + 0.85, 1.6);
-  const sconceC = pLight(root, '#ffc27c', 2.1, 8, 0, 2.52, -D / 2 + 0.85, 1.6);
-  const sconceR = pLight(root, '#ffc27c', 2.5, 8, 2.1, 2.52, -D / 2 + 0.85, 1.6);
-  const sideL = pLight(root, '#ffb35e', 2.2, 8.5, -W / 2 + 1.0, 2.4, 0.9, 1.7);
-  const sideR = pLight(root, '#ffb35e', 2.2, 8.5, W / 2 - 1.0, 2.4, 0.9, 1.7);
+  const chLight = pLight(root, '#ffcf8e', 3.8, 10.5, 0, 2.15, -2.55, 1.7);
+  const sconceL = pLight(root, '#ffc27c', 2.3, 8, -2.02, 2.46, -D / 2 + 0.9, 1.6);
+  const sconceC = pLight(root, '#ffc27c', 1.3, 7, 0, 2.5, -D / 2 + 1.0, 1.6);
+  const sconceR = pLight(root, '#ffc27c', 2.3, 8, 2.02, 2.46, -D / 2 + 0.9, 1.6);
+  const sideL = pLight(root, '#ffb35e', 2.2, 8.5, -W / 2 + 1.0, 2.4, 0, 1.7);
+  const sideR = pLight(root, '#ffb35e', 2.2, 8.5, W / 2 - 1.0, 2.4, 0, 1.7);
   const frontFill = pLight(root, '#ffe2c2', 4.2, 13, 0, 3.0, 1.8, 1.5);
   const lights = [key, fill, chLight, sconceL, sconceC, sconceR, sideL, sideR, frontFill];
   let ch2 = -1;
   return finish(root, b, lights, key, () => {
     const t = performance.now() * 0.001;
-    chLight.intensity = 4.4 + Math.sin(t * 5.1) * 0.14;
-    sconceL.intensity = 2.5 + Math.sin(t * 6.3) * 0.12; sconceC.intensity = 2.1 + Math.sin(t * 7.7 + 1) * 0.1; sconceR.intensity = 2.5 + Math.sin(t * 5.9 + 2) * 0.12;
+    chLight.intensity = 3.8 + Math.sin(t * 5.1) * 0.12;
+    sconceL.intensity = 2.3 + Math.sin(t * 6.3) * 0.1; sconceC.intensity = 1.3 + Math.sin(t * 7.7 + 1) * 0.06; sconceR.intensity = 2.3 + Math.sin(t * 5.9 + 2) * 0.1;
     void ch2;
   });
 }
@@ -778,6 +816,9 @@ function buildApartment(opts) {
   const P = {
     gold: M.metal('apt-gold', '#cfa64e', { rough: 0.26, metal: 0.94 }),
     brass: M.metal('apt-brass', '#c9a24a', { rough: 0.3, metal: 0.88 }),
+    brassCeil: M.metal('apt-brassC', '#b08b45', { rough: 0.62, metal: 0.38 }),
+    ceilBeam: M.wood('apt-cbeam', '#5a3a20', { seed: 65, repeat: [2.4, 1], rough: 0.76, normal: 1.2 }),
+    lampGlass: M.paint('apt-lampG', '#fff3dd', { rough: 0.42, emissive: '#ffdaa0', emissiveIntensity: 1.15 }),
     chrome: M.metal('apt-chrome', '#c9cdd2', { rough: 0.18, metal: 0.95 }),
     dark: M.paint('apt-dark', '#1a1512', { rough: 0.5, metal: 0.3 }),
     wood: M.wood('apt-wood', '#6b4527', { seed: 61, repeat: [1.4, 1.4], rough: 0.46, normal: 1.3 }),
@@ -806,8 +847,8 @@ function buildApartment(opts) {
     book3: M.paint('book3', '#c9b26a', { rough: 0.85 }), book4: M.paint('book4', '#e2d8c2', { rough: 0.85 }),
     book5: M.paint('book5', '#274a3c', { rough: 0.85 }),
     matBoard: M.paint('apt-mat', '#efe9dc', { rough: 0.9 }),
-    leafA: M.paint('leafA', '#2c6a40', { rough: 0.65, side: THREE.DoubleSide }),
-    leafB: M.paint('leafB', '#3f8a52', { rough: 0.65, side: THREE.DoubleSide }),
+    leafA: M.paint('leafA', '#2c6a40', { rough: 0.52, side: THREE.DoubleSide }),
+    leafB: M.paint('leafB', '#3f8a52', { rough: 0.52, side: THREE.DoubleSide }),
     trunk: M.paint('trunk', '#4a3626', { rough: 0.85 }),
     soil: M.paint('soil', '#2a1d14', { rough: 0.95 }),
     pot: M.paint('apt-pot', '#b8613d', { rough: 0.78 }),
@@ -844,15 +885,12 @@ function buildApartment(opts) {
   addWallFrame(b, S.walls.back, P.wframe, 1.75, 1.46, H - 0.46, 1.9);
   addWallFrame(b, S.walls.back, P.wframe, 3.85, 1.46, H - 0.46, 1.9);
 
-  // ceiling beams (far side) + heavy timber beam over the table edge
-  addCeilingDetail(b, S, { beamMat: P.wood, goldMat: P.gold, cols: 3, rows: 2, bulbMat: P.glowBulb, housingMat: P.dark, trimMat: P.brass, spots: true, rosette: false, spotPair: false });
-  for (const bz of [-3.8, -2.55, -1.42]) {
-    b.add(stripUpFaces(new THREE.BoxGeometry(W, 0.2, 0.22)), P.wood, { y: H - 0.1, z: bz, cast: false, recv: false });
-    b.add(stripUpFaces(new THREE.BoxGeometry(W, 0.025, 0.03)), P.woodD, { y: H - 0.215, z: bz, cast: false, recv: false });
-  }
-  // flush ceiling lamp (far side)
-  b.add(lathe([[0.0, 0], [0.44, 0], [0.46, 0.03], [0.42, 0.06], [0.2, 0.08], [0.0, 0.075]], 30), P.glowWarm, { x: 0, y: H - 0.09, z: -2.0, cast: false, recv: false });
-  b.add(new THREE.TorusGeometry(0.455, 0.022, 8, 34), P.brass, { x: 0, y: H - 0.03, z: -2.0, rx: Math.PI / 2, cast: false });
+  // timber coffered ceiling (far half; cameras above the ceiling plane look through it) framed as a finished tray
+  addCeilingDetail(b, S, { beamMat: P.ceilBeam, goldMat: P.brassCeil, cols: 3, rows: 2, bulbMat: P.glowBulb, housingMat: P.dark, trimMat: P.brassCeil, spots: true, rosette: false, spotPair: false, header: true, border: true });
+  // flush ceiling lamp on a brass canopy: opal glass dome with a soft (non-blown) glow
+  b.add(lathe([[0.0, 0.0], [0.46, 0.0], [0.47, -0.02], [0.44, -0.042], [0.40, -0.046]], 30), P.brassCeil, { x: 0, y: H, z: -2.0, cast: false, recv: false });
+  b.add(lathe([[0.0, -0.002], [0.40, -0.002], [0.41, -0.024], [0.34, -0.068], [0.24, -0.098], [0.12, -0.112], [0.0, -0.114]], 30), P.lampGlass, { x: 0, y: H - 0.045, z: -2.0, cast: false, recv: false });
+  b.add(new THREE.TorusGeometry(0.438, 0.014, 8, 34), P.brassCeil, { x: 0, y: H - 0.046, z: -2.0, rx: Math.PI / 2, cast: false });
 
   // rug + blobs
   addRug(b, M, { kind: 'apartment', w: 7.2, d: 5.2, z: 0.05, fringe: '#ecdcc0', binding: '#3a2418' });
@@ -1125,25 +1163,44 @@ function garmentGeo(kind) {
   if (garmentGeoCache.has(kind)) return garmentGeoCache.get(kind);
   const s = new THREE.Shape();
   if (kind === 'shirt') {
-    s.moveTo(-0.11, 0.32); s.lineTo(-0.25, 0.26); s.lineTo(-0.34, 0.13); s.lineTo(-0.25, 0.04); s.lineTo(-0.17, 0.15);
-    s.lineTo(-0.17, -0.34); s.lineTo(0.17, -0.34); s.lineTo(0.17, 0.15); s.lineTo(0.25, 0.04); s.lineTo(0.34, 0.13);
-    s.lineTo(0.25, 0.26); s.lineTo(0.11, 0.32); s.quadraticCurveTo(0, 0.22, -0.11, 0.32);
+    s.moveTo(-0.12, 0.33); s.lineTo(-0.27, 0.27); s.lineTo(-0.36, 0.14); s.lineTo(-0.28, 0.04); s.lineTo(-0.19, 0.15);
+    s.lineTo(-0.17, -0.34); s.quadraticCurveTo(0, -0.36, 0.17, -0.34); s.lineTo(0.19, 0.15); s.lineTo(0.28, 0.04);
+    s.lineTo(0.36, 0.14); s.lineTo(0.27, 0.27); s.lineTo(0.12, 0.33); s.quadraticCurveTo(0, 0.23, -0.12, 0.33);
   } else if (kind === 'dress') {
-    s.moveTo(-0.12, 0.32); s.lineTo(-0.22, 0.26); s.lineTo(-0.27, 0.14); s.lineTo(-0.17, 0.1); s.lineTo(-0.17, 0.02);
-    s.lineTo(-0.27, -0.5); s.lineTo(0.27, -0.5); s.lineTo(0.17, 0.02); s.lineTo(0.17, 0.1); s.lineTo(0.27, 0.14);
-    s.lineTo(0.22, 0.26); s.lineTo(0.12, 0.32); s.quadraticCurveTo(0, 0.23, -0.12, 0.32);
+    s.moveTo(-0.12, 0.33); s.lineTo(-0.24, 0.27); s.lineTo(-0.29, 0.14); s.lineTo(-0.19, 0.09); s.lineTo(-0.16, 0.02);
+    s.lineTo(-0.13, -0.1); s.quadraticCurveTo(-0.3, -0.3, -0.3, -0.52); s.quadraticCurveTo(0, -0.55, 0.3, -0.52);
+    s.quadraticCurveTo(0.3, -0.3, 0.13, -0.1); s.lineTo(0.16, 0.02); s.lineTo(0.19, 0.09); s.lineTo(0.29, 0.14);
+    s.lineTo(0.24, 0.27); s.lineTo(0.12, 0.33); s.quadraticCurveTo(0, 0.24, -0.12, 0.33);
   } else if (kind === 'jacket') {
-    s.moveTo(-0.13, 0.34); s.lineTo(-0.28, 0.28); s.lineTo(-0.37, 0.08); s.lineTo(-0.27, 0.0); s.lineTo(-0.2, 0.16);
-    s.lineTo(-0.2, -0.44); s.lineTo(0.2, -0.44); s.lineTo(0.2, 0.16); s.lineTo(0.27, 0.0); s.lineTo(0.37, 0.08);
-    s.lineTo(0.28, 0.28); s.lineTo(0.13, 0.34); s.lineTo(0.03, 0.22); s.lineTo(0, 0.1); s.lineTo(-0.03, 0.22); s.closePath();
+    s.moveTo(-0.14, 0.34); s.lineTo(-0.29, 0.28); s.lineTo(-0.38, 0.08); s.lineTo(-0.28, 0.0); s.lineTo(-0.21, 0.16);
+    s.lineTo(-0.2, -0.44); s.quadraticCurveTo(0, -0.46, 0.2, -0.44); s.lineTo(0.21, 0.16); s.lineTo(0.28, 0.0);
+    s.lineTo(0.38, 0.08); s.lineTo(0.29, 0.28); s.lineTo(0.14, 0.34); s.lineTo(0.04, 0.22); s.lineTo(0, 0.1); s.lineTo(-0.04, 0.22); s.closePath();
   } else {
-    s.moveTo(-0.17, 0.22); s.lineTo(-0.19, -0.52); s.lineTo(-0.035, -0.52); s.lineTo(0, -0.08); s.lineTo(0.035, -0.52);
-    s.lineTo(0.19, -0.52); s.lineTo(0.17, 0.22); s.closePath();
+    s.moveTo(-0.17, 0.22); s.lineTo(-0.18, -0.52); s.lineTo(-0.035, -0.52); s.lineTo(0, -0.08); s.lineTo(0.035, -0.52);
+    s.lineTo(0.18, -0.52); s.lineTo(0.17, 0.22); s.closePath();
   }
-  const g = new THREE.ExtrudeGeometry(s, { depth: 0.045, bevelEnabled: true, bevelThickness: 0.014, bevelSize: 0.014, bevelSegments: 3, curveSegments: 10 });
-  g.translate(0, 0, -0.0225);
+  const g = new THREE.ExtrudeGeometry(s, { depth: 0.04, bevelEnabled: true, bevelThickness: 0.013, bevelSize: 0.013, bevelSegments: 3, curveSegments: 12 });
+  g.translate(0, 0, -0.02);
+  // give the flat cut-out real volume: wrap sleeves/chest forward and add soft drape folds toward the hem
+  const pos = g.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+    const bend = 0.07 * Math.pow(Math.abs(x) / 0.36, 2.1);
+    const drape = 0.016 * Math.sin((0.32 - y) * 5.0 + (x > 0 ? 0.6 : -0.6)) * Math.max(0, 0.3 - y) * 3;
+    pos.setZ(i, z + bend + drape);
+  }
+  pos.needsUpdate = true; g.computeVertexNormals();
   garmentGeoCache.set(kind, g);
   return g;
+}
+// closed round hat box (body + overhanging lid + ribbon band + lid pull) — used on the top shelves
+function addHatBox(b, M, o) {
+  const { x, y, z, r, h, col, band } = o;
+  const mat = M.plain('w-box-' + col, col, { rough: 0.86, seed: 70 + Math.round(r * 100), repeat: [1.4, 1.4] });
+  b.add(lathe([[0.0, 0.0], [r * 0.96, 0.0], [r, 0.02], [r, h * 0.78], [r * 1.04, h * 0.8], [r * 1.04, h * 0.97], [r * 0.92, h], [0.0, h]], 26), mat, { x, y, z });
+  b.add(new THREE.CylinderGeometry(r * 1.05, r * 1.05, 0.026, 26, 1, false), M.plain('w-boxband-' + band, band, { rough: 0.68, metal: 0.14 }), { x, y: y + h * 0.82, z, cast: false });
+  b.add(new THREE.SphereGeometry(r * 0.085, 10, 8), M.plain('w-boxband-' + band, band, { rough: 0.68, metal: 0.14 }), { x, y: y + h + r * 0.02, z, sy: 0.6, cast: false });
+  b.add(new THREE.TorusGeometry(r * 0.5, 0.008, 5, 20), M.plain('w-boxband-' + band, band, { rough: 0.68, metal: 0.14 }), { x, y: y + h + 0.003, z, rx: Math.PI / 2, cast: false });
 }
 
 function buildWardrobe(opts) {
@@ -1168,11 +1225,11 @@ function buildWardrobe(opts) {
     glowBulb: M.paint('w-bulb', '#fff6e4', { rough: 0.3, emissive: '#ffe0ac', emissiveIntensity: 3.2 }),
     glowWarm: M.paint('w-glow', '#fff1d6', { rough: 0.6, emissive: '#ffd090', emissiveIntensity: 2.6 }),
     shade: M.paint('w-shade', '#fbf0dc', { rough: 0.75, emissive: '#ffcf8e', emissiveIntensity: 1.2, side: THREE.DoubleSide }),
-    mirror: M.paint('w-mirror', '#cfe2ea', { rough: 0.05, metal: 0.9, emissive: '#a6c8d8', emissiveIntensity: 0.34 }),
+    mirror: mirrorMat('w-mirror'),
     glassCase: M.paint('w-glass', '#bfe2ea', { rough: 0.06, metal: 0.1, transparent: true, opacity: 0.16, depthWrite: false }),
     matBoard: M.paint('w-mat', '#f3ead8', { rough: 0.9 }),
-    leafA: M.paint('leafA', '#2e7050', { rough: 0.62, side: THREE.DoubleSide }),
-    leafB: M.paint('leafB', '#43906a', { rough: 0.62, side: THREE.DoubleSide }),
+    leafA: M.paint('leafA', '#2e7050', { rough: 0.52, side: THREE.DoubleSide }),
+    leafB: M.paint('leafB', '#43906a', { rough: 0.52, side: THREE.DoubleSide }),
     trunk: M.paint('trunk', '#5a4630', { rough: 0.85 }),
     soil: M.paint('soil', '#3a2a1c', { rough: 0.95 }),
     pot: M.paint('w-pot', '#e8dcc4', { rough: 0.5 }),
@@ -1180,7 +1237,7 @@ function buildWardrobe(opts) {
   };
   const S = buildShell(root, b, M, {
     W, D, H,
-    floorFn: () => woodFloorTexture('#e6c895', '#c9a066', 10, 9), floorKey: 'wfloor', floorRepeat: [4.2, 3.2], floorRough: 0.45, floorFloor: 0, floorNormal: 2.0, floorNScale: 0.6,
+    floorFn: () => woodFloorTexture('#e6c895', '#c9a066', 10, 9), floorKey: 'wfloor', floorRepeat: [4.2, 3.2], floorRough: 0.45, floorNormal: 2.0, floorNScale: 0.6,
     wallMat: P.wall, ceilMat: P.ceil,
   });
   const blobFurn = blobMat(0.45);
@@ -1214,16 +1271,35 @@ function buildWardrobe(opts) {
     b.add(bevelBox(unitW + 0.2, 0.1, 0.62, 0.02, 0.016, 3, 2), P.oak, { x: 0, y: 2.03, z: zBack + 0.3 });
     b.add(bevelBox(unitW + 0.2, 0.5, 0.62, 0.03, 0.02, 3, 2), P.oak, { x: 0, y: 0.27, z: zBack + 0.3 });
     for (let i = 0; i <= 6; i++) b.add(bevelBox(0.1, 2.5, 0.64, 0.02, 0.014, 2, 2), P.oakD, { x: unitX0 + (i / 6) * unitW, y: 1.5, z: zBack + 0.3 });
+    // colourway palettes for the folded stacks and hat boxes on the top shelves
+    const foldPalettes = [['#c9483a', '#b03a2c', '#e0705c'], ['#2f6fb8', '#245596', '#5a97d8'], ['#2f9e6b', '#237c52', '#62bd8c'], ['#e0b23c', '#c19428', '#f2cf78'], ['#9a5fc4', '#7a46a0', '#b98fd8']];
+    const boxCols = [['#efe6d2', '#2f6b6a'], ['#2f6b6a', '#e8dcc4'], ['#c96a7a', '#f3ead8'], ['#e0d6c2', '#8a5a36']];
     for (let i = 0; i < 6; i++) {
       const cx = unitX0 + (i + 0.5) / 6 * unitW;
       b.add(bevelBox(0.06, 0.42, 0.02, 0.015, 0.008, 2, 1), P.oakD, { x: cx, y: 0.27, z: zBack + 0.62, cast: false });
       b.add(new THREE.CylinderGeometry(0.014, 0.014, 0.2, 10), P.chrome, { x: cx, y: 0.32, z: zBack + 0.645, rz: Math.PI / 2 });
       if (i % 2 === 0) {
-        for (let k = 0; k < 3; k++) b.add(bevelBox(0.34, 0.075, 0.4, 0.025, 0.02, 3, 2), M.plain('w-fold' + ((i + k) % 4), ['#c9483a', '#e0b23c', '#35a3b5', '#e27fa3'][(i + k) % 4], { rough: 0.9, seed: 31 + (i + k) % 4, repeat: [1.5, 1.5] }), { x: cx, y: 2.14 + k * 0.08, z: zBack + 0.3, ry: (k % 2 ? 0.08 : -0.05) });
+        // folded knit stacks: four soft layers in one colourway + a fold-over collar strip on top
+        const pal = foldPalettes[(i / 2 + 1) % foldPalettes.length];
+        const baseY = 2.08;
+        for (let k = 0; k < 4; k++) {
+          const w = 0.35 - (k === 3 ? 0.045 : 0) + (k % 2 ? 0.01 : 0);
+          b.add(bevelBox(w, 0.058, 0.4 - (k === 3 ? 0.035 : 0), 0.02, 0.02, 3, 2), M.plain('w-fold' + pal[k], pal[k], { rough: 0.92, seed: 31 + k, repeat: [1.5, 1.5] }), { x: cx + (k % 2 ? 0.008 : -0.006), y: baseY + 0.029 + k * 0.06, z: zBack + 0.3, ry: k % 2 ? 0.04 : -0.03 });
+        }
+        b.add(bevelBox(0.21, 0.022, 0.17, 0.02, 0.01, 3, 1), M.plain('w-foldTop' + pal[2], pal[2], { rough: 0.92 }), { x: cx + 0.02, y: baseY + 0.24, z: zBack + 0.34, ry: 0.05 });
       } else {
-        for (let k = 0; k < 3; k++) b.add(lathe([[0.0, 0.02], [0.095, 0.02], [0.1, 0.03], [0.1, 0.3], [0.095, 0.302], [0.095, 0.02]], 16), M.plain('w-roll' + ((i + k) % 3), ['#e9e9e6', '#2f6fd6', '#7a49b8'][(i + k) % 3], { rough: 0.9, seed: 35 + (i + k) % 3, repeat: [1.5, 1.5] }), { x: cx - 0.32 + k * 0.32, y: 2.14, z: zBack + 0.32, rx: Math.PI / 2, rz: 0 });
+        // hat boxes: closed round boxes with lids + ribbon bands, stacked with a folded stack beside them
+        const hb = boxCols[((i - 1) / 2) % boxCols.length];
+        addHatBox(b, M, { x: cx - 0.22, y: 2.08, z: zBack + 0.31, r: 0.145, h: 0.19, col: hb[0], band: hb[1] });
+        addHatBox(b, M, { x: cx - 0.22, y: 2.27, z: zBack + 0.31, r: 0.105, h: 0.14, col: hb[1], band: hb[0] });
+        addHatBox(b, M, { x: cx + 0.23, y: 2.08, z: zBack + 0.32, r: 0.12, h: 0.16, col: tint(hb[0], -0.12), band: hb[1] });
+        const pal = foldPalettes[((i - 1) / 2 + 2) % foldPalettes.length];
+        for (let k = 0; k < 2; k++) {
+          b.add(bevelBox(0.25 - k * 0.03, 0.055, 0.3, 0.02, 0.018, 3, 2), M.plain('w-fold' + pal[k], pal[k], { rough: 0.92, seed: 31 + k, repeat: [1.5, 1.5] }), { x: cx + 0.23, y: 2.24 + 0.028 + k * 0.058, z: zBack + 0.32, ry: k ? 0.06 : -0.05 });
+        }
       }
     }
+    // colourway palettes for the folded stacks and hat boxes on the top shelves
     const cols = ['#e0b23c', '#2f6fd6', '#e9e9e6', '#e27fa3', '#2f9e6b', '#c93c3c', '#35a3b5', '#7a49b8', '#e58a3a', '#24272c', '#ded8c6', '#8a5a36', '#f0637a', '#4aa3e0', '#f2d06b'];
     const kinds = ['shirt', 'shirt', 'dress', 'shirt', 'jacket', 'shirt', 'trousers', 'shirt', 'dress', 'jacket', 'shirt', 'trousers', 'shirt', 'dress', 'shirt'];
     let gi = 0;
@@ -1238,10 +1314,23 @@ function buildWardrobe(opts) {
           const kind = kinds[gi % kinds.length]; const col = cols[gi % cols.length]; gi++;
           const gm = garmentGeo(kind);
           const sc = 0.86 + ((gi * 37) % 10) * 0.02;
-          b.add(gm, M.plain('w-g' + (gi % cols.length), col, { rough: 0.9, seed: 40 + (gi % cols.length), repeat: [1.2, 1.2] }), { x: gx, y: 1.9 - 0.12 - 0.34 * sc, z: zBack + 0.32 + ((k % 2) ? 0.03 : -0.02), ry: ((gi * 53) % 10 - 5) * 0.035, sx: sc, sy: sc, sz: 1 });
-          // wooden hanger bar + brass hook
-          b.add(lathe([[0.0, 0], [0.016, 0.0], [0.02, 0.018], [0.014, 0.03]], 8), P.brass, { x: gx, y: 1.9, z: zBack + 0.32 });
-          b.add(bevelBox(0.02, 0.03, 0.34, 0.01, 0.008, 2, 1), P.oakL, { x: gx, y: 1.86, z: zBack + 0.32, ry: 0.0, rz: (k % 2 ? 0.04 : -0.04) });
+          const gz = zBack + 0.32 + ((k % 2) ? 0.035 : -0.02);
+          const gy = 1.9 - 0.095 - 0.34 * sc;
+          b.add(gm, M.plain('w-g' + (gi % cols.length), col, { rough: 0.9, seed: 40 + (gi % cols.length), repeat: [1.2, 1.2] }), { x: gx, y: gy, z: gz, ry: ((gi * 53) % 10 - 5) * 0.03, sx: sc, sy: sc, sz: 1 });
+          // wooden hanger: sloping shoulder arms + brass stem + hook curled over the rail
+          const hy = gy + 0.32 * sc + 0.012, arm = 0.21 * sc;
+          for (const sx of [-1, 1]) b.add(bevelBox(arm, 0.026, 0.03, 0.01, 0.008, 2, 1), P.oakL, { x: gx + sx * arm * 0.45, y: hy - 0.03, z: gz, rz: sx * 0.3, cast: false });
+          b.add(new THREE.CylinderGeometry(0.006, 0.006, 0.07, 6), P.brass, { x: gx, y: hy + 0.04, z: gz, cast: false });
+          b.add(new THREE.TorusGeometry(0.03, 0.005, 6, 14, Math.PI * 1.35), P.brass, { x: gx, y: 1.9, z: gz, ry: Math.PI / 2, rx: 0.25, cast: false });
+          // collar, front placket and buttons so each piece reads as a real garment
+          if (kind !== 'trousers') {
+            const cm = M.plain('w-col' + (gi % cols.length), tint(col, -0.2), { rough: 0.9 });
+            for (const sx of [-1, 1]) b.add(bevelBox(0.078 * sc, 0.05 * sc, 0.02, 0.015, 0.007, 2, 1), cm, { x: gx + sx * 0.062 * sc, y: gy + 0.292 * sc, z: gz + 0.036, rz: sx * -0.42, cast: false });
+            const plkLen = (kind === 'dress' ? 0.28 : kind === 'jacket' ? 0.52 : 0.46) * sc;
+            b.add(bevelBox(0.028 * sc, plkLen, 0.012, 0.008, 0.004, 1, 1), M.plain('w-plk' + (gi % cols.length), tint(col, 0.12), { rough: 0.88 }), { x: gx, y: gy + 0.23 * sc - plkLen / 2, z: gz + 0.034, cast: false });
+            const nb = kind === 'jacket' ? 3 : 4;
+            for (let bi = 0; bi < nb; bi++) b.add(new THREE.SphereGeometry(0.0085 * sc, 8, 6), P.brass, { x: gx, y: gy + (0.2 - bi * 0.11) * sc, z: gz + 0.043, sy: 0.6, cast: false });
+          }
         }
       } else {
         b.add(bevelBox(bx1 - bx0 + 0.1, 0.06, 0.44, 0.02, 0.014, 2, 2), P.oak, { x: (bx0 + bx1) / 2, y: 1.42, z: zBack + 0.28 });
@@ -1251,7 +1340,7 @@ function buildWardrobe(opts) {
           const hx = bx0 + 0.24 + k * 0.36; const hcol = hatCols[(bay + k) % hatCols.length];
           const hm = M.plain('w-hat' + ((bay + k) % 6), hcol, { rough: 0.85, seed: 45 + (bay + k) % 6, repeat: [1.5, 1.5] });
           b.add(lathe([[0.0, 0.02], [0.15, 0.02], [0.17, 0.0], [0.17, 0.028], [0.11, 0.04], [0.1, 0.15], [0.08, 0.2], [0.0, 0.215]], 22), hm, { x: hx, y: 1.46, z: zBack + 0.3 });
-          b.add(new THREE.CylinderGeometry(0.104, 0.108, 0.04, 20, 1, true), M.paint('w-hatband', '#2b2b2b', { rough: 0.8 }), { x: hx, y: 1.54, z: zBack + 0.3 });
+          b.add(new THREE.CylinderGeometry(0.104, 0.108, 0.04, 20, 1, false), M.paint('w-hatband', '#2b2b2b', { rough: 0.8 }), { x: hx, y: 1.54, z: zBack + 0.3 });
         }
         for (let k = 0; k < 3; k++) {
           const sx = bx0 + 0.22 + k * 0.36; const scol = ['#f0f0ee', '#6b4226', '#b23a3a', '#2d5fa8'][(bay + k) % 4];
@@ -1282,7 +1371,7 @@ function buildWardrobe(opts) {
     for (let k = 0; k < 4; k++) {
       const hx = -0.95 + k * 0.63;
       L(lathe([[0.0, 0.02], [0.2, 0.02], [0.21, 0.0], [0.21, 0.03], [0.125, 0.045], [0.115, 0.15], [0.09, 0.21], [0.0, 0.225]], 22), M.plain('w-hat2' + k, hatCols2[k], { rough: 0.85, seed: 55 + k, repeat: [1.5, 1.5] }), hx, 2.51, 0.04);
-      L(new THREE.CylinderGeometry(0.118, 0.12, 0.045, 20, 1, true), P.dark, hx, 2.6, 0.04);
+      L(new THREE.CylinderGeometry(0.118, 0.12, 0.045, 20, 1, false), P.dark, hx, 2.6, 0.04);
     }
     blob(b, blobFurn, 2.9, 1.0, -W / 2 + 0.78, -0.4, 0.019);
     void left;
@@ -1293,18 +1382,17 @@ function buildWardrobe(opts) {
     const R = (geo, mat, lx, ly, lz, extra = {}) => b.add(geo, mat, { x: W / 2 - 0.35 - lz, y: ly, z: -0.6 + lx, ry: -Math.PI / 2 + (extra.ry || 0), rx: extra.rx || 0, rz: extra.rz || 0, sx: extra.sx ?? 1, sy: extra.sy ?? 1, sz: extra.sz ?? 1, cast: extra.cast });
     R(bevelBox(2.4, 2.5, 0.55, 0.03, 0.02, 3, 2), P.oak, 0, 1.25, 0.0);
     R(bevelBox(2.5, 0.1, 0.62, 0.03, 0.02, 3, 2), P.oakD, 0, 2.55, 0.02);
-    // ornate framed mirror
-    R(bevelBox(1.2, 1.66, 0.05, 0.04, 0.03, 4, 2), P.brass, -0.55, 1.56, 0.3, { cast: false });
-    R(bevelBox(1.08, 1.54, 0.06, 0.02, 0.02, 3, 2), P.oakD, -0.55, 1.56, 0.305, { cast: false });
-    b.add(new THREE.PlaneGeometry(0.94, 1.4), P.mirror, { x: W / 2 - 0.35 - 0.345, y: 1.56, z: -0.6 - 0.55, ry: -Math.PI / 2, cast: false });
-    for (const [ox, oy] of [[-1.15, 2.39], [0.05, 2.39], [-1.15, 0.73], [0.05, 0.73]]) R(new THREE.SphereGeometry(0.06, 12, 10), P.brass, -0.55 + (ox + 0.55) * 0.92, oy, 0.33, { sy: 0.6, cast: false });
-    // shelves with folded clothes
+    // ornate framed mirror (canvas glass with soft sheen)
+    addMirror(b, { x: W / 2 - 0.65, y: 1.56, z: -1.15, ry: -Math.PI / 2, w: 1.0, h: 1.46, frameMat: P.brass, innerMat: P.oakD, mat: P.mirror });
+    // shelves with folded clothes (layered stacks with a lighter fold on top)
     const cols = ['#e0b23c', '#2f6fd6', '#e9e9e6', '#e27fa3', '#2f9e6b', '#c93c3c', '#35a3b5', '#7a49b8'];
     for (let r = 0; r < 4; r++) {
       R(bevelBox(1.16, 0.055, 0.5, 0.02, 0.014, 2, 2), P.oak, 0.56, 0.72 + r * 0.5, 0.03);
       for (let k = 0; k < 3; k++) {
         const col = cols[(r * 3 + k * 2 + 3) % cols.length];
-        R(bevelBox(0.3, 0.085, 0.38, 0.03, 0.022, 3, 2), M.plain('w-fold2' + ((r * 3 + k) % 8), col, { rough: 0.9, seed: 60 + (r * 3 + k) % 8, repeat: [1.3, 1.3] }), 0.21 + k * 0.36, 0.79 + r * 0.5, 0.06, { ry: ((k + r) % 2 ? 0.07 : -0.06) });
+        const fy = 0.79 + r * 0.5, fx = 0.21 + k * 0.36, fry = (k + r) % 2 ? 0.07 : -0.06;
+        R(bevelBox(0.3, 0.085, 0.38, 0.03, 0.022, 3, 2), M.plain('w-fold2' + ((r * 3 + k) % 8), col, { rough: 0.9, seed: 60 + (r * 3 + k) % 8, repeat: [1.3, 1.3] }), fx, fy, 0.06, { ry: fry });
+        R(bevelBox(0.25, 0.03, 0.32, 0.022, 0.012, 2, 1), M.plain('w-fold2t' + ((r * 3 + k) % 8), tint(col, 0.2), { rough: 0.9 }), fx + 0.008, fy + 0.057, 0.065, { ry: fry + 0.03 });
       }
     }
     blob(b, blobFurn, 2.8, 1.0, W / 2 - 0.78, -0.6, 0.019);
@@ -1340,8 +1428,19 @@ function buildWardrobe(opts) {
   blob(b, blobFurn, 1.1, 1.1, 3.5, 2.3, 0.019);
   addPicture(art, M, { builder: b, kind: 'poker', w: 0.7, h: 0.9, x: -2.9, y: 1.85, z: D / 2 - 0.12, ry: Math.PI, frameMat: P.oakD, matMat: P.matBoard, glow: 0.14 });
   addPicture(art, M, { builder: b, kind: 'city', w: 0.7, h: 0.9, x: 3.0, y: 1.85, z: D / 2 - 0.12, ry: Math.PI, frameMat: P.oakD, matMat: P.matBoard, glow: 0.14 });
-  // soft daylight window on the back-right wall (decor plane)
-  b.add(new THREE.PlaneGeometry(1.0, 1.4), M.paint('w-daylight', '#fff1d8', { rough: 0.4, emissive: '#ffedc9', emissiveIntensity: 1.1 }), { x: W / 2 - 0.075, y: 1.9, z: 1.55, ry: -Math.PI / 2, cast: false, recv: false });
+  // daylight window on the right wall: framed casement with muntins, sill and a soft day-sky glass texture
+  {
+    const wx = W / 2, wy = 1.92, wz = 1.55, ww = 0.95, wh = 1.35;
+    const dtex = makeTex(windowCanvas('day', 256, 320));
+    const wmat = new THREE.MeshStandardMaterial({ map: dtex, roughness: 0.7, emissive: '#ffe9c4', emissiveMap: dtex, emissiveIntensity: 0.85 });
+    wmat.name = 'w-daylight';
+    b.add(new THREE.PlaneGeometry(ww, wh), wmat, { x: wx - 0.07, y: wy, z: wz, ry: -Math.PI / 2, cast: false, recv: false });
+    b.add(bevelBox(ww + 0.24, 0.1, 0.14, 0.02, 0.016, 3, 2), P.oak, { x: wx - 0.05, y: wy + wh / 2 + 0.07, z: wz, ry: -Math.PI / 2, cast: false });
+    b.add(bevelBox(ww + 0.3, 0.09, 0.2, 0.02, 0.014, 3, 2), P.oakL, { x: wx - 0.06, y: wy - wh / 2 - 0.05, z: wz, ry: -Math.PI / 2, cast: false });
+    for (const sz of [-1, 1]) b.add(bevelBox(0.1, wh + 0.2, 0.14, 0.02, 0.014, 3, 2), P.oak, { x: wx - 0.05, y: wy, z: wz + sz * (ww / 2 + 0.05), ry: -Math.PI / 2, cast: false });
+    b.add(bevelBox(0.04, wh, 0.035, 0.01, 0.008, 2, 1), P.oak, { x: wx - 0.085, y: wy, z: wz, ry: -Math.PI / 2, cast: false });
+    b.add(bevelBox(ww, 0.04, 0.035, 0.01, 0.008, 2, 1), P.oak, { x: wx - 0.085, y: wy + 0.16, z: wz, ry: -Math.PI / 2, cast: false });
+  }
   // pendants over the central display
   addPendant(b, M, { x: 0.2, z: 0.2, topY: H, drop: 0.55, style: 'shade', metalMat: P.brass, shadeMat: P.shade, glowBulbMat: P.glowBulb });
   addPendant(b, M, { x: -1.4, z: -0.9, topY: H, drop: 0.62, style: 'globe', metalMat: P.brass, shadeMat: P.glowWarm, glowBulbMat: P.glowBulb });
