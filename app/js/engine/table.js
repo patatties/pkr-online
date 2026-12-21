@@ -106,14 +106,18 @@ export class PokerTable {
    * @param {number} [opts.ante=0]
    * @param {() => number} [opts.rng]   seeded rng in [0,1) (default Math.random)
    * @param {number} [opts.maxSeats]    padded seats array length (6 or 10)
+   * @param {number} [opts.chipStep=0.01] smallest chip unit for odd-chip splits: 0.01 for cash cents,
+   *                                   1 for tournament chips (no fractional chips: 125 / 3 -> 42, 42, 41)
    */
-  constructor({ variant = 'NLHE', seats = [], blinds = { sb: 0.5, bb: 1 }, ante = 0, rng, maxSeats } = {}) {
+  constructor({ variant = 'NLHE', seats = [], blinds = { sb: 0.5, bb: 1 }, ante = 0, rng, maxSeats, chipStep } = {}) {
     const v = VARIANTS[variant];
     if (!v) throw new Error(`Unknown variant: ${variant}`);
     this.variant = variant;
     this.v = v;
     this.maxSeats = Math.max(2, maxSeats || seats.length || 2, seats.length);
     this.rng = rng || Math.random;
+    const cs = Number(chipStep);
+    this.chipStep = (Number.isFinite(cs) && cs > 0) ? cs : 0.01;
 
     const sb = Number(blinds.sb);
     const bb = Number(blinds.bb);
@@ -761,6 +765,8 @@ export class PokerTable {
         if (!Number.isFinite(raiseTo)) throw new Error('Invalid raise amount');
       }
       raiseTo = r2(raiseTo);
+      // F3: whole-chip games only accept whole chips (a fractional bot raise must not leak cents into stacks)
+      if (this.chipStep >= 1) raiseTo = Math.round(raiseTo);
       if (this.v.betting === 'limit') {
         const step = this.raiseUnit;
         const diff = (raiseTo - this.currentBet) / step;
@@ -809,21 +815,26 @@ export class PokerTable {
 
   // ---------------------------------------------------------------- showdown / payouts
 
-  /** Odd chips: cents split evenly, remainder one cent each to winners ordered left of button. */
+  /**
+   * Odd chips: the pot is split in the smallest chip unit (cash: cents, tournament: whole chips), the
+   * remainder goes one unit each to the winners ordered left of the button. The sum is ALWAYS the pot
+   * (no rounding up twice: 125 / 3 -> 42, 42, 41; $0.25 / 2 -> $0.13, $0.12).
+   */
   _distribute(amount, winnersOrdered) {
     const out = new Map();
-    const cents = Math.round(amount * 100);
+    const step = this.chipStep > 0 ? this.chipStep : 0.01;
+    const units = Math.round(amount / step);
     const n = winnersOrdered.length;
-    if (n === 0 || cents <= 0) return out;
-    const base = Math.floor(cents / n);
-    let rem = cents - base * n;
+    if (n === 0 || units <= 0) return out;
+    const base = Math.floor(units / n);
+    let rem = units - base * n;
     for (const seat of winnersOrdered) {
       let c = base;
       if (rem > 0) {
         c += 1;
         rem -= 1;
       }
-      out.set(seat, r2(c / 100));
+      out.set(seat, r2(c * step));
     }
     return out;
   }
@@ -897,9 +908,10 @@ export class PokerTable {
       const hiRes = { winners: hiWinners.slice(), name: hiInfo.name, cards: hiInfo.cards.slice() };
 
       if (loWinners.length > 0) {
-        // hi/lo split: lo gets floor(half), hi gets the odd cent
-        const cents = Math.round(p.amount * 100);
-        const loAmt = Math.floor(cents / 2) / 100;
+        // hi/lo split: lo gets floor(half) in chip units, hi gets the odd unit
+        const step = this.chipStep > 0 ? this.chipStep : 0.01;
+        const units = Math.round(p.amount / step);
+        const loAmt = r2(Math.floor(units / 2) * step);
         const hiAmt = r2(p.amount - loAmt);
         const hiDist = this._distribute(hiAmt, hiWinners);
         const loDist = this._distribute(loAmt, loWinners);
@@ -907,16 +919,25 @@ export class PokerTable {
         for (const [seat, amt] of loDist) addWin(seat, amt);
         const loInfo = evalMap.get(loWinners[0]).lo;
         const loRes = { winners: loWinners.slice(), name: loInfo.name, cards: loInfo.cards.slice() };
+        hiRes.amounts = hiWinners.map((i) => hiDist.get(i) || 0);
+        loRes.amounts = loWinners.map((i) => loDist.get(i) || 0);
+        const pay = new Map();
+        for (const [seat, amt] of [...hiDist.entries(), ...loDist.entries()]) pay.set(seat, r2((pay.get(seat) || 0) + amt));
         potResults.push({
           amount: p.amount,
           winners: [...new Set([...hiWinners, ...loWinners])],
           hi: hiRes,
           lo: loRes,
+          payouts: [...pay.entries()].map(([seat, amount]) => ({ seat, amount })),
         });
       } else {
         const dist = this._distribute(p.amount, hiWinners);
         for (const [seat, amt] of dist) addWin(seat, amt);
-        potResults.push({ amount: p.amount, winners: hiWinners.slice(), hi: hiRes, lo: null });
+        hiRes.amounts = hiWinners.map((i) => dist.get(i) || 0);
+        potResults.push({
+          amount: p.amount, winners: hiWinners.slice(), hi: hiRes, lo: null,
+          payouts: hiWinners.map((i) => ({ seat: i, amount: dist.get(i) || 0 })),
+        });
       }
     }
 

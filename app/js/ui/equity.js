@@ -107,9 +107,10 @@ export function publicEquity({ variant = 'NLHE', hands = [], board = [], exactLi
     let loWin = [];
     let hasLo = false;
     if (LO8.test(variant)) {
-      let bestLo = Infinity;
-      for (let i = 0; i < n; i++) if (sc[i] && sc[i].lo != null && sc[i].lo < bestLo) bestLo = sc[i].lo;
-      if (Number.isFinite(bestLo)) { hasLo = true; for (let i = 0; i < n; i++) if (sc[i] && sc[i].lo === bestLo) loWin.push(i); }
+      // lowScore5 packs the lowest cards in the highest nibbles → the BIGGER score is the better low
+      let bestLo = -Infinity;
+      for (let i = 0; i < n; i++) if (sc[i] && sc[i].lo != null && sc[i].lo > bestLo) bestLo = sc[i].lo;
+      if (bestLo > -Infinity) { hasLo = true; for (let i = 0; i < n; i++) if (sc[i] && sc[i].lo === bestLo) loWin.push(i); }
     }
     if (!hasLo) {
       // single pot

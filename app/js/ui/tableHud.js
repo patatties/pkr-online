@@ -121,6 +121,12 @@ export class TableHud {
       <!-- G13: PKR-style hand result panel in the action slot (calm stacked lines + the cards) -->
       <div class="hud-result hidden" id="hud-result"></div>
 
+      <!-- F3: persistent sit-out control — always visible/clickable while sitting out, also above the result -->
+      <div class="hud-sitback hidden" id="hud-sitback">
+        <span class="sb-txt">You are sitting out.</span>
+        <button class="btn primary" id="hud-imback">I'm back</button>
+      </div>
+
       <!-- G14: temporary per-seat presentation panels (SB/BB, Check, Call X, Raise to X, All-in, Wins X, Win%) -->
       <div class="seat-overlay" id="seat-overlay"></div>
 
@@ -155,6 +161,8 @@ export class TableHud {
       <div class="hud-strip">
         <button class="strip-btn" id="hud-interface-btn">Interface <span class="caret">▲</span></button>
         <button class="strip-btn" id="hud-camera-btn">Camera <span class="caret">▲</span></button>
+        <!-- F3: sit-out toggle — always reachable (also while the result panel is up); reads "I'm back" when sitting out -->
+        <button class="strip-btn" id="hud-sitout-btn">Sit out</button>
         <div class="strip-spacer"></div>
         <div class="strip-item">Hand <b id="hud-handno">0</b></div>
         <div class="strip-item" id="hud-ver"></div>
@@ -167,6 +175,8 @@ export class TableHud {
     $('#hud-help', r).addEventListener('click', () => this.onHelp && this.onHelp());
     $('#hud-interface-btn', r).addEventListener('click', (e) => { e.stopPropagation(); this.toggleInterfacePop(); });
     $('#hud-camera-btn', r).addEventListener('click', (e) => { e.stopPropagation(); this.toggleCameraPop(); });
+    $('#hud-imback', r).addEventListener('click', () => { if (this.onSitOut) this.onSitOut(false); });
+    $('#hud-sitout-btn', r).addEventListener('click', () => { if (this.onSitOut) this.onSitOut(!this.sitOutOn); });
 
     // chat tabs
     $$('.chat-tab', r).forEach((b) => b.addEventListener('click', () => this.switchChatTab(b.dataset.ct)));
@@ -235,13 +245,108 @@ export class TableHud {
   layoutSeatPanels() {
     for (const [seat, sp] of this.seatPanels) this.positionSeatPanel(seat, sp);
   }
+  /**
+   * F3: keep the temporary seat panels glued to the avatars while the camera moves (director close-ups,
+   * camera presets, dynamic camera). A light rAF loop runs only while at least one panel is visible.
+   */
+  /** Cheap camera signature (view + projection matrix): the panels are only re-projected when the camera moved. */
+  seatCamSig() {
+    try {
+      const w = store.world;
+      if (!w || !w.camera || !w.camera.matrixWorld) return '';
+      const m = w.camera.matrixWorld.elements, pj = w.camera.projectionMatrix ? w.camera.projectionMatrix.elements : null;
+      const a = [m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[12], m[13], m[14]];
+      if (pj) a.push(pj[0], pj[5], pj[8], pj[9]);
+      return a.map((x) => Math.round(x * 1e4)).join(',');
+    } catch (e) { return ''; }
+  }
+  startSeatLoop() {
+    if (this.seatRaf || this.destroyed || typeof requestAnimationFrame !== 'function') return;
+    const step = () => {
+      this.seatRaf = 0;
+      if (this.destroyed) return;
+      let any = false;
+      for (const sp of this.seatPanels.values()) { if (sp.el && sp.el.classList.contains('show') && !sp.el.classList.contains('offscreen')) { any = true; break; } }
+      if (!any) for (const sp of this.seatPanels.values()) { if (sp.el && sp.el.classList.contains('show')) { any = true; break; } }
+      if (!any) return;
+      // F3: re-project only when the camera actually moved (throttled): a full seatScreen() per panel per frame
+      // (each one updates an avatar skeleton) would starve the main thread and slow every hand down.
+      const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+      const sig = this.seatCamSig();
+      if (sig !== this._seatCamSig && (now - (this._seatCamAt || 0)) >= 45) {
+        this._seatCamSig = sig; this._seatCamAt = now;
+        for (const [seat, sp] of this.seatPanels) if (sp.el && sp.el.classList.contains('show')) this.positionSeatPanel(seat, sp);
+      }
+      this.seatRaf = requestAnimationFrame(step);
+    };
+    this._seatCamSig = this.seatCamSig();
+    this.seatRaf = requestAnimationFrame(step);
+  }
+  /** F3: drop the panels of seats that no longer hold a live player (bust / empty seat). */
+  pruneSeatPanels(live) {
+    if (!Array.isArray(live)) return;
+    for (const [seat, sp] of this.seatPanels) {
+      if (seat < live.length && live[seat]) continue;
+      clearTimeout(sp.fadeTimer);
+      sp.action = ''; sp.kind = ''; sp.eq = ''; sp.cards = null; sp.timer = false;
+      this.refreshSeatPanel(sp);
+    }
+  }
+  /** Pot label zone (CSS px) the seat panels must stay clear of; null when unknown. */
+  potZone() {
+    if (!this.session || typeof this.session.potScreenPos !== 'function') return null;
+    const p = this.session.potScreenPos();
+    if (!p) return null;
+    const rect = this.root.getBoundingClientRect ? this.root.getBoundingClientRect() : { left: 0, top: 0 };
+    const x = p.x - (rect.left || 0), y = p.y - (rect.top || 0);
+    return { l: x - 78, r: x + 78, t: y - 30, b: y + 34 };
+  }
+  /** Pick the panel box (top-left) around anchor (ax, ay) — above the head, pushed outward when it would cover the pot. */
+  placePanel(ax, ay, pw, ph, pot, w, h2) {
+    const overlap = (l, t) => {
+      if (!pot) return false;
+      return !(l + pw <= pot.l + 1 || l >= pot.r - 1 || t + ph <= pot.t + 1 || t >= pot.b - 1);
+    };
+    const clampBox = (l, t) => {
+      const minL = 64, maxL = w - pw - 262;           // stay clear of the right column
+      const minT = 66, maxT = h2 - 70;
+      return { l: Math.round(clamp(l, minL, Math.max(minL, maxL))), t: Math.round(clamp(t, minT, Math.max(minT, maxT))) };
+    };
+    let l = ax - pw / 2, t = ay - ph - 3;
+    if (pot && overlap(l, t)) {
+      // push the panel radially outward from the pot centre until it is clear
+      const cx = (pot.l + pot.r) / 2, cy = (pot.t + pot.b) / 2;
+      const px = l + pw / 2, py = t + ph / 2;
+      let dx = px - cx, dy = py - cy;
+      const len = Math.hypot(dx, dy) || 1;
+      dx /= len; dy /= len;
+      for (let k = 14; k <= 150; k += 14) {
+        const c = clampBox(l + dx * k, t + dy * k);
+        if (!overlap(c.l, c.t)) { l = c.l; t = c.t; break; }
+        if (k === 150) { l = c.l; t = c.t; }
+      }
+    } else {
+      const c = clampBox(l, t);
+      l = c.l; t = c.t;
+    }
+    return { l, t };
+  }
   positionSeatPanel(seat, sp) {
     const el = sp && sp.el; if (!el) return;
     const rect = this.root.getBoundingClientRect ? this.root.getBoundingClientRect() : { width: 1280, height: 800, left: 0, top: 0 };
     const w = rect.width || 1280, h2 = rect.height || 800;
-    let x, y;
+    let x, y, fixedBox = null;
     const ext = (this.session && typeof this.session.seatScreenPos === 'function') ? this.session.seatScreenPos(seat) : null;
-    if (ext && Number.isFinite(ext.x) && Number.isFinite(ext.y)) { x = ext.x - (rect.left || 0); y = ext.y - (rect.top || 0); }
+    if (ext && Number.isFinite(ext.x) && Number.isFinite(ext.y)) {
+      x = ext.x - (rect.left || 0); y = ext.y - (rect.top || 0);
+      // F3: during an event close-up the other seats project off-screen — hide their panels instead of
+      // clamping them to the screen edge, where they would look attached to the wrong player
+      if (seat !== 0 && (x < -30 || x > w + 30 || y < -30 || y > h2 + 30)) {
+        if (!sp._off) { sp._off = true; el.classList.add('offscreen'); sp._box = null; }
+        return;
+      }
+      if (sp._off) { sp._off = false; el.classList.remove('offscreen'); sp._box = null; }
+    }
     else if (seat === 0) {
       // the hero's own panel sits right above the hero hole-card panel (bottom left)
       const heroEl = $('#hud-hero', this.root);
@@ -252,8 +357,13 @@ export class TableHud {
       const f = TableHud.seatFrac(seat, (this.session && this.session.maxSeats) || 6);
       x = f.x * w; y = f.y * h2;
     }
-    el.style.left = Math.round(x) + 'px';
-    el.style.top = Math.round(y) + 'px';
+    const pw = el.offsetWidth || 96, ph = el.offsetHeight || 44;
+    const box = this.placePanel(x, y, pw, ph, this.potZone(), w, h2);
+    const key = box.l + ',' + box.t;
+    if (sp._box === key) return;
+    sp._box = key;
+    el.style.left = box.l + 'px';
+    el.style.top = box.t + 'px';
   }
 
   setHeader(html, sub) {
@@ -330,6 +440,7 @@ export class TableHud {
     this.actionState = null;
     this._heroTurn = false;
     this.waitInfo = (pre && typeof pre === 'object') ? pre : null;
+    this.betweenSitOut = false; this.applySitControls();
     el.innerHTML = `<div class="act-wait"><span class="spinner"></span><span>Waiting for <b>${esc(nameHtml)}</b>…</span></div>`;
     if (this.waitInfo && this.waitInfo.canPre !== false) el.append(this.preRowEl());
   }
@@ -366,21 +477,65 @@ export class TableHud {
     return row;
   }
 
-  showBetween({ sitOut = false, text = 'Waiting for next hand…' } = {}) {
+  /** F3: drop whatever the action panel shows (called when the next deal starts — no stale "Sit out" button). */
+  clearAction() {
+    const el = $('#hud-action', this.root);
+    this.actionState = null;
+    this._heroTurn = false;
+    this.waitInfo = null;
+    this.preAction = null;
+    this.betweenSitOut = false;
+    this.applySitControls();
+    if (el) el.innerHTML = '';
+  }
+
+  /** F3: the "I'm back" bar above the result shows while sitting out, unless the between panel already carries it. */
+  applySitControls() {
+    const el = $('#hud-sitback', this.root);
+    if (el) el.classList.toggle('hidden', !(this.sitOutOn && !this.betweenSitOut));
+    const sb = $('#hud-sitout-btn', this.root);
+    if (sb) { sb.textContent = this.sitOutOn ? "I'm back" : 'Sit out'; sb.classList.toggle('on', !!this.sitOutOn); }
+  }
+
+  /** F3: the persistent sit-out controls: the strip toggle ("Sit out" ↔ "I'm back") and the bar above the result. */
+  setSitOut(on) {
+    this.sitOutOn = !!on;
+    this.applySitControls();
+  }
+
+  showBetween({ sitOut = false, text = 'Waiting for next hand…', breakInfo = null } = {}) {
     const el = $('#hud-action', this.root);
     if (!el) return;
     this.actionState = null;
     this._heroTurn = false;
     this.waitInfo = null;
     el.innerHTML = '';
-    const wrap = h('div', { class: 'act-between' });
-    wrap.append(h('div', { class: 'ab-txt', html: sitOut ? `<b>You are sitting out.</b> The game goes on without you.` : esc(text) }));
+    const wrap = h('div', { class: 'act-between' + (breakInfo ? ' is-break' : '') });
+    wrap.append(h('div', { class: 'ab-txt', id: 'act-between-txt', html: sitOut ? `<b>You are sitting out.</b> The game goes on without you.` : esc(text) }));
     const btns = h('div', { class: 'ab-btns' });
+    if (breakInfo) {
+      const sk = h('button', { class: 'btn ghost', id: 'act-skipbreak', text: 'Skip break' });
+      sk.addEventListener('click', () => { if (this.onSkipBreak) this.onSkipBreak(); });
+      btns.append(sk);
+    }
     const b = h('button', { class: 'btn ' + (sitOut ? 'primary' : 'ghost'), id: 'act-sitout', text: sitOut ? "I'm back" : 'Sit out' });
     b.addEventListener('click', () => { if (this.onSitOut) this.onSitOut(!sitOut); });
     btns.append(b);
     wrap.append(btns);
     el.append(wrap);
+    this.betweenSitOut = !!sitOut;
+    if (sitOut) this.sitOutOn = true;
+    this.applySitControls();
+  }
+
+  /** F3: break overlay — visible between hands (result dismissed), with a live countdown and a Skip break button. */
+  showBreak({ secs = 300, afterLevel = null } = {}) {
+    this.breakEndsAt = Date.now() + Math.max(1, Number(secs) || 0) * 1000;
+    this.showBetween({ sitOut: false, breakInfo: { secs, afterLevel }, text: `Break · ${fmtCountdown(secs)} — the next hand starts when the break ends.` });
+  }
+  updateBreak(secs) {
+    const el = $('#act-between-txt', this.root);
+    if (el) el.textContent = `Break · ${fmtCountdown(secs)} — the next hand starts when the break ends.`;
   }
 
   /**
@@ -398,12 +553,22 @@ export class TableHud {
     const minTo = Number(legal.minRaiseTo);
     const maxTo = Number(legal.maxRaiseTo);
     const step = Number(legal.raiseUnit) || Math.max(0.01, Math.min(1, bb / 2));
-    const callAmt = Number(legal.callAmount) || 0;
+    const callDue = Number(legal.callAmount) || 0;
+    const heroSeat = state && state.seats ? state.seats[0] : null;
+    const heroStack = Math.max(0, Number(heroSeat && heroSeat.stack) || 0);
+    const heroBet = Math.max(0, Number(heroSeat && heroSeat.bet) || 0);
+    // F3: a short stack can only call what it has — the button and the pre-select row show the REAL call
+    const callAmt = callDue > 0 ? Math.min(callDue, Math.round(heroStack * 100) / 100) : 0;
+    const callIsAllIn = canCall && callDue > 0 && callAmt < callDue - 1e-9;
     const curBet = Number(state && state.currentBet) || 0;
     const pot = Number(state && state.pot) || 0;
     const street = String((state && state.street) || 'preflop');
     const canRaiseUsable = canRaise && Number.isFinite(minTo) && Number.isFinite(maxTo) && maxTo >= minTo && maxTo > 0;
-    this.actionState = { legal, state, minTo: canRaiseUsable ? minTo : 0, maxTo: canRaiseUsable ? maxTo : 0, step, canRaiseUsable, canFold, canCheck, canCall, canCallAmt: callAmt, curBet, pot, street, bb };
+    // F3: "All in X" only when raising to the maximum really puts the hero all-in (a pot-limit max with chips
+    // behind is a normal "Raise to X", never "All in X")
+    const allInMax = canRaiseUsable && (heroStack + heroBet) <= maxTo + 1e-6;
+    this.betweenSitOut = false; this.applySitControls();
+    this.actionState = { legal, state, minTo: canRaiseUsable ? minTo : 0, maxTo: canRaiseUsable ? maxTo : 0, step, canRaiseUsable, canFold, canCheck, canCall, canCallAmt: callAmt, callDue, callIsAllIn, allInMax, curBet, pot, street, bb };
     this._heroTurn = true;
     this.waitInfo = null;
     this.preAction = null;          // G15: consumed by the session when the turn started
@@ -412,7 +577,7 @@ export class TableHud {
     const buttons = h('div', { class: 'act-buttons' });
     const foldBtn = h('button', { class: 'act-btn fold', id: 'act-fold' }, 'Fold', h('small', { text: 'F' }));
     const ccLabel = canCheck ? 'Check' : (canCall ? `Call ${this.money(callAmt)}` : 'Check');
-    const ccBtn = h('button', { class: 'act-btn check', id: 'act-check' }, ccLabel, h('small', { text: 'C' }));
+    const ccBtn = h('button', { class: 'act-btn check' + (callIsAllIn ? ' allincall' : ''), id: 'act-check' }, ccLabel, h('small', { text: callIsAllIn ? 'all-in' : 'C' }));
     const raiseBtn = h('button', { class: 'act-btn raise', id: 'act-raise' });
     buttons.append(foldBtn, ccBtn, raiseBtn);
     foldBtn.disabled = !canFold;
@@ -436,7 +601,7 @@ export class TableHud {
         presets.push(['half', '½ Pot', () => this.fracPotRaise(0.5)], ['two3', '⅔ Pot', () => this.fracPotRaise(2 / 3)], ['three4', '¾ Pot', () => this.fracPotRaise(0.75)], ['pot', 'Pot', () => this.potRaise()]);
       }
       presets.push(['max', 'Max', () => maxTo]);
-      if (!bettingLimit) presets.push(['allin', 'All in', () => maxTo]);
+      if (!bettingLimit && allInMax) presets.push(['allin', 'All in', () => maxTo]);
       for (const [key, label, fn] of presets) {
         const b = h('button', { dataset: { preset: key }, text: label });
         b.addEventListener('click', () => {
@@ -474,18 +639,18 @@ export class TableHud {
 
   fracPotRaise(frac) {
     const a = this.actionState; if (!a) return a ? a.minTo : 0;
-    const call = a.canCall ? a.canCallAmt : 0;
+    const call = a.canCall ? (Number(a.callDue) || 0) : 0;      // pot maths uses the full call due, not a short all-in call
     // raise-to = current bet + fraction × (pot after calling); the call amount must not be counted twice
     return a.curBet + frac * (a.pot + call);
   }
   halfPotRaise() {
     const a = this.actionState; if (!a) return a ? a.minTo : 0;
-    const call = a.canCall ? a.canCallAmt : 0;
+    const call = a.canCall ? (Number(a.callDue) || 0) : 0;
     return a.curBet + 0.5 * (a.pot + call);
   }
   potRaise() {
     const a = this.actionState; if (!a) return 0;
-    const call = a.canCall ? a.canCallAmt : 0;
+    const call = a.canCall ? (Number(a.callDue) || 0) : 0;
     return a.curBet + (a.pot + call);
   }
 
@@ -498,7 +663,7 @@ export class TableHud {
     let v = Number(slider.value);
     if (!Number.isFinite(v)) v = a.minTo;
     v = clamp(v, a.minTo, a.maxTo);
-    const allIn = Math.abs(v - a.maxTo) < 1e-6;
+    const allIn = a.allInMax && Math.abs(v - a.maxTo) < 1e-6;
     if (valEl) valEl.textContent = this.money(v);
     if (raiseBtn) {
       raiseBtn.innerHTML = '';
@@ -596,6 +761,7 @@ export class TableHud {
     for (const ln of m.lines || []) lines.append(h('div', { class: 'rs-line ' + (ln.cls || ''), 'data-line': ln.key || '', text: ln.text }));
     if (m.lines && m.lines.length) body.append(lines);
     const cards = h('div', { class: 'rs-cards' });
+    const winSet = new Set(m.winCards || []);
     if (m.winCards && m.winCards.length) {
       const row = h('div', { class: 'rs-row win5' });
       row.append(h('span', { class: 'rs-lbl', text: 'Winning five' }));
@@ -605,14 +771,25 @@ export class TableHud {
     if (m.hero && m.hero.cards && m.hero.cards.length) {
       const row = h('div', { class: 'rs-row own' });
       row.append(h('span', { class: 'rs-lbl', text: 'Your hand' }));
-      for (const c of m.hero.cards) row.append(m.hero.faceDown ? cardEl(null, 'sm') : cardEl(c, 'sm'));
+      for (const c of m.hero.cards) {
+        if (m.hero.faceDown) { row.append(cardEl(null, 'sm')); continue; }
+        const ce = cardEl(c, 'sm');
+        // F3: cards that are not part of the winning five are clearly dimmed
+        if (winSet.size && !winSet.has(c)) ce.classList.add('dim');
+        row.append(ce);
+      }
       cards.append(row);
     }
     if (m.board && m.board.length) {
       const row = h('div', { class: 'rs-row board' });
       row.append(h('span', { class: 'rs-lbl', text: 'Board' }));
       const hl = new Set(m.winBoard || []);
-      for (const c of m.board) { const ce = cardEl(c, 'sm'); if (hl.has(c)) ce.classList.add('win'); row.append(ce); }
+      for (const c of m.board) {
+        const ce = cardEl(c, 'sm');
+        if (hl.has(c)) ce.classList.add('win');
+        else if (hl.size) ce.classList.add('dim');       // F3: unused board cards dimmed
+        row.append(ce);
+      }
       cards.append(row);
     }
     if (cards.children.length) body.append(cards);
@@ -628,6 +805,8 @@ export class TableHud {
       this.resultChoice = { pending: true };
     }
     el.classList.remove('hidden');
+    // F3: an open "Last hand" tab refreshes itself as soon as a new result arrives
+    if (this.chatTab === 'last') this.renderLastHand();
   }
 
   hideResult() {
@@ -665,7 +844,8 @@ export class TableHud {
     const el = $('#hud-result', this.root);
     const ch = el && el.querySelector ? el.querySelector('#rs-choice') : null;
     if (ch) ch.remove();
-    this.setResultLine('show', shown ? 'You show' : "You didn't show", shown ? cards : null);
+    // F3: no second copy of the cards on the show line — the "Your hand" row turns face-up right below
+    this.setResultLine('show', shown ? 'You show' : "You didn't show", null);
     if (shown && cards && cards.length && el) {
       const row = el.querySelector ? el.querySelector('.rs-row.own') : null;
       if (row) {
@@ -710,6 +890,13 @@ export class TableHud {
     el.classList.toggle('show', !!(sp.action || sp.eq || (sp.cards && sp.cards.length) || sp.timer));
     el.classList.toggle('winner', sp.kind === 'win');
     el.classList.toggle('folded', sp.kind === 'fold');
+    el.classList.toggle('timing', !!sp.timer);         // F3: the CSS bar only shows with .timing on the panel
+    if (el.classList.contains('show')) {
+      // content changed → re-measure and place once (the rAF loop only follows camera moves afterwards)
+      const sig = `${sp.action}|${sp.kind}|${sp.eq}|${sp.timer ? 1 : 0}|${sp.cards ? sp.cards.join(',') : ''}`;
+      if (sig !== sp._sig) { sp._sig = sig; sp._box = null; this.positionSeatPanel(sp.seat, sp); }
+      this.startSeatLoop();
+    } else { sp._sig = ''; }
   }
 
   /** G14: temporary action word at a seat. sticky=true stays until replaced / cleared at the next deal. */
@@ -760,6 +947,12 @@ export class TableHud {
       sp.action = ''; sp.kind = ''; sp.eq = ''; sp.cards = null; sp.timer = false;
       this.refreshSeatPanel(sp);
     }
+  }
+  /** Seats with any visible panel (harness / tests). */
+  visibleSeatPanels() {
+    const out = [];
+    for (const [seat, sp] of this.seatPanels) if (sp.el && sp.el.classList.contains('show')) out.push(seat);
+    return out;
   }
 
   // ── banner ────────────────────────────────────────────────────────────────

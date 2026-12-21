@@ -221,9 +221,20 @@ async function startQuickTable(ctx, opts = {}) {
   return app.store.session;
 }
 
+/** F3: close a finish/cashier modal that is still open so it cannot leak into the next scenario's screenshots. */
+function closeOpenModal() {
+  const back = document.querySelector('.modal-backdrop');
+  if (!back) return false;
+  const btns = Array.from(back.querySelectorAll('.modal-foot .btn'));
+  const b = btns.find((x) => /back to lobby|close|ok|leave/i.test(x.textContent || '')) || btns[btns.length - 1] || back.querySelector('.modal-x');
+  if (b) { try { b.click(); } catch (e) { /* ignore */ } return true; }
+  return false;
+}
+
 async function leaveTableFully(ctx) {
   const { app } = ctx;
   const s = app.store.session;
+  if (document.querySelector('.modal-backdrop')) { closeOpenModal(); await delay(120); }
   if (s && !s.closed) {
     collectSessionErrors(s, ctx.errors);
     try { await s.leave('test'); } catch (e) { /* ignore */ }
@@ -929,9 +940,12 @@ async function runMttMini(ctx) {
     sess.handlers.handEnd = async (p, s, pre) => { const r = await origEnd(p, s, pre); sync.afterHand += 1; audit(false, 'after'); return r; };
   }
   const t0 = Date.now();
+  let breaksSkipped = 0;
   while (Date.now() - t0 < 170000) {
     const s = app.getState().session;
     if (!s || s.closed) break;
+    // F3: production templates take real breaks (breakSkip:false); the harness takes the manual Skip break
+    if (s.break && s.break.active) { try { sess.skipBreak(); breaksSkipped += 1; } catch (e) { /* ignore */ } }
     audit(false);
     if (s.refills !== lastRefills) {
       lastRefills = s.refills;
@@ -957,6 +971,7 @@ async function runMttMini(ctx) {
     handsPlayed: st.handNo || 0, place: st.place || null, mttRemaining: st.mttRemaining, finished: !!st.finished,
     bankroll: app.getState().bankroll, refillCaptured: capRefill, refills: st.refills || 0,
     outsiderBusts: st.outsiderBusts || 0, finalTable: !!st.finalTable, eliminations: ea.elims.length, places: ea.places.slice(0, 20),
+    breaksSkipped, chipStep: sess.table.chipStep, blindsEnd: st.blinds, anteEnd: st.ante,
     seatSync: { samples: sync.samples, afterHand: sync.afterHand || 0, problems: sync.problems.slice(0, 4), refills: sync.refills.slice(0, 6), identities: sync.identities.slice(0, 8) },
   };
   await leaveTableFully(ctx);
@@ -1101,9 +1116,12 @@ async function runMttDeep(ctx) {
     sess.handlers.handEnd = async (p, s, pre) => { const r = await origEnd(p, s, pre); sync.afterHand = (sync.afterHand || 0) + 1; auditSync(false, 'after'); return r; };
   }
   const t0 = Date.now();
+  let deepBreaksSkipped = 0;
   while (Date.now() - t0 < 270000) {
     const s = app.getState().session;
     if (!s || s.closed) break;
+    // F3: production templates take real breaks (breakSkip:false); the harness takes the manual Skip break
+    if (s.break && s.break.active) { try { sess.skipBreak(); deepBreaksSkipped += 1; } catch (e) { /* ignore */ } }
     if (s.handNo !== lastHand) { lastHand = s.handNo; handTimes.push(Date.now() - t0); }
     if (s.handNo > maxHands) maxHands = s.handNo;
     auditSync(false);
@@ -1595,7 +1613,7 @@ function uiPops(order, hole, board) {
 function uiDomPanels() {
   const root = document.getElementById('table-root');
   if (!root) return [];
-  return $$('.sp', root).filter((el) => el.classList.contains('show')).map((el) => {
+  return $$('.sp', root).filter((el) => el.classList.contains('show') && !el.classList.contains('offscreen')).map((el) => {
     const r = el.getBoundingClientRect();
     return { seat: Number(el.dataset.seat), action: ((el.querySelector('.sp-action') || {}).textContent || '').trim(), eq: ((el.querySelector('.sp-eq') || {}).textContent || '').trim(), cards: el.querySelectorAll('.sp-cards .pcard').length, rect: { l: Math.round(r.left), t: Math.round(r.top), r: Math.round(r.right), b: Math.round(r.bottom) } };
   });
@@ -1615,6 +1633,8 @@ function uiResultDom() {
     ownBacks: $$('.rs-row.own .pcard.back', el).length,
     board: $$('.rs-row.board .pcard', el).length,
     boardWin: $$('.rs-row.board .pcard.win', el).length,
+    boardDim: $$('.rs-row.board .pcard.dim', el).length,
+    ownDim: $$('.rs-row.own .pcard.dim', el).length,
     choice: !!el.querySelector('#rs-choice'),
     rect: uiRect(el),
   };
@@ -1684,6 +1704,7 @@ async function runMttUi(ctx) {
     await delay(120);
     const e1After = uiResultDom();
     const e1Panel = uiDomPanels().find((x) => x.seat === 0) || null;
+    const e1ShowLineEls = document.querySelectorAll('#hud-result .rs-line[data-line="show"] .pcard').length;
     const e1Chat = sys.slice(-4);
     await shot('mttui-E-shown', 200);
     const d1 = dbg();
@@ -1696,8 +1717,10 @@ async function runMttUi(ctx) {
     if (!(e1After && /^You show/.test(e1After.showLine))) errors.push(`mttui E: result show line "${e1After && e1After.showLine}"`);
     if (!(e1After && e1After.own === 2 && e1After.ownBacks === 0)) errors.push('mttui E: own cards not face-up in the result panel after Show');
     if (!(e1After && e1After.win5 === 0)) errors.push('mttui E: no winning-five row expected on a fold-out win');
-    if (!(e1Panel && e1Panel.cards === 2 && /Show/.test(e1Panel.action))) errors.push(`mttui E: hero seat panel ${JSON.stringify(e1Panel)}`);
-    if (!e1Chat.some((c) => /shows/.test(c.text) && c.cards === 2)) errors.push(`mttui E: chat show line ${JSON.stringify(e1Chat)}`);
+    if (e1ShowLineEls !== 0) errors.push(`mttui E: show line repeats the cards (${e1ShowLineEls} mini cards) — F3: shown once in the Your hand row`);
+    if (e1Panel && (e1Panel.cards || /Show/.test(e1Panel.action))) errors.push(`mttui E: hero seat panel repeats the shown cards ${JSON.stringify(e1Panel)}`);
+    if (!e1Chat.some((c) => /shows/.test(c.text) && !c.cards)) errors.push(`mttui E: chat show line ${JSON.stringify(e1Chat)}`);
+    if (e1Chat.some((c) => /shows/.test(c.text) && c.cards >= 2)) errors.push('mttui E: chat line repeats the shown cards (F3)');
     if (!(d1.lastWinInfo && d1.lastWinInfo.amount === 75000)) errors.push(`mttui E: payout ${d1.lastWinInfo && d1.lastWinInfo.amount}`);
     // E2: keyboard S → show (second fold-out win)
     await deal('9c', '9h', 'E2');
@@ -1832,6 +1855,7 @@ async function runMttUi(ctx) {
     if (!/from the main pot/.test(linesTxt)) errors.push(`mttui G: main pot line missing (${linesTxt})`);
     if (!/wins [\d,]+ from the side pot/.test(linesTxt)) errors.push(`mttui G: side pot line missing (${linesTxt})`);
     if (!/^With /.test((gr && gr.lines.find((l) => /^With /.test(l))) || '')) errors.push(`mttui G: hand name line missing (${linesTxt})`);
+    if (!(gr && gr.board === 5 && gr.boardWin === 3 && gr.boardDim === 2)) errors.push(`mttui G: board highlight/dim ${gr && JSON.stringify({ b: gr.board, win: gr.boardWin, dim: gr.boardDim })} (expected 5 board, 3 win, 2 dim)`);
     if (!(dG.result && dG.result.pots && dG.result.pots.length === 2)) errors.push(`mttui G: pots ${JSON.stringify(dG.result && dG.result.pots)}`);
     // "You folded" result: hero folds preflop, bots check down to a showdown
     sess.heroAuto = () => ({ action: 'fold' });
@@ -2070,6 +2094,388 @@ async function runMttUi(ctx) {
 }
 
 function assert_ok(cond, msg, errors) { if (!cond) errors.push(msg); return !!cond; }
+
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 'mttfix' — FIXRONDE F3 (second independent review of v1.2.0) against the real product:
+//   S sit-out deadlock repro · L LAN guest card privacy · M action amounts (short call / PLO pot-limit /
+//   split pot) · B break overlay + Skip break · C seat panels (timer bar, pot overlap, camera follow)
+//   T compact typography + last-hand auto refresh + My PKR tournament chips
+// ═════════════════════════════════════════════════════════════════════════════
+function mfRect(el) { if (!el || !el.getBoundingClientRect) return null; const r = el.getBoundingClientRect(); return { l: Math.round(r.left), t: Math.round(r.top), r: Math.round(r.right), b: Math.round(r.bottom), w: Math.round(r.width), h: Math.round(r.height) }; }
+
+async function runMttFix(ctx) {
+  const { app, shot, waitFor, errors } = ctx;
+  app.dismissSplash();
+  await delay(200);
+  await ensureProfile(ctx);
+  const ec = await app.engineCheck();
+  if (!ec.ok || !ec.tournament) { errors.push('mttfix: engine/tournament not available'); return {}; }
+  const out = { S: {}, L: {}, M: {}, B: {}, C: {}, T: {} };
+  const S = () => app.store.session;
+  const dbg = () => (S() && S().getDebugState ? S().getDebugState() : {});
+  const waitHand = async (sess, label) => { await mttVideoWaitHand(ctx, sess, label || 'hand done'); clearTimeout(sess.nextHandTimer); };
+  const clickEl = (sel) => { const el = document.querySelector(sel); if (!el) return false; el.click(); return true; };
+  const visible = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(el).opacity !== '0' && getComputedStyle(el).visibility !== 'hidden'; };
+
+  // ══ S: sit-out repro — Sit out during hand 2 → hand 2 ends → "I'm back" visible/clickable → next hand
+  try {
+    const entry = mttVideoEntry({ tag: 'S', name: 'Fix S', entrants: 5, seats: 5, startStack: 50000, levelSecs: 600,
+      blindSchedule: [{ level: 1, sb: 100, bb: 200, ante: 0, secs: 600 }, { level: 2, sb: 150, bb: 300, ante: 0, secs: 600 }] });
+    const sess = await mttVideoStart(ctx, entry);
+    sess.setTurbo(true, 0.2);
+    for (const s of [1, 2, 3, 4]) sess.bots.get(s).bot.decide = (st, legal) => (legal.canCheck ? { action: 'check' } : legal.canCall ? { action: 'call' } : { action: 'fold' });
+    sess.heroAuto = () => ({ action: 'fold' }); sess.heroAutoDelay = 30;
+    sess.startNextHand();
+    await waitHand(sess, 'S hand 1');
+    await delay(220);
+    const res1 = uiResultDom() != null;
+    const toggleExists = !!document.getElementById('hud-sitout-btn');
+    // the result presentation ends → the next hand starts (same step the auto timer does)
+    sess.scheduleNextHand(60);
+    await waitFor(() => { const d = dbg(); return d && d.handNo >= 2; }, 5000, 'S hand 2 dealt');
+    await delay(30);
+    const staleSitout = !!document.querySelector('#hud-action #act-sitout');
+    // click "Sit out" in the bottom strip while hand 2 is being played
+    const clicked = clickEl('#hud-sitout-btn');
+    await delay(50);
+    const dAfter = dbg();
+    const barVisible = visible(document.getElementById('hud-sitback'));
+    const toggleText = (document.getElementById('hud-sitout-btn') || {}).textContent || '';
+    // hero folds via the real Fold button (heroAuto is disabled while sitting out)
+    await waitFor(() => { const d = dbg(); return d && d.heroTurn; }, 8000, 'S hero turn in hand 2');
+    await delay(120);
+    await shot('mttfix-S-hand2-turn', 40);
+    clickEl('#act-fold');
+    await waitHand(sess, 'S hand 2');
+    await delay(240);
+    const res2 = uiResultDom();
+    // while the result is still up, the "I'm back" bar sits above it (never hidden behind the result)
+    const barOverResult = visible(document.getElementById('hud-sitback'));
+    const barRect = mfRect(document.getElementById('hud-imback'));
+    const resRect = uiRect(document.getElementById('hud-result'));
+    const barAboveResult = !!(barRect && resRect && barRect.b <= resRect.t + 1);
+    await shot('mttfix-S-result-sitout', 60);
+    sess.startNextHand();                       // the between step (timer) — sits out: result dismissed
+    await delay(200);
+    const resGone = uiResultDom() == null;
+    const betweenTxt = ((document.querySelector('#hud-action .act-between') || {}).textContent || '').trim();
+    const imBack = document.querySelector('#act-sitout');
+    const imBackVisible = visible(imBack);
+    const imBackRect = mfRect(imBack);
+    const barHiddenBetween = document.getElementById('hud-sitback').classList.contains('hidden');
+    const sitBarText = ((document.getElementById('hud-sitback') || {}).textContent || '').trim();
+    await shot('mttfix-S-sitout', 80);
+    const handNo0 = dbg().handNo;
+    await delay(450);
+    const stillOut = dbg().handNo === handNo0;
+    clickEl('#act-sitout');
+    await waitFor(() => { const d = dbg(); return d && d.handNo > handNo0; }, 8000, 'S next hand after I\'m back');
+    await delay(120);
+    const backHandNo = dbg().handNo;
+    const toggleAfter = (document.getElementById('hud-sitout-btn') || {}).textContent || '';
+    out.S = { res1, toggleExists, staleSitout, clicked, sitOut: !!dAfter.sitOut, barVisible, toggleText, res2: res2 ? res2.title : null, resGone, betweenTxt, imBackVisible, imBackRect, sitBarText, stillOut, backHandNo, toggleAfter, barOverResult, barAboveResult, barHiddenBetween };
+    if (!res1) errors.push('mttfix S: hand 1 result was not showing');
+    if (!toggleExists) errors.push('mttfix S: strip toggle #hud-sitout-btn missing');
+    if (staleSitout) errors.push('mttfix S: a stale "Sit out" button sits in the action panel during the deal');
+    if (!clicked || !dAfter.sitOut) errors.push('mttfix S: Sit out click did not set the sit-out state');
+    if (!interpBarOk(barVisible, toggleText)) errors.push(`mttfix S: sit-out controls not shown (bar ${barVisible}, toggle "${toggleText}")`);
+    if (!resGone) errors.push('mttfix S: the result panel was not dismissed for the between panel');
+    if (!/sitting out/i.test(betweenTxt)) errors.push(`mttfix S: between panel text "${betweenTxt}"`);
+    if (!barOverResult || !barAboveResult) errors.push(`mttfix S: "I'm back" bar not visible above the result (visible ${barOverResult}, above ${barAboveResult})`);
+    if (!barHiddenBetween) errors.push('mttfix S: duplicate "I\'m back" bar while the between panel already shows it');
+    if (!imBackVisible) errors.push('mttfix S: "I\'m back" is not visible/clickable in the between panel');
+    if (!stillOut) errors.push('mttfix S: a new hand started while sitting out');
+    if (!(backHandNo > handNo0)) errors.push('mttfix S: no next hand after clicking I\'m back');
+    if (toggleAfter.trim() !== 'Sit out') errors.push(`mttfix S: toggle still says "${toggleAfter}" after returning`);
+    collectSessionErrors(sess, errors);
+  } catch (e) { errors.push('mttfix S: ' + ((e && e.stack) || e)); }
+  try { if (S() && !S().closed) await leaveTableFully(ctx); await delay(200); } catch (e) { /* ignore */ }
+
+  // ══ L: LAN host, two human guests, zero bots — a guest winning without showdown never shows cards
+  try {
+    const sent = [];
+    const lanHost = {
+      clients: [{ clientId: 'c1', seat: 1, name: 'GuestA', flag: 'gb', avatar: null }, { clientId: 'c2', seat: 2, name: 'GuestB', flag: 'de', avatar: null }],
+      fillBots: false, send: (id, o) => sent.push([id, o]), broadcast: (o) => sent.push(['*', o]), stop: () => {},
+    };
+    const tbl = { id: 'fix-lan', name: 'Fix LAN', variant: 'NLHE', variantName: "No Limit Hold'em", seats: 3, room: 'apartment', stakesLabel: '$0.50/$1.00', stakes: { sb: 0.5, bb: 1 } };
+    const okE = await app.enterTable({ kind: 'lan', table: tbl, lanHost });
+    if (!okE) throw new Error('enterTable(lan) failed');
+    await waitFor(() => { const s = app.getState().session; return s && s.kind === 'lan' && !s.closed; }, 20000, 'mttfix lan host session');
+    const sess = app.store.session;
+    sess.setTurbo(true, 0.2);
+    sess.botThinkScale = 0.02;
+    clearTimeout(sess.nextHandTimer);
+    await delay(200);
+    sent.length = 0;
+    sess.heroAuto = () => ({ action: 'fold' }); sess.heroAutoDelay = 25;
+    sess.rngSocial = () => 0.01;                  // old code: 1% < 30% → guest cards shown
+    sess.startNextHand();
+    await waitFor(() => { const d = dbg(); return d && d.remoteWaiting === 1; }, 8000, 'mttfix L guest seat 1 to act');
+    sess.resolveRemote('fold');
+    await waitHand(sess, 'L hand done');
+    await delay(220);
+    const dL = dbg();
+    const guestCards = (sess.botHoles.get(2) || []).slice();
+    const ownHoleOk = sent.some(([to, o]) => o && o.t === 'ev' && o.e === 'hole' && o.p && o.p.seat === 2 && to === 'c2');
+    const leak = sent.filter(([to, o]) => !(o && o.t === 'ev' && o.e === 'hole' && o.p && o.p.seat === 2 && to === 'c2') && guestCards.length === 2 && JSON.stringify(o).includes(`"cards":[${guestCards[0]},${guestCards[1]}]`));
+    const reveals = sent.filter(([, o]) => o && o.t === 'ev' && o.e === 'reveal');
+    const showCardsDom = document.querySelectorAll('#hud-result .rs-row.win5 .pcard').length;
+    const resDom = uiResultDom();
+    await shot('mttfix-L-result', 80);
+    out.L = { res: resDom, guestCards: guestCards.length, ownHoleOk, leak: leak.length, reveals: reveals.length, lines: dL.result && dL.result.lines };
+    if (!resDom) errors.push('mttfix L: no result panel');
+    if (showCardsDom !== 0 || (dL.result && (dL.result.winCards || []).length)) errors.push(`mttfix L: guest\'s cards shown although the guest did not choose to show (${showCardsDom} cards in the result)`);
+    if (reveals.length) errors.push(`mttfix L: reveal event sent to LAN clients: ${JSON.stringify(reveals).slice(0, 200)}`);
+    if (leak.length) errors.push(`mttfix L: guest hole cards left the host in a non-hole message: ${JSON.stringify(leak).slice(0, 200)}`);
+    if (!ownHoleOk) errors.push('mttfix L: guest never received its own hole cards');
+    if (!(dL.result && (dL.result.lines || []).some((l) => /GuestB doesn't show/.test(l)))) errors.push(`mttfix L: result lines ${JSON.stringify(dL.result && dL.result.lines)}`);
+    collectSessionErrors(sess, errors);
+  } catch (e) { errors.push('mttfix L: ' + ((e && e.stack) || e)); }
+  try { if (S() && !S().closed) await leaveTableFully(ctx); await delay(200); } catch (e) { /* ignore */ }
+
+  // ══ M1: PLO pot-limit — "Raise to 70" (not "All in 70"), no All in preset with chips behind
+  try {
+    const entry = { ...mttVideoEntry({ tag: 'M1', name: 'Fix M PLO', entrants: 5, seats: 5, startStack: 3000, levelSecs: 600,
+      blindSchedule: [{ level: 1, sb: 10, bb: 20, ante: 0, secs: 600 }] }), variant: 'PLO', variantName: 'Pot Limit Omaha' };
+    const sess = await mttVideoStart(ctx, entry);
+    for (const s of [1, 2, 3, 4]) sess.bots.get(s).bot.decide = () => ({ action: 'fold' });
+    sess.heroAuto = null;
+    sess.startNextHand();
+    await waitFor(() => { const d = dbg(); return d && d.heroTurn; }, 8000, 'M1 hero turn');
+    await delay(120);
+    const sl = document.getElementById('act-slider');
+    let atMin = '', atMax = '';
+    const labels = () => Array.from(document.querySelectorAll('.act-presets button')).map((b) => b.textContent.trim());
+    if (sl) { atMin = document.getElementById('act-raise').textContent.trim(); sl.value = sl.max; sl.dispatchEvent(new Event('input', { bubbles: true })); atMax = document.getElementById('act-raise').textContent.trim(); }
+    const presetLabels = labels();
+    await shot('mttfix-M1-plo', 60);
+    out.M.plo = { atMin, atMax, presetLabels };
+    if (!/^Raise to 40/.test(atMin)) errors.push(`mttfix M1: min label "${atMin}"`);
+    if (!/^Raise to 70/.test(atMax)) errors.push(`mttfix M1: pot-limit max labelled "${atMax}" (expected "Raise to 70", never "All in 70")`);
+    if (/All in/.test(atMax)) errors.push('mttfix M1: "All in" label on a pot-limit raise with 3,000 chips behind');
+    if (presetLabels.some((l) => /^All in$/i.test(l))) errors.push(`mttfix M1: All in preset offered with chips behind (${presetLabels.join(', ')})`);
+    clickEl('#act-fold');
+    await waitHand(sess, 'M1 hand done');
+    collectSessionErrors(sess, errors);
+  } catch (e) { errors.push('mttfix M1: ' + ((e && e.stack) || e)); }
+  try { if (S() && !S().closed) await leaveTableFully(ctx); await delay(200); } catch (e) { /* ignore */ }
+
+  // ══ M2: short all-in call — hero 100 chips vs a raise to 1,000: button says "Call 100", not "Call 1,000"
+  try {
+    const entry = mttVideoEntry({ tag: 'M2', name: 'Fix M short', entrants: 5, seats: 5, startStack: 100000, levelSecs: 600,
+      blindSchedule: [{ level: 1, sb: 10, bb: 20, ante: 0, secs: 600 }] });
+    const sess = await mttVideoStart(ctx, entry);
+    mttPuts(sess, [{ seat: 0, stack: 100 }, { seat: 1, stack: 100000 }, { seat: 2, stack: 100000 }, { seat: 3, stack: 100000 }, { seat: 4, stack: 100000 }]);
+    for (const s of [1, 2, 4]) sess.bots.get(s).bot.decide = () => ({ action: 'fold' });
+    sess.bots.get(3).bot.decide = (st, legal) => (legal.canRaise ? { action: 'raise', amount: 1000 } : { action: 'fold' });
+    sess.heroAuto = null;
+    let heroActed = null;
+    const origActed = sess.handlers.acted;
+    sess.handlers.acted = async (p, sn, pre) => { if (p.seat === 0) heroActed = { action: p.action, amount: p.amount, allIn: !!p.allIn, toAmount: p.toAmount }; return origActed(p, sn, pre); };
+    sess.startNextHand();
+    await waitFor(() => { const d = dbg(); return d && d.heroTurn; }, 8000, 'M2 hero turn');
+    await delay(120);
+    const btn = document.getElementById('act-check');
+    const btnTxt = btn ? btn.textContent.trim() : '';
+    const smallTxt = btn && btn.querySelector ? (btn.querySelector('small') || {}).textContent : '';
+    await shot('mttfix-M2-shortcall', 60);
+    out.M.short = { btnTxt, smallTxt };
+    if (!/^Call 100/.test(btnTxt)) errors.push(`mttfix M2: call button "${btnTxt}" (expected "Call 100")`);
+    if (/1,000/.test(btnTxt)) errors.push('mttfix M2: button promises a 1,000 call the hero cannot make');
+    if (!/all-in/i.test(String(smallTxt))) errors.push(`mttfix M2: all-in hint missing ("${smallTxt}")`);
+    clickEl('#act-check');
+    await waitHand(sess, 'M2 hand done');
+    out.M.short.heroActed = heroActed;
+    if (!heroActed || heroActed.action !== 'call') errors.push(`mttfix M2: hero action ${JSON.stringify(heroActed)}`);
+    else if (Number(heroActed.amount) !== 100) errors.push(`mttfix M2: hero put in ${heroActed.amount} instead of 100`);
+    else if (!heroActed.allIn) errors.push('mttfix M2: the 100 call should be all-in');
+    collectSessionErrors(sess, errors);
+  } catch (e) { errors.push('mttfix M2: ' + ((e && e.stack) || e)); }
+  try { if (S() && !S().closed) await leaveTableFully(ctx); await delay(200); } catch (e) { /* ignore */ }
+
+  // ══ M3: split pot of 125 in the real result panel — "You win 62 (split)" + "X wins 63 from the main pot"
+  try {
+    const entry = mttVideoEntry({ tag: 'M3', name: 'Fix M split', entrants: 3, seats: 3, startStack: 5000, levelSecs: 600,
+      blindSchedule: [{ level: 1, sb: 25, bb: 50, ante: 0, secs: 600 }] });
+    const sess = await mttVideoStart(ctx, entry);
+    sess.bots.get(1).bot.decide = () => ({ action: 'fold' });
+    sess.bots.get(2).bot.decide = (st, legal) => (legal.canCheck ? { action: 'check' } : legal.canCall ? { action: 'call' } : { action: 'fold' });
+    sess.heroAuto = (legal) => (legal.canCheck ? { action: 'check' } : legal.canCall ? { action: 'call' } : { action: 'fold' });
+    sess.heroAutoDelay = 25;
+    const pops = [...uiPops([1, 2, 0], { 0: ['2c', '3c'], 1: ['4c', '5d'], 2: ['6d', '7d'] }, ['Ts', 'Js', 'Qs', 'Ks', 'As'])];
+    sess.table.rng = mttShuffleRng(pops);
+    sess.startNextHand();
+    await waitHand(sess, 'M3 hand done');
+    await delay(220);
+    const dr = uiResultDom();
+    await shot('mttfix-M3-split', 80);
+    out.M.split = { result: dr, wins: dbg().lastWinInfo };
+    const lines = dr ? dr.lines : [];
+    if (!dr || !/^You win 62 \(split\)$/.test(dr.title)) errors.push(`mttfix M3: title "${dr && dr.title}" (expected "You win 62 (split)")`);
+    if (!lines.includes('from the main pot')) errors.push(`mttfix M3: main pot line missing (${lines.join(' | ')})`);
+    if (!lines.some((l) => /wins 63 from the main pot$/.test(l))) errors.push(`mttfix M3: other winner line should read 63 (${lines.join(' | ')})`);
+    if (lines.some((l) => /wins 62 from the main pot/.test(l))) errors.push('mttfix M3: 62 + 62 double rounding still shown');
+    if (!lines.some((l) => /^With /.test(l))) errors.push('mttfix M3: hand name line missing');
+    // unused board cards are dimmed, the winning ones keep the highlight
+    const dim = document.querySelectorAll('#hud-result .rs-row.board .pcard.dim').length;
+    const win = document.querySelectorAll('#hud-result .rs-row.board .pcard.win').length;
+    out.M.split.boardDim = dim; out.M.split.boardWin = win;
+    if (win !== 5) errors.push(`mttfix M3: highlighted board cards ${win} (royal flush on the board → all 5 win)`);
+    if (dim !== 0) errors.push(`mttfix M3: ${dim} board cards dimmed although all five play`);
+    collectSessionErrors(sess, errors);
+  } catch (e) { errors.push('mttfix M3: ' + ((e && e.stack) || e)); }
+  try { if (S() && !S().closed) await leaveTableFully(ctx); await delay(200); } catch (e) { /* ignore */ }
+
+  // ══ B: break overlay — result dismissed, Skip break button, resumes afterwards
+  try {
+    const entry = mttVideoEntry({ tag: 'B', name: 'Fix B break', entrants: 5, seats: 5, startStack: 50000, levelSecs: 300,
+      blindSchedule: [{ level: 1, sb: 100, bb: 200, ante: 0, secs: 300 }, { level: 2, sb: 150, bb: 300, ante: 30, secs: 300 }],
+      breakEveryLevels: 1, breakSecs: 300, breakSkip: false });
+    const sess = await mttVideoStart(ctx, entry);
+    sess.setTurbo(true, 0.2);
+    sess.clockPerHand = 310;
+    for (const s of [1, 2, 3, 4]) sess.bots.get(s).bot.decide = (st, legal) => (legal.canCheck ? { action: 'check' } : legal.canCall ? { action: 'call' } : { action: 'fold' });
+    sess.heroAuto = () => ({ action: 'fold' }); sess.heroAutoDelay = 25;
+    sess.startNextHand();
+    await waitHand(sess, 'B hand 1');
+    await waitFor(() => { const d = dbg(); return d && d.break && d.break.active; }, 5000, 'B break active');
+    await delay(220);
+    const dB = dbg();
+    const resGone = uiResultDom() == null;
+    const skipBtn = document.getElementById('act-skipbreak');
+    const skipVisible = visible(skipBtn);
+    const txt = ((document.getElementById('act-between-txt') || {}).textContent || '').trim();
+    const hand0 = dB.handNo;
+    await delay(420);
+    const stillBreak = dbg().break.active === true && dbg().handNo === hand0;
+    await shot('mttfix-B-break', 80);
+    clickEl('#act-skipbreak');
+    await waitFor(() => { const d = dbg(); return d && !d.break.active && d.handNo > hand0; }, 8000, 'B next hand after Skip break');
+    await delay(150);
+    const lvl2 = dbg().activeLevel && dbg().activeLevel.level;
+    const chatTxt = (sess.hud.chatLog || []).length;
+    out.B = { active: !!dB.break.active, resGone, skipVisible, txt, stillBreak, handAfter: dbg().handNo, levelAfter: lvl2 };
+    if (!resGone) errors.push('mttfix B: the result panel hides the break overlay');
+    if (!skipVisible) errors.push('mttfix B: Skip break button not visible');
+    if (!/Break/.test(txt)) errors.push(`mttfix B: break text "${txt}"`);
+    if (!stillBreak) errors.push('mttfix B: break did not hold (hand started during the break)');
+    if (!(dbg().handNo > hand0)) errors.push('mttfix B: play did not resume after Skip break');
+    if (lvl2 !== 2) errors.push(`mttfix B: active level after the break ${lvl2} (expected 2)`);
+    collectSessionErrors(sess, errors);
+  } catch (e) { errors.push('mttfix B: ' + ((e && e.stack) || e)); }
+  try { if (S() && !S().closed) await leaveTableFully(ctx); await delay(200); } catch (e) { /* ignore */ }
+
+  // ══ C: seat panels — timer bar class, no overlap with the pot, follow the camera; T bits on the same table
+  try {
+    const schedC = [1, 2, 3, 4, 5, 6].map((l) => ({ level: l, sb: 100 * l, bb: 200 * l, ante: l >= 2 ? 10 * l : 0, secs: 1800 }));
+    const entry = mttVideoEntry({ tag: 'C', name: 'Fix C panels', entrants: 5, seats: 5, startStack: 50000, levelSecs: 1800,
+      blindSchedule: schedC, breakEveryLevels: 3, breakSecs: 300, breakSkip: true });
+    const sess = await mttVideoStart(ctx, entry);
+    sess.setTurbo(true, 0.24);
+    sess.botThinkScale = 0.6;
+    for (const s of [1, 2, 3, 4]) sess.bots.get(s).bot.decide = (st, legal) => (legal.canRaise && legal.curBet === 0 && legal.street !== 'preflop' && legal.minRaiseTo < 300 ? { action: 'raise', amount: legal.minRaiseTo } : (legal.canCheck ? { action: 'check' } : legal.canCall ? { action: 'call' } : { action: 'fold' }));
+    const autoC = (legal) => (legal.canCheck ? { action: 'check' } : (legal.canCall && Number(legal.callAmount) <= 600 ? { action: 'call' } : { action: 'fold' }));
+    sess.heroAuto = null;
+    const potZone = () => { const p = sess.potScreenPos(); return p ? { l: p.x - 78, r: p.x + 78, t: p.y - 30, b: p.y + 34 } : null; };
+    const panelVsPot = () => { const pz = potZone(); if (!pz) return { pz: null, hits: [] }; const hits = uiDomPanels().filter((x) => !(x.rect.r <= pz.l + 1 || x.rect.l >= pz.r - 1 || x.rect.b <= pz.t + 1 || x.rect.t >= pz.b - 1)).map((x) => `seat ${x.seat} "${x.action}" ${JSON.stringify(x.rect)}`); return { pz, hits }; };
+    sess.startNextHand();
+    // hero's turn: the hero's seat panel carries the timer bar (.timing)
+    await waitFor(() => { const d = dbg(); return d && d.heroTurn; }, 10000, 'C hero turn');
+    await delay(160);
+    const heroPanel = document.querySelector('#seat-overlay .sp[data-seat="0"]');
+    const timingCls = !!(heroPanel && heroPanel.classList.contains('timing'));
+    const barDisplay = heroPanel ? getComputedStyle(heroPanel.querySelector('.sp-bar')).display : 'none';
+    const turnPot = panelVsPot();
+    await shot('mttfix-C-turn', 40);
+    sess.heroAuto = autoC; sess.heroAutoDelay = 60;
+    clickEl('#act-check');
+    await waitHand(sess, 'C hand done');
+    await delay(260);
+    const panelsEnd = uiDomPanels();
+    const endPot = panelVsPot();
+    await shot('mttfix-C-end', 80);
+    // camera: move the world camera to 'wide' and see the panels follow the heads
+    const before = uiDomPanels().map((x) => `${x.seat}:${x.rect.l},${x.rect.t}`).join(' | ');
+    try { app.store.world.setCameraPreset('wide'); } catch (e) { /* ignore */ }
+    await delay(900);
+    const after = uiDomPanels().map((x) => `${x.seat}:${x.rect.l},${x.rect.t}`).join(' | ');
+    const afterVsPot = panelVsPot();
+    const anchorErr = [];
+    for (const p of uiDomPanels()) {
+      const a = sess.seatScreenPos(p.seat);
+      if (!a) continue;
+      const cx = (p.rect.l + p.rect.r) / 2, cy = (p.rect.t + p.rect.b) / 2;
+      const d = Math.hypot(cx - a.x, cy - a.y);
+      if (d > 90) anchorErr.push(`seat ${p.seat} panel ${Math.round(d)}px from the projected head`);
+    }
+    await shot('mttfix-C-wide', 60);
+    try { app.store.world.setCameraPreset('hero'); } catch (e) { /* ignore */ }
+    await delay(700);
+    const back = uiDomPanels().map((x) => `${x.seat}:${x.rect.l},${x.rect.t}`).join(' | ');
+    out.C = { timingCls, barDisplay, turnPot, endPot, before, after, back, afterVsPot, anchorErr, panelsEndCount: panelsEnd.length };
+    if (!timingCls) errors.push('mttfix C: hero seat panel has no .timing class during the turn (timer bar stays hidden)');
+    if (barDisplay === 'none') errors.push('mttfix C: seat timer bar is not displayed');
+    if (turnPot.hits.length) errors.push(`mttfix C: seat panel covers the pot during the turn: ${turnPot.hits.join(' ; ')}`);
+    if (endPot.hits.length) errors.push(`mttfix C: seat panel covers the pot at hand end (e.g. Show / Wins): ${endPot.hits.join(' ; ')}`);
+    if (afterVsPot.hits.length) errors.push(`mttfix C: seat panel covers the pot with the wide camera: ${afterVsPot.hits.join(' ; ')}`);
+    if (before === after) errors.push('mttfix C: seat panels did not follow the camera move (positions identical before/after)');
+    if (anchorErr.length) errors.push(`mttfix C: panels off their anchors after the camera move: ${anchorErr.join(' ; ')}`);
+    // ── T on the same table: typography, no empty player-list block, last-hand auto refresh, My PKR chips
+    const m = uiHudMetrics();
+    const fit = uiInfoFit();
+    const pl = document.getElementById('hud-players');
+    const rowsEls = Array.from(document.querySelectorAll('#hud-players .pl-row'));
+    let gapBelow = null;
+    if (pl && rowsEls.length) { const pr = pl.getBoundingClientRect(); const lr = rowsEls[rowsEls.length - 1].getBoundingClientRect(); gapBelow = Math.round(pr.bottom - lr.bottom); }
+    const inMtt = /Hold|Omaha/i;
+    out.T = { metrics: { compact: { rc: m.rightcol, chat: m.chat, plFont: m.plFont, infoFont: m.infoFont }, normal: { rc: m.normal ? null : null } }, fit, gapBelow, plH: m.players && m.players.h, infoH: m.info && m.info.h };
+    if (!(m.plFont >= 9.4 && m.plFont <= 9.8)) errors.push(`mttfix T: player-list font ${m.plFont}px (expected ~9.6px)`);
+    if (!(m.infoFont >= 9.0 && m.infoFont <= 9.4)) errors.push(`mttfix T: table-info font ${m.infoFont}px (expected ~9.2px)`);
+    if (gapBelow != null && gapBelow > 26) errors.push(`mttfix T: ${gapBelow}px empty space under the player list`);
+    for (const r of fit) { if (r.clipV) errors.push(`mttfix T: info row "${r.k}" clipped (${r.v})`); if (!r.oneLine) errors.push(`mttfix T: info row "${r.k}" wraps`); }
+    // last-hand tab stays live: switch to it now, play another (fold-out) hand and see it update by itself
+    clickEl('.chat-tab[data-ct="last"]');
+    await delay(150);
+    const lastBefore = ((document.getElementById('last-log') || {}).textContent || '').trim();
+    await shot('mttfix-T-last-before', 40);
+    sess.heroAuto = () => ({ action: 'fold' }); sess.heroAutoDelay = 25;
+    sess.scheduleNextHand(60);
+    await waitFor(() => { const d = dbg(); return d && d.handNo > 1; }, 6000, 'T hand 2 dealt');
+    await waitHand(sess, 'T hand 2 done');
+    await delay(260);
+    const lastAfter = ((document.getElementById('last-log') || {}).textContent || '').trim();
+    const curTitle = (dbg().result && dbg().result.title) || '';
+    await shot('mttfix-T-last-after', 60);
+    out.T.lastBefore = lastBefore.slice(0, 80); out.T.lastAfter = lastAfter.slice(0, 120); out.T.curTitle = curTitle;
+    if (lastAfter === lastBefore) errors.push('mttfix T: the open Last hand tab did not refresh when the new hand ended');
+    if (!lastAfter.includes(curTitle)) errors.push(`mttfix T: Last hand tab does not show the new result "${curTitle}" (${lastAfter.slice(0, 80)})`);
+    clickEl('.chat-tab[data-ct="chat"]');
+    collectSessionErrors(sess, errors);
+    // My PKR after an MTT hand: deltas in whole chips, no $
+    const hands = (app.store.hands || []).slice(-3);
+    const mttEntryRec = hands.find((h) => h.mode === 'chips');
+    out.T.mode = mttEntryRec ? mttEntryRec.mode : null;
+    if (!mttEntryRec) errors.push('mttfix T: no tournament hand entry with mode "chips" recorded');
+    try {
+      await leaveTableFully(ctx); await delay(250);
+      await app.navigate('mypkr', {}, { force: true }); await delay(450);
+      const rowTxt = Array.from(document.querySelectorAll('#mp-hands .hh-row')).slice(0, 4).map((r) => ({ text: r.textContent.trim().slice(0, 120), title: r.title || '' }));
+      const dollarRows = rowTxt.filter((r) => /\$/.test(r.text));
+      const best = Array.from(document.querySelectorAll('#mp-stats .stat')).map((d) => d.textContent.trim()).filter((t) => /Biggest pot/i.test(t));
+      await shot('mttfix-mypkr', 80);
+      out.T.mypkr = { rows: rowTxt, dollarRows: dollarRows.length, best };
+      if (dollarRows.length) errors.push(`mttfix T: My PKR shows "$" on tournament hands: ${JSON.stringify(dollarRows.slice(0, 2))}`);
+      if (best.some((t) => /\$/.test(t))) errors.push(`mttfix T: My PKR Biggest pot shows "$" for tournament chips: ${best.join(' | ')}`);
+      await app.navigate('lobby', {}, { force: true }); await delay(200);
+    } catch (e2) { errors.push('mttfix T mypkr: ' + ((e2 && e2.stack) || e2)); }
+  } catch (e) { errors.push('mttfix C/T: ' + ((e && e.stack) || e)); }
+  try { if (S() && !S().closed) await leaveTableFully(ctx); await delay(200); } catch (e) { /* ignore */ }
+  return out;
+}
+
+function interpBarOk(barVisible, toggleText) { return !!(barVisible && /I'm back/.test(String(toggleText))); }
 
 function ordinal(n) {
   const s = ['th', 'st', 'nd', 'rd'];
@@ -5301,6 +5707,7 @@ export async function runTest(app) {
     else if (script === 'mttdeep') extra = await runMttDeep(ctx);
     else if (script === 'mttvideo') extra = await runMttVideo(ctx);
     else if (script === 'mttui') extra = await runMttUi(ctx);
+    else if (script === 'mttfix') extra = await runMttFix(ctx);
     else if (script === 'checks') extra = await runChecks(ctx);
     else if (script === 'singleplayer') extra = await runSinglePlayer(ctx);
     else if (script === 'fidelity') extra = await runFidelity(ctx);

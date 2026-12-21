@@ -1,6 +1,6 @@
 // PKR — MY PKR screen: player card, statistics, last 30 hands.
 import { store, on, emit, getBankroll } from '../store.js';
-import { $, h, esc, fmtMoney, fmtMoney2, fmtSigned, fmtNum, fmtTime, fmtDate, flagBadge, cardEl, nextFrame, toast } from './widgets.js';
+import { $, h, esc, fmtMoney, fmtMoney2, fmtSigned, fmtSignedChips, fmtNum, fmtTime, fmtDate, flagBadge, cardEl, nextFrame, toast } from './widgets.js';
 import { avatarSVG } from './avatarArt.js';
 import { legacyViewOf } from './lookCatalog.js';
 import { VARIANT_INFO } from './lobbyData.js';
@@ -46,7 +46,8 @@ export function refreshMyPkr() {
       statTile('Hands won', fmtNum(st.handsWon), 'green'),
       statTile('Win rate', pct(st.handsWon, st.handsPlayed), '', 'of hands'),
       statTile('Showdowns won', fmtNum(st.showdownsWon)),
-      statTile('Biggest pot', st.biggestPot ? fmtMoney(st.biggestPot) : '—', 'gold'),
+      // F3: cash pots are money; tournament pots are chips (no $, no fractions)
+      statTile('Biggest pot', Number(st.biggestPot) > 0 ? fmtMoney(st.biggestPot) : (Number(st.biggestPotChips) > 0 ? fmtNum(Math.round(st.biggestPotChips)) + ' chips' : '—'), 'gold'),
       statTile('Sit & Go played', fmtNum(st.sngPlayed)),
       statTile('Sit & Go won', fmtNum(st.sngWon), 'gold'),
       statTile('Tournaments played', fmtNum(st.mttPlayed)),
@@ -67,13 +68,14 @@ export function refreshMyPkr() {
     for (const e of hands) {
       const delta = Number(e.heroDelta) || 0;
       const cls = delta > 0.004 ? 'r-win' : (delta < -0.004 ? 'r-loss' : 'r-even');
+      const chipMode = e.mode === 'chips' || !!e.chips;      // F3: tournament hands in chips (no $, no fractions)
       const row = h('div', { class: 'hh-row' });
       row.append(
         h('span', { text: fmtTime(e.ts) }),
         h('span', { text: e.table || '—' }),
         h('span', { text: (VARIANT_INFO[e.variant] && VARIANT_INFO[e.variant].short) || e.variant || '—' }),
         h('span', { text: e.stakes || '—' }),
-        h('span', { class: cls, text: fmtSigned(delta) }),
+        h('span', { class: cls, text: chipMode ? fmtSignedChips(delta) : fmtSigned(delta) }),
         h('span', { class: 'hh-cards' }, ...(e.heroCards || []).map((c) => cardEl(c, 'sm'))),
         h('span', { class: 'hh-cards' }, ...(e.board || []).map((c) => cardEl(c, 'sm'))),
       );

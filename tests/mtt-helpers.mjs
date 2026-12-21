@@ -116,6 +116,14 @@ export function makeFakeHud() {
     seatTimer(seat, on) { this.seatTimers.push([seat, !!on]); },
     clearSeatPanels() { this.seatActs.length = 0; this.seatEquityNow = {}; this.seatCardsMap = {}; this.calls.push(['clearSeatPanels']); },
     setLastHand(m) { this.lastHandModel = m; },
+    // F3: persistent sit-out control, action clear, break panel, panel pruning
+    setSitOut(on) { this.sitOut = !!on; this.sitOutCalls.push(!!on); this.calls.push(['setSitOut', !!on]); },
+    clearAction() { this.actionCleared = (this.actionCleared || 0) + 1; this.actionState = null; this.heroTurn = false; this.calls.push(['clearAction']); },
+    showBreak(o) { this.breaks = this.breaks || []; this.breaks.push(o); this.between.push({ sitOut: false, text: 'Break', breakInfo: o }); this.calls.push(['showBreak', o && o.secs]); },
+    updateBreak(secs) { this.breakSecs = secs; },
+    pruneSeatPanels(live) { this.pruned = (this.pruned || 0) + 1; this.calls.push(['pruneSeatPanels', live]); },
+    visibleSeatPanels() { return []; },
+    sitOutCalls: [],
     showBanner(o) { this.banners.push(o); this.calls.push(['showBanner', o.text]); },
     hideBanner() {},
     chatLine(kind, who, text, cards) { this.chat.push({ kind, who, text, cards: cards ? cards.slice() : null }); this.calls.push(['chat', kind, who, text]); },
@@ -172,7 +180,7 @@ export async function makeSession(op = {}) {
     if (bot) bot.decide = () => ({ action: 'fold' });
     botMap.set(i, { bot, persona, name: nm, flag: persona.flag || 'gb', avatar: null, botId: i });
   }
-  const table = new eng.PokerTable({ variant, seats: engineSeats, blinds, ante, maxSeats, rng: mulberry32(seed + 2024) });
+  const table = new eng.PokerTable({ variant, seats: engineSeats, blinds, ante, maxSeats, rng: mulberry32(seed + 2024), chipStep: kind === 'cash' ? 0.01 : 1 });
   const world = makeFakeWorld();
   store.world = world; store.worldAvailable = true;
   store.settings = normalizeSettings({});

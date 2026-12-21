@@ -56,13 +56,21 @@ export function fmtSigned(n) {
 export function fmtChips(n) {
   return Math.round(Number(n) || 0).toLocaleString('en-US');
 }
-/** Tournament chip shorthand for blinds/antes: 10000 -> "10K", 12500 -> "12.5K", 2500 -> "2.5K", 500 -> "500". */
+/**
+ * Tournament chip shorthand for blinds/antes, exact to 2 decimals where needed (never 1,250 -> "1.3K"):
+ * 10000 -> "10K", 12500 -> "12.5K", 1250 -> "1.25K", 10250 -> "10.25K", 2500 -> "2.5K", 500 -> "500".
+ */
 export function fmtChipsShort(n) {
   const v = Math.round(Number(n) || 0);
   const a = Math.abs(v);
-  if (a >= 1000000) return (Math.round(v / 100000) / 10) + 'M';
-  if (a >= 1000) return (Math.round(v / 100) / 10) + 'K';
+  if (a >= 1000000) { const k = Math.round((v / 1000000) * 100) / 100; return (k % 1 === 0 ? k.toFixed(0) : String(k)) + 'M'; }
+  if (a >= 1000) { const k = Math.round((v / 1000) * 100) / 100; return (k % 1 === 0 ? k.toFixed(0) : String(k)) + 'K'; }
   return String(v);
+}
+/** Signed tournament chips: +1,250 / -1,250 (no currency sign, no fractions). */
+export function fmtSignedChips(n) {
+  const v = Math.round(Number(n) || 0);
+  return (v > 0 ? '+' : v < 0 ? '-' : '') + Math.abs(v).toLocaleString('en-US');
 }
 /** Clock countdown: 32 -> "32s", 317 -> "5m 17s", 298 -> "4m 58s". */
 export function fmtCountdown(sec) {

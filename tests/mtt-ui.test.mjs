@@ -50,8 +50,12 @@ test('G10: hero wins without showdown → Show turns the hero cards face-up (exi
   assert.equal(shown.session.lastShowChoice.show, true);
   assert.deepEqual(shown.world.revealCalls.filter((c) => c.seat === 0).length, 1, 'world.revealHole(hero) exactly once');
   const shownText = shown.hud.chat.map((c) => c.text).join(' | ');
-  assert.match(shownText, /Hero shows/, 'chat: Hero shows [cards]');
-  assert.ok(shown.hud.chat.some((c) => /Hero shows/.test(c.text) && Array.isArray(c.cards) && c.cards.length === 2), 'mini cards in the chat line');
+  assert.match(shownText, /Hero shows/, 'chat: Hero shows');
+  // F3: after Show the cards are NOT repeated as mini cards in the chat line or on a seat panel
+  const showLineChat = shown.hud.chat.find((c) => /Hero shows/.test(c.text)) || {};
+  assert.ok(!showLineChat.cards || showLineChat.cards.length === 0, 'no second copy of the cards in the chat line');
+  const scm = shown.hud.seatCardsMap || {};
+  assert.ok(!(scm[0] && scm[0].length), 'no hero seat card row after Show');
   assert.deepEqual(shown.hud.resultResolved.at(-1)[0], true);
   assert.ok(shown.model.lines.some((l) => l.text === 'You show'));
   assert.equal(shown.session.lastWinInfo.amount, 75000);

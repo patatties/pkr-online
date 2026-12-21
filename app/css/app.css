@@ -1407,7 +1407,7 @@ img{ -webkit-user-drag:none; }
 /* G14: temporary per-seat panels around the table (2D overlay) */
 .seat-overlay{ position:absolute; inset:0; overflow:hidden; pointer-events:none; z-index:6; }
 .sp{
-  position:absolute; transform:translate(-50%, -100%) translateY(-3px);
+  position:absolute; transform:none; will-change:left,top;
   display:flex; flex-direction:column; align-items:center; gap:.06rem; padding:.14rem .42rem .18rem;
   border-radius:.5rem; background:rgba(4,22,29,.88); border:1px solid var(--line-soft);
   box-shadow:0 .4rem 1rem rgba(0,0,0,.45); max-width:10rem;
@@ -1472,3 +1472,30 @@ img{ -webkit-user-drag:none; }
 #table-root.hud-compact .hud-banner{ top:3.95rem; padding:.5rem .95rem .55rem; }
 #table-root.hud-compact .hud-banner .bn-title{ font-size:.9rem; }
 #table-root.hud-compact .hud-notice{ bottom:12.9rem; font-size:.68rem; }
+
+
+/* F3 — result panel polish: unused cards dimmed (board + own hand), persistent "I'm back" control, break panel */
+.rs-row .pcard.dim{ opacity:.3; filter:saturate(.35); }
+.hud-result .rs-line[data-line="show"]{ color:var(--muted); }
+.hud-sitback{
+  position:absolute; left:50%; bottom:12.4rem; transform:translateX(-50%); z-index:12;
+  display:flex; align-items:center; gap:.7rem; padding:.3rem .45rem .3rem .9rem; border-radius:.7rem;
+  background:linear-gradient(180deg, rgba(10,40,49,.95), rgba(2,17,23,.97)); border:1px solid var(--line-bright);
+  box-shadow:0 .8rem 1.8rem rgba(0,0,0,.5); font-size:.76rem; color:var(--text); pointer-events:auto;
+}
+.hud-sitback .sb-txt{ color:var(--muted); }
+.hud-sitback .btn{ height:1.9rem; font-size:.7rem; padding:0 .9rem; }
+#table-root.hud-compact .hud-sitback{ bottom:11.6rem; font-size:.72rem; }
+.act-between.is-break .ab-txt{ color:var(--gold); }
+
+/* F3 — G14/G19 typography of the compact tournament profile: readable sizes + no empty block under the list */
+#table-root.hud-compact .hud-info{ font-size:.685rem; }                 /* 9.2 px at 1280×800 (root 13.44 px) */
+#table-root.hud-compact .pl-row{ font-size:.715rem; }                  /* 9.6 px */
+#table-root.hud-compact .hud-players.many .pl-row{ font-size:.685rem; }
+#table-root.hud-compact .hud-rightcol{ bottom:auto; max-height:calc(100% - 21.5rem); }
+#table-root.hud-compact .hud-players{ flex:0 1 auto; }
+
+#table-root .strip-btn.on{ color:var(--gold); border-color:rgba(230,187,92,.55); }
+
+/* F3: seat panels whose avatar is off-screen (event close-up on another seat) are hidden, not clamped */
+.sp.offscreen{ display:none; }
