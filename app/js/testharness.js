@@ -842,7 +842,7 @@ async function runHud(ctx) {
   }, 90000, 'between hands');
   await delay(200);
   // hand history tab
-  const htab = document.querySelector('.chat-tab[data-ct="history"]');
+  const htab = document.querySelector('.chat-tab[data-ct="actions"]') || document.querySelector('.chat-tab[data-ct="history"]');
   if (htab) { htab.click(); await delay(200); await shot('hud-history', 90); }
   const ctab = document.querySelector('.chat-tab[data-ct="chat"]');
   if (ctab) ctab.click();
@@ -1283,6 +1283,7 @@ async function runMttVideo(ctx) {
       winInfo: w.winInfo, revealInfo, showdownInfo, revealsBeforeFlop, iReveal, iFlop, iAward,
       finalStacks: st.seats.map((x) => x.stack), payouts: (ops.filter((o) => o.m === 'awardPot').map((o) => o.args)),
       chatTail: sysLines.slice(-8), banner: sess.lastBanner ? sess.lastBanner.text : null,
+      result: sess.lastResult ? { title: sess.lastResult.title, kind: sess.lastResult.kind, lines: (sess.lastResult.lines || []).map((l) => `${l.cls}:${l.text}`), winCards: (sess.lastResult.winCards || []).length } : null,
     };
     if (!(w.winInfo && Math.round(w.winInfo.amount * 100) === 18376800)) errors.push(`mttvideo A: payout ${w.winInfo && w.winInfo.amount} != 183,768`);
     if (!(w.winInfo && w.winInfo.winners && w.winInfo.winners.length === 1 && w.winInfo.winners[0] === 2)) errors.push(`mttvideo A: winner ${w.winInfo && w.winInfo.winners} != seat 2 (A♣3♣)`);
@@ -1294,7 +1295,8 @@ async function runMttVideo(ctx) {
     if (!(revealInfo && revealInfo.field === 5)) errors.push(`mttvideo A: all-in player dropped from the field during the hand (${revealInfo && revealInfo.field})`);
     if (!(iFlop >= 0 && iAward > iFlop)) errors.push('mttvideo A: payout not after the board');
     if (revealsBeforeFlop.length !== 2) errors.push(`mttvideo A: ${revealsBeforeFlop.length} revealHole calls before the flop, expected 2 (${revealsBeforeFlop})`);
-    if (!/wins 183,768/.test(String(sess.lastBanner && sess.lastBanner.text))) errors.push(`mttvideo A: banner "${sess.lastBanner && sess.lastBanner.text}"`);
+    const aLines = ((sess.lastResult && sess.lastResult.lines) || []).map((l) => l.text).join(' | ');
+    if (!/wins 183,768 from the main pot/.test(aLines)) errors.push(`mttvideo A: result lines "${aLines}" (expected '… wins 183,768 from the main pot')`);
     if (!(showdownInfo && showdownInfo.reveals.some((x) => /Two Pair/i.test(x)))) errors.push(`mttvideo A: showdown hand name missing (${showdownInfo && showdownInfo.reveals})`);
     collectSessionErrors(sess, ctx.errors);
     await leaveTableFully(ctx);
@@ -1572,6 +1574,502 @@ async function runMttVideo(ctx) {
 
   return out;
 }
+
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 'mttui' — TRACK 2 interface scenarios E–J against the real product (Electron + real world + real
+// HUD): E Show / Don't show choice, F all-in AA vs KK with public win percentages, G result panel
+// with main/side pot + winning five, H preselection row, I dynamic seat panels (5/6/10 seats),
+// J chat mini cards + Last hand / Actions tabs. Also measures the compact tournament HUD (G19-UI)
+// and the table-info row fit (G8-UI).
+// ═════════════════════════════════════════════════════════════════════════════
+const UI_RANK = '23456789TJQKA', UI_SUIT = 'cdhs';
+
+function uiPops(order, hole, board) {
+  // order: deal order (left of button … button); hole: {seat: [c1, c2]}; board: [flop3, turn, river]
+  const pops = [];
+  for (let r = 0; r < 2; r++) for (const seat of order) pops.push(mttCard(hole[seat][r]));
+  for (const c of board) pops.push(mttCard(c));
+  return pops;
+}
+function uiDomPanels() {
+  const root = document.getElementById('table-root');
+  if (!root) return [];
+  return $$('.sp', root).filter((el) => el.classList.contains('show')).map((el) => {
+    const r = el.getBoundingClientRect();
+    return { seat: Number(el.dataset.seat), action: ((el.querySelector('.sp-action') || {}).textContent || '').trim(), eq: ((el.querySelector('.sp-eq') || {}).textContent || '').trim(), cards: el.querySelectorAll('.sp-cards .pcard').length, rect: { l: Math.round(r.left), t: Math.round(r.top), r: Math.round(r.right), b: Math.round(r.bottom) } };
+  });
+}
+function uiRect(el) { if (!el || !el.getBoundingClientRect) return null; const r = el.getBoundingClientRect(); return { l: Math.round(r.left), t: Math.round(r.top), r: Math.round(r.right), b: Math.round(r.bottom), w: Math.round(r.width), h: Math.round(r.height) }; }
+function uiOverlap(a, b) { if (!a || !b) return false; return !(a.r <= b.l + 1 || b.r <= a.l + 1 || a.b <= b.t + 1 || b.b <= a.t + 1); }
+function uiResultDom() {
+  const el = document.getElementById('hud-result');
+  if (!el || el.classList.contains('hidden')) return null;
+  return {
+    cls: el.className,
+    title: ((el.querySelector('.rs-title') || {}).textContent || '').trim(),
+    lines: $$('.rs-line', el).map((l) => l.textContent.trim()).filter(Boolean),
+    showLine: ((el.querySelector('.rs-line[data-line="show"]') || {}).textContent || '').trim(),
+    win5: $$('.rs-row.win5 .pcard', el).length,
+    own: $$('.rs-row.own .pcard', el).length,
+    ownBacks: $$('.rs-row.own .pcard.back', el).length,
+    board: $$('.rs-row.board .pcard', el).length,
+    boardWin: $$('.rs-row.board .pcard.win', el).length,
+    choice: !!el.querySelector('#rs-choice'),
+    rect: uiRect(el),
+  };
+}
+function uiInfoFit() {
+  const root = document.getElementById('table-root');
+  const rows = $$('.hud-info .row', root).map((row) => {
+    const k = row.querySelector('.k'), v = row.querySelector('.v');
+    const kr = k ? k.getBoundingClientRect() : null, vr = v ? v.getBoundingClientRect() : null;
+    return { k: k ? k.textContent : '', v: v ? v.textContent : '', rowW: Math.round(row.getBoundingClientRect().width), rowSW: row.scrollWidth, clipV: v ? v.scrollWidth > v.clientWidth + 1 : false, oneLine: !!(kr && vr && Math.abs(kr.top - vr.top) < 3), h: Math.round(row.getBoundingClientRect().height) };
+  });
+  return rows;
+}
+function uiHudMetrics() {
+  const root = document.getElementById('table-root');
+  const get = (sel) => uiRect(root.querySelector(sel));
+  const fs = (sel) => { const el = root.querySelector(sel); if (!el) return null; const r = el.getBoundingClientRect(); const txt = el.textContent || ''; const n = Math.max(1, txt.length); return null; };
+  const infoCss = (sel, prop) => { const el = root.querySelector(sel); if (!el) return null; return parseFloat(getComputedStyle(el)[prop]) || null; };
+  return {
+    compact: root.classList.contains('hud-compact'),
+    rightcol: get('#hud-rightcol'), info: get('#hud-info'), players: get('#hud-players'), chat: get('#hud-chat'), action: get('#hud-action'), hero: get('#hud-hero'), strip: get('.hud-strip'),
+    infoFont: infoCss('.hud-info', 'fontSize'), rowFont: infoCss('.hud-info .row', 'fontSize'), plFont: infoCss('.pl-row', 'fontSize'), chatFont: infoCss('.chat-log', 'fontSize'),
+    vw: window.innerWidth, vh: window.innerHeight,
+  };
+}
+
+async function runMttUi(ctx) {
+  const { app, shot, waitFor, errors } = ctx;
+  app.dismissSplash();
+  await delay(200);
+  await ensureProfile(ctx);
+  const ec = await app.engineCheck();
+  if (!ec.ok || !ec.tournament) { errors.push('mttui: engine/tournament not available'); return {}; }
+  const out = { E: {}, F: {}, G: {}, H: {}, I: {}, J: {}, metrics: {} };
+  const S = () => app.store.session;
+  const dbg = () => (S() && S().getDebugState ? S().getDebugState() : {});
+  const waitHand = async (sess, label) => { await mttVideoWaitHand(ctx, sess, label || 'hand done'); clearTimeout(sess.nextHandTimer); };
+  const sysOf = (sess) => { const lines = []; const o = sess.hud.chatLine.bind(sess.hud); sess.hud.chatLine = (k, w, t, c) => { if (k === 'sys') lines.push({ text: String(t), cards: c ? c.length : 0 }); return o(k, w, t, c); }; return lines; };
+  const clickEl = (sel) => { const el = document.querySelector(sel); if (!el) return false; el.click(); return true; };
+  const key = (k) => document.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true }));
+
+  // ══ Scenario E: hero wins without showdown → Show / Don't show ═══════════════════════════════
+  try {
+    const entry = mttVideoEntry({ tag: 'E', name: 'UI E', entrants: 5, seats: 5, startStack: 500000, levelSecs: 300,
+      blindSchedule: [{ level: 1, sb: 12500, bb: 25000, ante: 2500, secs: 300 }] });
+    const sess = await mttVideoStart(ctx, entry);
+    const sys = sysOf(sess);
+    mttPuts(sess, [{ seat: 0, stack: 507384 }, { seat: 1, stack: 500000 }, { seat: 2, stack: 500000 }, { seat: 3, stack: 500000 }, { seat: 4, stack: 500000 }]);
+    const deal = async (hero1, hero2, tag) => {
+      for (const s of [1, 2, 3, 4]) sess.bots.get(s).bot.decide = () => ({ action: 'fold' });
+      sess.heroAuto = (legal) => (legal.canRaise ? { action: 'raise', amount: legal.minRaiseTo } : { action: 'fold' });
+      sess.heroAutoDelay = 40;
+      sess.table.rng = mttShuffleRng(uiPops([1, 2, 3, 4, 0], { 0: [hero1, hero2], 1: ['2c', '3d'], 2: ['4c', '5d'], 3: ['6c', '8d'], 4: ['Tc', 'Jd'] }, ['2h', '3s', '4h', '5s', '6h']));
+      sess.startNextHand();
+    };
+    // E1: click Show
+    sess.showDecisionMs = 6000;
+    await deal('8c', '8h', 'E1');
+    await waitFor(() => { const s = app.getState().session; return s && s.showPending; }, 12000, 'E1 show choice pending');
+    await delay(220);
+    const e1Choice = uiResultDom();
+    const e1OwnBacks = e1Choice ? e1Choice.ownBacks : 0;
+    await shot('mttui-E-choice', 180);
+    const e1Clicked = clickEl('#rs-show');
+    await waitFor(() => { const s = app.getState().session; return s && !s.showPending; }, 4000, 'E1 answered');
+    await waitHand(sess, 'E1 hand done');
+    await delay(120);
+    const e1After = uiResultDom();
+    const e1Panel = uiDomPanels().find((x) => x.seat === 0) || null;
+    const e1Chat = sys.slice(-4);
+    await shot('mttui-E-shown', 200);
+    const d1 = dbg();
+    out.E.show = { choice: e1Choice, ownBacksBefore: e1OwnBacks, clicked: e1Clicked, after: e1After, panel: e1Panel, chat: e1Chat, showChoice: d1.lastShowChoice, reveals: d1.shownSeats, win: d1.lastWinInfo && d1.lastWinInfo.amount };
+    if (!(e1Choice && e1Choice.choice && e1Choice.title === 'You win 75,000')) errors.push(`mttui E: choice panel ${JSON.stringify(e1Choice)}`);
+    if (!(e1Choice && e1Choice.lines.includes('from the main pot'))) errors.push('mttui E: "from the main pot" missing');
+    if (e1Choice && e1OwnBacks !== 2) errors.push(`mttui E: expected 2 card backs before showing, got ${e1OwnBacks}`);
+    if (!e1Clicked) errors.push('mttui E: Show button not clickable');
+    if (!(d1.lastShowChoice && d1.lastShowChoice.show === true)) errors.push(`mttui E: show choice not applied (${JSON.stringify(d1.lastShowChoice)})`);
+    if (!(e1After && /^You show/.test(e1After.showLine))) errors.push(`mttui E: result show line "${e1After && e1After.showLine}"`);
+    if (!(e1After && e1After.own === 2 && e1After.ownBacks === 0)) errors.push('mttui E: own cards not face-up in the result panel after Show');
+    if (!(e1After && e1After.win5 === 0)) errors.push('mttui E: no winning-five row expected on a fold-out win');
+    if (!(e1Panel && e1Panel.cards === 2 && /Show/.test(e1Panel.action))) errors.push(`mttui E: hero seat panel ${JSON.stringify(e1Panel)}`);
+    if (!e1Chat.some((c) => /shows/.test(c.text) && c.cards === 2)) errors.push(`mttui E: chat show line ${JSON.stringify(e1Chat)}`);
+    if (!(d1.lastWinInfo && d1.lastWinInfo.amount === 75000)) errors.push(`mttui E: payout ${d1.lastWinInfo && d1.lastWinInfo.amount}`);
+    // E2: keyboard S → show (second fold-out win)
+    await deal('9c', '9h', 'E2');
+    await waitFor(() => { const s = app.getState().session; return s && s.showPending; }, 12000, 'E2 show choice pending');
+    key('s');
+    await waitFor(() => { const s = app.getState().session; return s && !s.showPending; }, 4000, 'E2 answered by key');
+    await waitHand(sess, 'E2 hand done');
+    await delay(100);
+    const d2 = dbg();
+    out.E.keyShow = { showChoice: d2.lastShowChoice, chat: sys.slice(-3) };
+    if (!(d2.lastShowChoice && d2.lastShowChoice.show === true)) errors.push('mttui E: S key did not show the cards');
+    // E3: no answer → timeout → cards stay hidden
+    sess.showDecisionMs = 260;
+    await deal('7c', '7h', 'E3');
+    await waitFor(() => { const s = app.getState().session; return s && s.showPending; }, 12000, 'E3 show choice pending');
+    await waitFor(() => { const s = app.getState().session; return s && !s.showPending && s.lastShowChoice; }, 5000, 'E3 timeout');
+    await waitHand(sess, 'E3 hand done');
+    await delay(160);
+    const d3 = dbg();
+    const e3After = uiResultDom();
+    await shot('mttui-E-hidden', 200);
+    out.E.timeout = { showChoice: d3.lastShowChoice, after: e3After, chat: sys.slice(-3) };
+    if (!(d3.lastShowChoice && d3.lastShowChoice.show === false)) errors.push('mttui E: timeout did not default to don\'t show');
+    if (!(e3After && e3After.showLine === "You didn't show")) errors.push(`mttui E: result show line after timeout "${e3After && e3After.showLine}"`);
+    if (!(e3After && e3After.ownBacks === 2)) errors.push('mttui E: cards must stay face down after Don\'t show');
+    if (!sys.slice(-6).some((c) => /doesn't show/.test(c.text))) errors.push('mttui E: chat "doesn\'t show" missing');
+    collectSessionErrors(sess, ctx.errors);
+  } catch (e) { errors.push('mttui E: ' + ((e && e.stack) || e)); }
+  try { const sess = S(); if (sess && !sess.closed) await leaveTableFully(ctx); await delay(200); } catch (e) { /* ignore */ }
+
+  // ══ Scenario F: all-in AA vs KK → public win percentages on the seat panels ═════════════════
+  try {
+    const entry = mttVideoEntry({ tag: 'F', name: 'UI F', entrants: 5, seats: 5, startStack: 100000, levelSecs: 300,
+      blindSchedule: [{ level: 1, sb: 1000, bb: 2000, ante: 0, secs: 300 }] });
+    const sess = await mttVideoStart(ctx, entry);
+    const sys = sysOf(sess);
+    mttPuts(sess, [{ seat: 0, stack: 100000 }, { seat: 1, stack: 100000 }, { seat: 2, stack: 100000 }, { seat: 3, stack: 100000 }, { seat: 4, stack: 100000 }]);
+    sess.table.rng = mttShuffleRng(uiPops([1, 2, 3, 4, 0], { 0: ['As', 'Ah'], 1: ['Ks', 'Kh'], 2: ['Qc', 'Jd'], 3: ['Tc', '9d'], 4: ['8c', '7d'] }, ['2c', '5d', '9h', 'Jc', '4s']));
+    for (const s of [3, 4]) sess.bots.get(s).bot.decide = () => ({ action: 'fold' });
+    sess.bots.get(1).bot.decide = (st, legal) => (legal.canRaise ? { action: 'raise', amount: legal.maxRaiseTo } : legal.canCall ? { action: 'call' } : { action: 'fold' });
+    sess.bots.get(2).bot.decide = () => ({ action: 'fold' });
+    sess.heroAuto = (legal) => (legal.canRaise ? { action: 'raise', amount: legal.maxRaiseTo } : { action: 'fold' });
+    sess.heroAutoDelay = 30;
+    const eqSeen = [];
+    const origStreet = sess.handlers.street;
+    sess.handlers.street = async (p, s2, pre) => {
+      const r = await origStreet(p, s2, pre);
+      await delay(90);
+      const d = dbg();
+      eqSeen.push({ ev: 'street', board: (sess.board || []).length, eq: d.equity, panels: uiDomPanels().map((x) => `${x.seat}:${x.action}|${x.eq}|${x.cards}`) });
+      if ((sess.board || []).length === 3 && !out.F._shotFlop) { out.F._shotFlop = 1; await shot('mttui-F-flop', 60); }
+      return r;
+    };
+    const origReveal = sess.handlers.reveal;
+    sess.handlers.reveal = async (p, s2, pre) => {
+      const pre_dom = uiDomPanels().map((x) => `${x.seat}:${x.eq}`).join(',');
+      const r = await origReveal(p, s2, pre);
+      await delay(180);
+      const d = dbg();
+      eqSeen.push({ ev: 'reveal', board: (sess.board || []).length, eq: d.equity, preDom: pre_dom, panels: uiDomPanels().map((x) => `${x.seat}:${x.action}|${x.eq}|${x.cards}`) });
+      await shot('mttui-F-reveal', 60);
+      return r;
+    };
+    // before the all-in (hole cards dealt): no percentages anywhere
+    let preEq = null;
+    const origHole = sess.handlers.hole;
+    sess.handlers.hole = async (p, s2, pre) => { const r = await origHole(p, s2, pre); if (p.seat === 0) { preEq = uiDomPanels().map((x) => x.eq).join(','); } return r; };
+    sess.startNextHand();
+    await waitHand(sess, 'F hand done');
+    await delay(200);
+    const panels = uiDomPanels();
+    const fr = uiResultDom();
+    await shot('mttui-F-result', 220);
+    const dF = dbg();
+    out.F = { preEq, reveal: eqSeen.find((x) => x.ev === 'reveal'), flop: eqSeen.find((x) => x.ev === 'street' && x.board === 3), panels: panels.map((x) => `${x.seat}:${x.action}|${x.eq}|${x.cards}`), result: fr, winInfo: dF.lastWinInfo, equity: dF.equity, chatTail: sys.slice(-6).map((c) => c.text) };
+    if (preEq && preEq.replace(/,/g, '') !== '') errors.push(`mttui F: percentages shown before the reveal (${preEq})`);
+    const rev = out.F.reveal;
+    if (!(rev && rev.eq && typeof rev.eq.bySeat[0] === 'number' && typeof rev.eq.bySeat[1] === 'number')) errors.push(`mttui F: no public equity at the reveal ${JSON.stringify(rev)}`);
+    else {
+      const a = rev.eq.bySeat[0], b = rev.eq.bySeat[1];
+      if (rev.preDom && /Win \d/.test(rev.preDom)) errors.push(`mttui F: seat panels already had equity before the reveal handler (${rev.preDom})`);
+      if (!(a >= 78 && a <= 86 && b >= 13 && b <= 21)) errors.push(`mttui F: AA vs KK equity ${a}/${b} out of range`);
+    }
+    const fl = out.F.flop;
+    if (!(fl && fl.eq && fl.eq.exact === true && fl.eq.runouts === 990)) errors.push(`mttui F: flop equity not exact/990 (${JSON.stringify(fl)})`);
+    const revPanels = (out.F.reveal && out.F.reveal.panels) || [];
+    const flopPanels = (out.F.flop && out.F.flop.panels) || [];
+    const eqAtReveal = revPanels.filter((x) => /\|Win \d+%\|/.test(x));
+    const eqAtFlop = flopPanels.filter((x) => /\|Win \d+%\|/.test(x));
+    if (eqAtReveal.length < 2) errors.push(`mttui F: Win% not on the seat panels at the reveal (${JSON.stringify(revPanels)})`);
+    if (eqAtFlop.length < 2) errors.push(`mttui F: Win% not on the seat panels at the flop (${JSON.stringify(flopPanels)})`);
+    if (!(out.F.reveal && out.F.reveal.panels && out.F.reveal.panels.filter((x) => /(^|\|)2$/.test(x)).length >= 2)) errors.push(`mttui F: revealed seats without 2 cards (${JSON.stringify(revPanels)})`);
+    if (!(dF.equity && dF.equity.bySeat[0] === 100)) errors.push(`mttui F: river equity should be 100/0 (${JSON.stringify(dF.equity)})`);
+    if (!(fr && /^You win/.test(fr.title) && fr.win5 === 5)) errors.push(`mttui F: result panel after AA vs KK ${JSON.stringify(fr)}`);
+    collectSessionErrors(sess, ctx.errors);
+  } catch (e) { errors.push('mttui F: ' + ((e && e.stack) || e)); }
+  try { const sess = S(); if (sess && !sess.closed) await leaveTableFully(ctx); await delay(200); } catch (e) { /* ignore */ }
+
+  // ══ Scenario G: result panel — main + side pot, "You folded", winning five ══════════════════
+  try {
+    const entry = mttVideoEntry({ tag: 'G', name: 'UI G', entrants: 3, seats: 3, startStack: 100000, levelSecs: 300,
+      blindSchedule: [{ level: 1, sb: 1000, bb: 2000, ante: 0, secs: 300 }] });
+    const sess = await mttVideoStart(ctx, entry);
+    mttPuts(sess, [{ seat: 0, stack: 30000 }, { seat: 1, stack: 100000 }, { seat: 2, stack: 100000 }]);
+    // 3 seats: button 0 (hero), SB 1, BB 2. Hero AA all-in 30,000; seat 1 KK raises to 60,000; seat 2 QQ calls.
+    // Seats 1 and 2 still have 40,000 behind → the side pot is NOT decided yet (no early reveal, G11 negative);
+    // they check it down: hero wins the main pot (90,000), seat 1 wins the side pot (60,000), everyone stays in.
+    sess.table.rng = mttShuffleRng(uiPops([1, 2, 0], { 0: ['As', 'Ah'], 1: ['Ks', 'Kh'], 2: ['Qs', 'Qh'] }, ['2c', '5d', '9h', 'Jc', '4s']));
+    sess.bots.get(1).bot.decide = (st, legal) => (legal.canRaise && legal.maxRaiseTo >= 60000 && (legal.minRaiseTo || 0) <= 60000 ? { action: 'raise', amount: 60000 } : legal.canCheck ? { action: 'check' } : legal.canCall ? { action: 'call' } : { action: 'fold' });
+    sess.bots.get(2).bot.decide = (st, legal) => (legal.canCheck ? { action: 'check' } : legal.canCall ? { action: 'call' } : { action: 'fold' });
+    sess.heroAuto = (legal) => (legal.canRaise ? { action: 'raise', amount: legal.maxRaiseTo } : { action: 'fold' });
+    sess.heroAutoDelay = 30;
+    let shotReveal = 0;
+    let earlyReveal = false;
+    const origReveal = sess.handlers.reveal;
+    sess.handlers.reveal = async (p, s2, pre) => { earlyReveal = true; const r = await origReveal(p, s2, pre); return r; };
+    const origSd = sess.handlers.showdown;
+    sess.handlers.showdown = async (p, s2, pre) => { const r = await origSd(p, s2, pre); if (!shotReveal) { shotReveal = 1; await delay(160); await shot('mttui-G-reveal', 60); } return r; };
+    sess.startNextHand();
+    await waitHand(sess, 'G hand done');
+    if (earlyReveal) errors.push('mttui G: early reveal while two players could still bet the side pot');
+    await delay(220);
+    const gr = uiResultDom();
+    await shot('mttui-G-result', 220);
+    const dG = dbg();
+    out.G.side = { result: gr, model: dG.result, winInfo: dG.lastWinInfo, earlyReveal, panels: uiDomPanels().map((x) => `${x.seat}:${x.action}`) };
+    if (!(dG.lastWinInfo && dG.lastWinInfo.amount === 150000 && dG.lastWinInfo.seats.length === 2 && dG.lastWinInfo.amounts[0] === 90000 && dG.lastWinInfo.amounts[1] === 60000)) errors.push(`mttui G: side-pot payouts ${JSON.stringify(dG.lastWinInfo)}`);
+    if (!(sess.table.getState().seats[2].stack > 0)) errors.push('mttui G: seat 2 should still have chips behind for the folded-hand test');
+    if (!(gr && gr.win5 === 5)) errors.push(`mttui G: winning five not shown (${JSON.stringify(gr)})`);
+    if (!(gr && gr.boardWin >= 1 && gr.boardWin <= 4)) errors.push(`mttui G: board highlight count ${gr && gr.boardWin}`);
+    const linesTxt = (gr ? gr.lines.join(' | ') : '');
+    if (!/from the main pot/.test(linesTxt)) errors.push(`mttui G: main pot line missing (${linesTxt})`);
+    if (!/wins [\d,]+ from the side pot/.test(linesTxt)) errors.push(`mttui G: side pot line missing (${linesTxt})`);
+    if (!/^With /.test((gr && gr.lines.find((l) => /^With /.test(l))) || '')) errors.push(`mttui G: hand name line missing (${linesTxt})`);
+    if (!(dG.result && dG.result.pots && dG.result.pots.length === 2)) errors.push(`mttui G: pots ${JSON.stringify(dG.result && dG.result.pots)}`);
+    // "You folded" result: hero folds preflop, bots check down to a showdown
+    sess.heroAuto = () => ({ action: 'fold' });
+    sess.bots.get(1).bot.decide = (st, legal) => (legal.canCheck ? { action: 'check' } : legal.canCall ? { action: 'call' } : { action: 'fold' });
+    sess.bots.get(2).bot.decide = (st, legal) => (legal.canCheck ? { action: 'check' } : legal.canCall ? { action: 'call' } : { action: 'fold' });
+    sess.table.rng = mttShuffleRng(uiPops([1, 2, 0], { 0: ['6c', '7d'], 1: ['As', 'Kd'], 2: ['2h', '3s'] }, ['4c', '8d', '9s', 'Jh', 'Qc']));
+    sess.startNextHand();
+    await waitHand(sess, 'G fold hand done');
+    await delay(220);
+    const gf = uiResultDom();
+    await shot('mttui-G-folded', 220);
+    const dG2 = dbg();
+    out.G.folded = { result: gf, winInfo: dG2.lastWinInfo };
+    if (!(gf && gf.title === 'You folded')) errors.push(`mttui G: folded title "${gf && gf.title}"`);
+    if (!(gf && gf.ownBacks === 2)) errors.push('mttui G: folded hero cards must be face down');
+    if (!(gf && gf.lines.some((l) => /wins [\d,]+ from the main pot/.test(l)))) errors.push(`mttui G: folded winner line (${gf && gf.lines.join(' | ')})`);
+    if (!(gf && gf.lines.some((l) => /^With /.test(l)))) errors.push(`mttui G: folded winning hand line (${gf && gf.lines.join(' | ')})`);
+    collectSessionErrors(sess, ctx.errors);
+  } catch (e) { errors.push('mttui G: ' + ((e && e.stack) || e)); }
+  try { const sess = S(); if (sess && !sess.closed) await leaveTableFully(ctx); await delay(200); } catch (e) { /* ignore */ }
+
+  // ══ Scenario H: preselection row (Check/Fold) with real clicks; keys don't act while waiting ══
+  try {
+    const entry = mttVideoEntry({ tag: 'H', name: 'UI H', entrants: 5, seats: 5, startStack: 50000, levelSecs: 300,
+      blindSchedule: [{ level: 1, sb: 50, bb: 100, ante: 0, secs: 300 }] });
+    const sess = await mttVideoStart(ctx, entry);
+    sess.setTurbo(true, 0.26);
+    sess.botThinkScale = 2.6;
+    mttPuts(sess, [{ seat: 0, stack: 50000 }, { seat: 1, stack: 50000 }, { seat: 2, stack: 50000 }, { seat: 3, stack: 50000 }, { seat: 4, stack: 50000 }]);
+    sess.table.rng = mttShuffleRng(uiPops([1, 2, 3, 4, 0], { 0: ['Ac', 'Kd'], 1: ['2c', '3d'], 2: ['4c', '5d'], 3: ['6c', '7d'], 4: ['9c', 'Td'] }, ['2h', '3s', '4h', '5s', '6h']));
+    sess.bots.get(3).bot.decide = (st, legal) => (legal.canRaise ? { action: 'raise', amount: 300 } : { action: 'fold' });
+    sess.bots.get(4).bot.decide = () => ({ action: 'fold' });
+    sess.bots.get(1).bot.decide = () => ({ action: 'fold' });
+    sess.bots.get(2).bot.decide = () => ({ action: 'fold' });
+    sess.heroAuto = null;
+    sess.startNextHand();
+    // waiting for seat 3 (the raiser): the preselection row is visible under the waiting spinner
+    assert_ok(await waitFor(() => !!document.querySelector('#pre-row input[data-pre="checkfold"]'), 8000, 'pre-row visible'), 'mttui H: pre-row not visible while waiting', errors);
+    const preRowLabels = $$('#pre-row .pre-chk').map((l) => l.textContent.trim());
+    // keys must not act while it is not the hero's turn
+    key('f'); key('c'); key('r'); key('s');
+    const stillWaiting = !dbg().heroTurn;
+    await shot('mttui-H-preaction', 40);
+    const cb = document.querySelector('#pre-row input[data-pre="checkfold"]');
+    let clicked = false;
+    if (cb) { cb.click(); clicked = true; }
+    await delay(60);
+    const checkedNow = !!document.querySelector('#pre-row .pre-chk.on');
+    await shot('mttui-H-checked', 40);
+    await waitFor(() => { const d = dbg(); return d && d.lastPreExec && d.lastPreExec.handNo >= 1; }, 8000, 'preselection executed');
+    await waitHand(sess, 'H hand done');
+    await delay(200);
+    const dH = dbg();
+    const hr = uiResultDom();
+    await shot('mttui-H-result', 200);
+    out.H = { labels: preRowLabels, stillWaiting, clicked, checkedNow, preExec: dH.lastPreExec, heroFolded: true, result: hr, chat: dH.result ? dH.result.lines : null };
+    if (!(clicked && checkedNow)) errors.push('mttui H: Check/Fold checkbox could not be ticked');
+    if (!preRowLabels.some((l) => /Check\/Fold/.test(l)) || !preRowLabels.some((l) => /Call any/.test(l))) errors.push(`mttui H: pre-row labels ${JSON.stringify(preRowLabels)}`);
+    if (!stillWaiting) errors.push('mttui H: a keypress acted while it was not the hero\'s turn');
+    if (!(dH.lastPreExec && dH.lastPreExec.kind === 'checkfold' && dH.lastPreExec.action === 'fold')) errors.push(`mttui H: preselection not executed (${JSON.stringify(dH.lastPreExec)})`);
+    if (!(sess.table.getState().seats[0].folded === true)) errors.push('mttui H: hero did not fold facing the raise');
+    collectSessionErrors(sess, ctx.errors);
+  } catch (e) { errors.push('mttui H: ' + ((e && e.stack) || e)); }
+  try { const sess = S(); if (sess && !sess.closed) await leaveTableFully(ctx); await delay(200); } catch (e) { /* ignore */ }
+
+  // ══ Scenario I: dynamic seat panels (5 seats, scripted hand) + chat mini cards / tabs (J) ════
+  try {
+    const schedI = [1, 2, 3, 4, 5, 6].map((l) => ({ level: l, sb: 100 * l, bb: 200 * l, ante: l >= 3 ? 20 * l : 0, secs: 600 }));
+    const entry = mttVideoEntry({ tag: 'I', name: 'UI I', entrants: 5, seats: 5, startStack: 50000, levelSecs: 600,
+      blindSchedule: schedI, breakEveryLevels: 2, breakSecs: 300, breakSkip: true });
+    const sess = await mttVideoStart(ctx, entry);
+    sess.setTurbo(true, 0.26);
+    sess.botThinkScale = 1.6;
+    const sys = sysOf(sess);
+    mttPuts(sess, [{ seat: 0, stack: 50000 }, { seat: 1, stack: 50000 }, { seat: 2, stack: 50000 }, { seat: 3, stack: 50000 }, { seat: 4, stack: 50000 }]);
+    sess.table.rng = mttShuffleRng(uiPops([1, 2, 3, 4, 0], { 0: ['As', 'Ah'], 2: ['Ks', 'Kh'], 3: ['Qs', 'Qh'], 4: ['2c', '3d'], 1: ['4c', '5d'] }, ['7c', '8d', '9s', 'Jc', '2h']));
+    // seat 3 limps, seat 4 folds; hero (button) raises to 600; SB folds; BB calls; seat 3 calls.
+    // Flop: BB checks, seat 3 checks, hero bets 1000, BB calls, seat 3 folds. Turn & river: check-check.
+    const bb = () => (dbg().street || '');
+    sess.bots.get(1).bot.decide = () => ({ action: 'fold' });
+    sess.bots.get(4).bot.decide = () => ({ action: 'fold' });
+    sess.bots.get(2).bot.decide = (st, legal) => {
+      const street = (st && st.street) || '';
+      if (street === 'preflop' || street === 'flop') return legal.canCheck ? { action: 'check' } : legal.canCall ? { action: 'call' } : { action: 'fold' };
+      return { action: legal.canCheck ? 'check' : 'fold' };
+    };
+    sess.bots.get(3).bot.decide = (st, legal) => {
+      const street = (st && st.street) || '';
+      if (street === 'preflop') return legal.canCall ? { action: 'call' } : { action: 'fold' };
+      if (street === 'flop') return legal.canCheck ? { action: 'check' } : { action: 'fold' };
+      return { action: legal.canCheck ? 'check' : 'fold' };
+    };
+    sess.heroAuto = (legal, st) => {
+      const street = (st && st.street) || '';
+      if (street === 'preflop') return legal.canRaise ? { action: 'raise', amount: 600 } : { action: 'fold' };
+      if (street === 'flop') return legal.canRaise ? { action: 'raise', amount: 1000 } : { action: 'check' };
+      return { action: legal.canCheck ? 'check' : 'fold' };
+    };
+    sess.heroAutoDelay = 260;
+    const seenActs = new Map();
+    const shots = { blinds: 0, call: 0, raise: 0, flopBet: 0, wins: 0 };
+    const panelsSnap = [];
+    const t0 = Date.now();
+    sess.startNextHand();
+    let jDone = false;
+    while (Date.now() - t0 < 30000) {
+      const d = dbg();
+      const ps = uiDomPanels();
+      for (const x of ps) {
+        if (x.action) seenActs.set(`${x.seat}:${x.action}`, x);
+        if (x.eq) seenActs.set(`${x.seat}:${x.eq}`, x);
+      }
+      if (ps.length) panelsSnap.push(ps.map((x) => `${x.seat}:${x.action}${x.eq ? '|' + x.eq : ''}`).join(' '));
+      const t1 = (seat, re) => ps.some((x) => x.seat === seat && re.test(x.action));
+      if (!shots.blinds && t1(1, /^SB$/) && t1(2, /^BB$/)) { shots.blinds = 1; await shot('mttui-I-blinds', 30); }
+      if (!shots.call && t1(3, /^Call /)) { shots.call = 1; await shot('mttui-I-call', 30); }
+      if (!shots.raise && t1(0, /^Raise to /)) { shots.raise = 1; await shot('mttui-I-raise', 30); }
+      if (!shots.flopBet && t1(0, /^Bet /)) { shots.flopBet = 1; await shot('mttui-I-flop', 30); }
+      if (!shots.wins && (ps.some((x) => /^Wins /.test(x.action)) || (d.result && d.result.title))) {
+        shots.wins = 1;
+        // keep the result panel up while we inspect it (the next hand would hide it)
+        const keep = setInterval(() => { try { clearTimeout(sess.nextHandTimer); } catch (e) { /* ignore */ } }, 15);
+        const snaps = panelsSnap.slice(-2);
+        await delay(220);
+        const winsPanels = uiDomPanels();
+        await shot('mttui-I-wins', 80);
+        // ---- J: chat mini cards + tabs on the same finished hand ----
+        const chatEls = $$('#chat-log .cl-line');
+        const dealLines = chatEls.filter((l) => /^Dealing /.test(l.textContent.trim())).map((l) => ({ text: l.textContent.trim().slice(0, 24), cards: l.querySelectorAll('.cl-cards .pcard.xs').length, cardsW: Math.round(((l.querySelector('.cl-cards') || {}).getBoundingClientRect ? l.querySelector('.cl-cards').getBoundingClientRect().width : 0)) }));
+        const flopLine = chatEls.find((l) => /Dealing Flop/.test(l.textContent));
+        if (flopLine && flopLine.scrollIntoView) flopLine.scrollIntoView({ block: 'center' });
+        await shot('mttui-J-chat', 60);
+        clickEl('.chat-tab[data-ct="last"]');
+        await delay(120);
+        const lastTxt = ((document.getElementById('last-log') || {}).textContent || '').trim();
+        const lastCards = $$('#last-log .pcard').length;
+        await shot('mttui-J-last', 80);
+        clickEl('.chat-tab[data-ct="actions"]');
+        await delay(80);
+        const actsLines = $$('#hh-log .hl').length;
+        await shot('mttui-J-actions', 60);
+        clickEl('.chat-tab[data-ct="chat"]');
+        const dr = uiResultDom();
+        // geometry: visible panels inside the viewport, no overlap with the HUD panels or each other
+        const geo = { panels: winsPanels, action: uiRect(document.getElementById('hud-action')), hero: uiRect(document.getElementById('hud-hero')), right: uiRect(document.getElementById('hud-rightcol')), chat: uiRect(document.getElementById('hud-chat')), strip: uiRect(document.querySelector('.hud-strip')), result: uiRect(document.getElementById('hud-result')) };
+        const geoBad = [];
+        for (const p of winsPanels) {
+          if (p.rect.l < 0 || p.rect.t < 0 || p.rect.r > geo.vw || p.rect.b > geo.vh) geoBad.push(`seat ${p.seat} outside viewport ${JSON.stringify(p.rect)}`);
+          for (const [nm, rc] of [['rightcol', geo.right], ['chat', geo.chat], ['strip', geo.strip], ['result', geo.result], ['hero', geo.hero]]) if (uiOverlap(p.rect, rc)) geoBad.push(`seat ${p.seat} overlaps ${nm}`);
+        }
+        for (let i = 0; i < winsPanels.length; i++) for (let k = i + 1; k < winsPanels.length; k++) if (uiOverlap(winsPanels[i].rect, winsPanels[k].rect)) geoBad.push(`seat panels ${winsPanels[i].seat}/${winsPanels[k].seat} overlap`);
+        out.I.hand = { acts: Array.from(seenActs.keys()), panelsAtWin: winsPanels.map((x) => `${x.seat}:${x.action}`), geo: geoBad, shots: { ...shots }, result: dr, winInfo: d.lastWinInfo };
+        out.J = { dealLines, lastTxt: lastTxt.slice(0, 200), lastCards, actsLines, chatTail: sys.slice(-5).map((c) => c.text) };
+        if (geoBad.length) errors.push(`mttui I: seat panel geometry: ${geoBad.slice(0, 4).join(' ; ')}`);
+        if (!seenActs.has('1:SB') || !seenActs.has('2:BB')) errors.push(`mttui I: SB/BB panels missing (${Array.from(seenActs.keys()).join(', ')})`);
+        if (!Array.from(seenActs.keys()).some((k) => /^3:Call /.test(k))) errors.push('mttui I: Call panel missing');
+        if (!Array.from(seenActs.keys()).some((k) => /^0:Raise to /.test(k))) errors.push('mttui I: Raise to panel missing');
+        if (!Array.from(seenActs.keys()).some((k) => /^0:Bet /.test(k))) errors.push('mttui I: Bet panel missing');
+        if (!Array.from(seenActs.keys()).some((k) => /:Fold$/.test(k))) errors.push('mttui I: Fold panel missing');
+        if (!Array.from(seenActs.keys()).some((k) => /^0:Check$/.test(k))) errors.push('mttui I: Check panel missing');
+        if (!winsPanels.some((x) => /^Wins /.test(x.action))) errors.push(`mttui I: Wins panel missing at hand end (${JSON.stringify(winsPanels)})`);
+        if (!(dr && /^You win/.test(dr.title))) errors.push(`mttui I: hero should have won the hand (${dr && dr.title})`);
+        // J checks: 3 / 1 / 1 mini cards, flop line ≤ 90px wide, last hand + actions tabs populated
+        const dl = dealLines.map((x) => x.cards).join(',');
+        if (dl !== '3,1,1') errors.push(`mttui J: chat mini cards per street = ${dl} (expected 3,1,1)`);
+        const fl = dealLines.find((x) => /Flop/.test(x.text));
+        if (!(fl && fl.cardsW > 0 && fl.cardsW <= 90)) errors.push(`mttui J: flop mini-card row width ${fl && fl.cardsW}px (max 90)`);
+        if (!/You win/.test(lastTxt)) errors.push(`mttui J: Last hand tab empty (${lastTxt.slice(0, 60)})`);
+        if (lastCards < 2) errors.push(`mttui J: Last hand tab has ${lastCards} cards`);
+        if (actsLines < 3) errors.push(`mttui J: Actions tab has ${actsLines} lines`);
+        // ---- metrics: compact tournament HUD vs the default profile (G19-UI) ----
+        const compactM = uiHudMetrics();
+        const root = document.getElementById('table-root');
+        root.classList.remove('hud-compact');
+        await delay(40);
+        const normalM = uiHudMetrics();
+        root.classList.add('hud-compact');
+        await delay(40);
+        const fit = uiInfoFit();
+        out.metrics = { compact: compactM, normal: normalM, infoFit: fit };
+        if (!(compactM.compact === true)) errors.push('mttui: tournament HUD is not in compact mode');
+        if (!(compactM.rightcol && normalM.rightcol && compactM.rightcol.w < normalM.rightcol.w)) errors.push(`mttui: compact right column ${compactM.rightcol && compactM.rightcol.w}px not narrower than ${normalM.rightcol && normalM.rightcol.w}px`);
+        if (!(compactM.chat && normalM.chat && compactM.chat.w < normalM.chat.w)) errors.push(`mttui: compact chat ${compactM.chat && compactM.chat.w}px not narrower than ${normalM.chat && normalM.chat.w}px`);
+        if (!(compactM.plFont && normalM.plFont && compactM.plFont < normalM.plFont)) errors.push(`mttui: compact player-list font ${compactM.plFont} not smaller than ${normalM.plFont}`);
+        // G8-UI: info rows fit on one line without wrapping/clipping
+        for (const r of fit) {
+          if (r.clipV) errors.push(`mttui: info row "${r.k}" value clipped (${r.v})`);
+          if (!r.oneLine) errors.push(`mttui: info row "${r.k}" wraps`);
+        }
+        if (!fit.some((r) => r.k === 'Next Level') || !fit.some((r) => r.k === 'Next Break')) errors.push(`mttui: Next Level / Next Break rows missing (${fit.map((r) => r.k).join(', ')})`);
+        if (!fit.some((r) => r.k === 'Next Break' && /\d/.test(r.v))) errors.push(`mttui: Next Break countdown missing (${JSON.stringify(fit.find((r) => r.k === 'Next Break'))})`);
+        if (!fit.some((r) => r.k === 'Next Level' && /(Pending|\d|Final level)/.test(r.v))) errors.push('mttui: Next Level value missing');
+        clearInterval(keep);
+        jDone = true;
+        break;
+      }
+      if (Date.now() - t0 > 30000) break;
+      await delay(35);
+    }
+    if (!jDone) errors.push('mttui I: the scripted hand did not finish within 30 s');
+    collectSessionErrors(sess, ctx.errors);
+  } catch (e) { errors.push('mttui I/J: ' + ((e && e.stack) || e)); }
+  try { const sess = S(); if (sess && !sess.closed) await leaveTableFully(ctx); await delay(200); } catch (e) { /* ignore */ }
+
+  // ══ Scenario I-6 / I-10: seat panel positions on 6- and 10-seat tables (1280×800) ═════════════
+  for (const seats of [6, 10]) {
+    try {
+      const entry = mttVideoEntry({ tag: 'I' + seats, name: 'UI I' + seats, entrants: seats, seats, startStack: 50000, levelSecs: 300,
+        blindSchedule: [{ level: 1, sb: 100, bb: 200, ante: 10, secs: 300 }] });
+      const sess = await mttVideoStart(ctx, entry);
+      sess.botThinkScale = 2.2;
+      for (let i = 1; i < seats; i++) { const b = sess.bots.get(i); if (b && b.bot) b.bot.decide = () => ({ action: 'fold' }); }
+      sess.heroAuto = () => ({ action: 'fold' });
+      sess.heroAutoDelay = 400;
+      sess.startNextHand();
+      await waitFor(() => { const ps = uiDomPanels(); return ps.some((x) => x.action === 'SB') && ps.some((x) => x.action === 'BB'); }, 8000, `I${seats} blinds panels`);
+      await delay(120);
+      const ps = uiDomPanels();
+      const geo = { right: uiRect(document.getElementById('hud-rightcol')), chat: uiRect(document.getElementById('hud-chat')), hero: uiRect(document.getElementById('hud-hero')), action: uiRect(document.getElementById('hud-action')), strip: uiRect(document.querySelector('.hud-strip')), vw: window.innerWidth, vh: window.innerHeight };
+      await shot(`mttui-I-${seats}seats`, 80);
+      const bad = [];
+      for (const p of ps) {
+        if (p.rect.l < 0 || p.rect.t < 0 || p.rect.r > geo.vw || p.rect.b > geo.vh) bad.push(`seat ${p.seat} outside ${JSON.stringify(p.rect)}`);
+        for (const [nm, rc] of [['rightcol', geo.right], ['chat', geo.chat], ['hero', geo.hero], ['action', geo.action], ['strip', geo.strip]]) if (uiOverlap(p.rect, rc)) bad.push(`seat ${p.seat} overlaps ${nm}`);
+      }
+      for (let i = 0; i < ps.length; i++) for (let k = i + 1; k < ps.length; k++) if (uiOverlap(ps[i].rect, ps[k].rect)) bad.push(`panels ${ps[i].seat}/${ps[k].seat} overlap`);
+      out.I[`seats${seats}`] = { panels: ps.map((x) => `${x.seat}:${x.action}@${x.rect.l},${x.rect.t}`), bad };
+      if (bad.length) errors.push(`mttui I-${seats}: seat panel geometry: ${bad.slice(0, 4).join(' ; ')}`);
+      if (ps.length < 2) errors.push(`mttui I-${seats}: SB/BB panels not visible (${ps.length})`);
+      collectSessionErrors(sess, ctx.errors);
+      await leaveTableFully(ctx);
+      await delay(200);
+    } catch (e) { errors.push(`mttui I-${seats}: ` + ((e && e.stack) || e)); }
+  }
+  return out;
+}
+
+function assert_ok(cond, msg, errors) { if (!cond) errors.push(msg); return !!cond; }
 
 function ordinal(n) {
   const s = ['th', 'st', 'nd', 'rd'];
@@ -4802,6 +5300,7 @@ export async function runTest(app) {
     else if (script === 'sngfinish') extra = await runSngFinish(ctx);
     else if (script === 'mttdeep') extra = await runMttDeep(ctx);
     else if (script === 'mttvideo') extra = await runMttVideo(ctx);
+    else if (script === 'mttui') extra = await runMttUi(ctx);
     else if (script === 'checks') extra = await runChecks(ctx);
     else if (script === 'singleplayer') extra = await runSinglePlayer(ctx);
     else if (script === 'fidelity') extra = await runFidelity(ctx);

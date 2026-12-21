@@ -126,7 +126,7 @@ test('G2 (hero wins): the HUD never shows the final stack / winner before handEn
 
   // snapshot what the HUD shows right after every presented non-handEnd handler
   const shown = [];
-  const snap = (at) => shown.push({ at, label: hud.hero && hud.hero.seatLabel, row: hud.players[0] ? hud.players[0].stack : null, heroRow: hud.players[0] || null, banners: hud.banners.length });
+  const snap = (at) => shown.push({ at, label: hud.hero && hud.hero.seatLabel, row: hud.players[0] ? hud.players[0].stack : null, heroRow: hud.players[0] || null, banners: hud.banners.length, results: hud.results.length });
   for (const ev of ['handStart', 'blinds', 'hole', 'turn', 'acted', 'street', 'reveal', 'showdown']) {
     const orig = session.handlers[ev];
     session.handlers[ev] = async (p, s, pre) => { const r = await orig(p, s, pre); snap(ev); return r; };
@@ -136,7 +136,7 @@ test('G2 (hero wins): the HUD never shows the final stack / winner before handEn
 
   assert.equal(session.table.getState().seats[0].stack, 2020, 'hero won the 2020 pot');
   assert.equal(session.lastWinInfo.amount, 2020);
-  const before = shown.filter((x) => x.banners === 0);
+  const before = shown.filter((x) => x.banners === 0 && x.results === 0);
   assert.ok(before.some((x) => x.at === 'street' && x.at !== 'banner'), 'streets were presented');
   assert.ok(before.some((x) => x.at === 'reveal'), 'all-in reveal presented before showdown');
   for (const x of before) {
@@ -145,9 +145,9 @@ test('G2 (hero wins): the HUD never shows the final stack / winner before handEn
     assert.ok(x.label === `Stack: ${x.row.toLocaleString('en-US')} · Seat 1` || x.label === `Stack ${x.row.toLocaleString('en-US')} · Seat 1`, `hero label before handEnd must match the presented stack ${x.row}, got "${x.label}" (${x.at})`);
   }
   // the reveal happened before the flop and the payout/result was only released at handEnd
-  const resBanners = hud.banners.filter((b) => /You win|You lose/.test(b.text || ''));
-  assert.equal(resBanners.length, 1, 'exactly one result banner, at handEnd');
-  assert.match(resBanners[0].text, /You win 2,020/);
+  const resPanels = hud.results.filter((m) => /You win|You lose/.test(m.title || ''));
+  assert.equal(resPanels.length, 1, 'exactly one result panel, at handEnd');
+  assert.match(resPanels[0].title, /You win 2,020/);
   assert.equal(hud.players[0].stack, 2020, 'final stack released at handEnd');
   assert.equal(hud.hero.seatLabel, 'Stack 2,020 · Seat 1');
   assert.equal(session.qErrors.length, 0, session.qErrors.join('; '));
@@ -166,19 +166,19 @@ test('G2 (hero loses): final stack and winner are only shown from handEnd on', a
   const shown = [];
   for (const ev of ['turn', 'acted', 'street', 'reveal', 'showdown']) {
     const orig = session.handlers[ev];
-    session.handlers[ev] = async (p, s, pre) => { const r = await orig(p, s, pre); shown.push({ at: ev, text: hud.banners.length ? null : (session.lastBanner ? session.lastBanner.text : null), row: hud.players[0] ? hud.players[0].stack : null, label: hud.hero && hud.hero.seatLabel }); return r; };
+    session.handlers[ev] = async (p, s, pre) => { const r = await orig(p, s, pre); shown.push({ at: ev, results: hud.results.length, text: null, row: hud.players[0] ? hud.players[0].stack : null, label: hud.hero && hud.hero.seatLabel }); return r; };
   }
   await dealHand(session);
   await waitHandDone(session);
   assert.equal(session.table.getState().seats[0].stack, 0, 'hero lost the all-in');
   for (const x of shown) {
-    assert.equal(x.text, null, 'no result banner before handEnd');
+    assert.equal(x.results, 0, 'no result panel before handEnd');
     assert.ok([1000, 980, 0].includes(x.row), `list stack ${x.row} at ${x.at} must be the presented stack`);
     assert.ok(!/win/i.test(String(x.label)), 'no win in the hero label');
   }
-  const resBanners2 = hud.banners.filter((b) => /You win|You lose/.test(b.text || ''));
-  assert.equal(resBanners2.length, 1, 'exactly one result banner, at handEnd');
-  assert.match(resBanners2[0].text, /You lose/);
+  const resPanels2 = hud.results.filter((m) => /You win|You lose|You folded/.test(m.title || ''));
+  assert.equal(resPanels2.length, 1, 'exactly one result panel, at handEnd');
+  assert.match(resPanels2[0].title, /You lose/);
   assert.equal(hud.players[0].stack, 0);
   assert.equal(hud.players[0].out, true);
   assert.equal(session.qErrors.length, 0, session.qErrors.join('; '));

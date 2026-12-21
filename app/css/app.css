@@ -1345,3 +1345,130 @@ img{ -webkit-user-drag:none; }
   .options-wrap{ max-width:88rem; }
   .mypkr-wrap{ max-width:110rem; }
 }
+
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   TRACK 2 — PKR-style tournament interface (G10/G12/G13/G14/G15/G16/G19-UI)
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/* G16: mini cards in chat lines / result lines / seat panels */
+.pcard.xs{ width:1.15em; height:1.62em; font-size:.6rem; border-radius:.22em; padding:.05em .08em; gap:0; }
+.pcard.xs .pr{ font-size:1.02em; }
+.pcard.xs .ps{ font-size:.92em; }
+.cl-cards{ display:inline-flex; gap:.12rem; margin-left:.3rem; vertical-align:middle; max-width:5.8rem; flex-wrap:nowrap; overflow:hidden; }
+.cl-cards .pcard.xs{ width:1.02em; height:1.46em; font-size:.58rem; }
+.chat-log, .hh-log, .last-log{ flex:1 1 auto; min-height:0; overflow-y:auto; font-size:.74rem; line-height:1.38; padding-right:.15rem; user-select:text; }
+.cl-line .cl-cards{ margin-top:-.1rem; }
+.last-log .hl-card{ padding:.25rem 0; color:#cfe0e3; font-size:.71rem; }
+.last-log .hl-title{ font-size:.82rem; font-weight:700; color:var(--text); }
+.last-log .hl-title.win{ color:#a9f0b3; }
+.last-log .hl-title.lose{ color:#ffb4a6; }
+.last-log .hl-title.folded{ color:var(--muted); }
+.last-log .hl-line{ color:var(--muted); font-size:.68rem; }
+.last-log .hl-row{ display:flex; align-items:center; gap:.2rem; margin-top:.28rem; }
+.last-log .hl-lbl{ font-size:.52rem; text-transform:uppercase; letter-spacing:.12em; color:var(--dim); width:4.2rem; }
+.last-log .hl-sum{ margin-top:.32rem; color:var(--dim); font-size:.62rem; line-height:1.3; }
+.last-log .hl-empty{ color:var(--dim); font-size:.7rem; padding:.3rem 0; }
+
+/* G13: result panel in the action slot (replaces the action buttons when a hand ends) */
+.hud-action{ transition:opacity .2s ease; }
+#table-root.showing-result .hud-action{ opacity:0; pointer-events:none; }
+.hud-result{
+  position:absolute; left:50%; bottom:2.5rem; transform:translateX(-50%); z-index:8;
+  width:32rem; max-width:calc(100vw - 44rem); padding:.55rem .85rem .6rem; border-radius:.8rem;
+  background:linear-gradient(180deg, rgba(10,40,49,.94), rgba(2,17,23,.96)); border:1px solid var(--line-bright);
+  box-shadow:0 1rem 2.2rem rgba(0,0,0,.5), inset 0 1px 0 rgba(160,240,255,.1);
+  pointer-events:auto; display:flex; flex-direction:column; gap:.32rem;
+  animation:rsIn .22s ease both;
+}
+@keyframes rsIn{ from{ opacity:0; transform:translate(-50%, .3rem); } to{ opacity:1; transform:translate(-50%, 0); } }
+.hud-result .rs-title{ font-size:.94rem; font-weight:700; text-align:center; letter-spacing:.02em; color:var(--text); }
+.hud-result.win .rs-title{ color:#a9f0b3; }
+.hud-result.lose .rs-title{ color:#ffb4a6; }
+.hud-result.folded .rs-title{ color:var(--muted); font-weight:600; }
+.hud-result.info .rs-title{ color:#ffe6ad; }
+.hud-result .rs-body{ display:flex; align-items:center; justify-content:center; gap:1.1rem; flex-wrap:wrap; }
+.hud-result .rs-lines{ display:flex; flex-direction:column; gap:.12rem; }
+.hud-result .rs-line{ font-size:.72rem; color:var(--muted); text-align:center; white-space:nowrap; }
+.hud-result .rs-line.hand{ color:var(--text); }
+.hud-result .rs-line.show{ color:#9fd3da; }
+.hud-result .rs-line.refund{ color:var(--dim); font-size:.64rem; }
+.hud-result .rs-cards{ display:flex; flex-direction:column; gap:.2rem; }
+.hud-result .rs-row{ display:flex; align-items:center; gap:.16rem; }
+.hud-result .rs-row .pcard.sm{ font-size:.7rem; }
+.hud-result .rs-lbl{ font-size:.48rem; text-transform:uppercase; letter-spacing:.1em; color:var(--dim); width:4.3rem; text-align:right; margin-right:.18rem; white-space:nowrap; }
+.hud-result .pcard.sm.win{ box-shadow:0 0 0 2px var(--gold), 0 0 .5rem rgba(230,187,92,.6); }
+.hud-result .rs-choice{ display:flex; justify-content:center; gap:.5rem; padding-top:.08rem; }
+.rs-btn{ height:1.95rem; padding:0 1rem; border-radius:.45rem; border:1px solid var(--line-bright); background:rgba(3,20,26,.72); color:var(--text); font-size:.72rem; font-weight:700; letter-spacing:.06em; display:inline-flex; align-items:center; gap:.35rem; cursor:pointer; }
+.rs-btn small{ font-size:.58rem; color:var(--muted); opacity:.85; }
+.rs-btn.show:hover{ border-color:var(--teal); color:#fff; background:rgba(57,201,216,.18); }
+.rs-btn.hide:hover{ color:#fff; border-color:var(--muted); }
+
+/* G14: temporary per-seat panels around the table (2D overlay) */
+.seat-overlay{ position:absolute; inset:0; overflow:hidden; pointer-events:none; z-index:6; }
+.sp{
+  position:absolute; transform:translate(-50%, -100%) translateY(-3px);
+  display:flex; flex-direction:column; align-items:center; gap:.06rem; padding:.14rem .42rem .18rem;
+  border-radius:.5rem; background:rgba(4,22,29,.88); border:1px solid var(--line-soft);
+  box-shadow:0 .4rem 1rem rgba(0,0,0,.45); max-width:10rem;
+  opacity:0; transition:opacity .25s ease; pointer-events:none;
+}
+.sp.show{ opacity:1; }
+.sp.folded{ opacity:.55; }
+.sp.winner{ border-color:rgba(230,187,92,.6); box-shadow:0 .4rem 1rem rgba(0,0,0,.45), 0 0 .6rem rgba(230,187,92,.35); }
+.sp .sp-action{ font-size:.68rem; font-weight:700; color:#fff; white-space:nowrap; letter-spacing:.02em; }
+.sp .sp-action.blind{ color:var(--muted); font-weight:600; }
+.sp .sp-action.ante{ color:var(--dim); font-weight:600; font-size:.6rem; }
+.sp .sp-action.fold{ color:var(--muted); font-weight:600; }
+.sp .sp-action.allin{ color:var(--gold); }
+.sp .sp-action.win{ color:#a9f0b3; }
+.sp .sp-action.show{ color:var(--teal); }
+.sp .sp-action:empty{ display:none; }
+.sp .sp-eq{ font-size:.62rem; color:var(--teal); font-variant-numeric:tabular-nums; white-space:nowrap; }
+.sp .sp-eq:empty{ display:none; }
+.sp .sp-cards{ display:flex; gap:.1rem; }
+.sp .sp-cards.hidden{ display:none; }
+.sp .sp-bar{ display:none; width:3.4rem; height:.18rem; border-radius:.12rem; background:rgba(255,255,255,.12); overflow:hidden; }
+.sp.timing .sp-bar{ display:block; }
+.sp .sp-bar i{ display:block; height:100%; width:100%; background:linear-gradient(90deg,#39c9d8,#8df2fa); transform-origin:left center; transition:background .3s; }
+.sp .sp-bar i.low{ background:linear-gradient(90deg,#e0503f,#ff9c6e); }
+
+/* G15: preselection row under the waiting spinner */
+.pre-row{ display:flex; align-items:center; justify-content:center; gap:.5rem; padding:.05rem 0 .1rem; flex-wrap:wrap; }
+.pre-lbl{ font-size:.52rem; text-transform:uppercase; letter-spacing:.14em; color:var(--dim); }
+.pre-chk{ display:inline-flex; align-items:center; gap:.26rem; padding:.15rem .5rem; border-radius:.4rem; border:1px solid var(--line); background:rgba(3,20,26,.55); font-size:.64rem; color:var(--muted); cursor:pointer; }
+.pre-chk input{ accent-color:var(--teal); width:.72rem; height:.72rem; margin:0; }
+.pre-chk.on{ color:#fff; border-color:var(--teal); background:rgba(57,201,216,.16); }
+
+/* G19-UI: calm, slightly narrower HUD profile for tournament tables */
+#table-root.hud-compact .hud-header{ top:.5rem; left:.7rem; right:.7rem; }
+#table-root.hud-compact .hh-left{ padding:.34rem .8rem; }
+#table-root.hud-compact .hh-title{ font-size:.86rem; }
+#table-root.hud-compact .hh-sub{ font-size:.6rem; }
+#table-root.hud-compact .hud-header .btn{ height:1.85rem; padding:0 .75rem; font-size:.66rem; }
+#table-root.hud-compact .hud-rightcol{ top:3.95rem; right:.7rem; width:12.6rem; bottom:17.8rem; gap:.4rem; }
+#table-root.hud-compact .hud-info{ padding:.45rem .6rem .42rem; font-size:.65rem; }
+#table-root.hud-compact .hud-info h4{ font-size:.56rem; margin-bottom:.28rem; }
+#table-root.hud-compact .hud-info .row{ padding:.1rem 0; gap:.45rem; }
+#table-root.hud-compact .hud-players{ padding:.34rem; gap:.15rem; }
+#table-root.hud-compact .pl-row{ min-height:1.5rem; padding:.16rem .34rem; font-size:.67rem; gap:.3rem; }
+#table-root.hud-compact .pl-row .pl-tag{ font-size:.5rem; padding:.02rem .24rem; }
+#table-root.hud-compact .hud-players.many .pl-row{ min-height:1.24rem; font-size:.64rem; }
+#table-root.hud-compact .hud-hero{ left:.7rem; bottom:2.35rem; padding:.45rem .6rem; gap:.5rem; }
+#table-root.hud-compact .hero-cards{ min-height:3.7rem; }
+#table-root.hud-compact .hero-cards .pcard.lg{ font-size:.92rem; }
+#table-root.hud-compact .hero-meta{ min-width:6.6rem; gap:.14rem; }
+#table-root.hud-compact .hero-meta .hm-strong{ font-size:.82rem; }
+#table-root.hud-compact .hero-meta .hm-odds, #table-root.hud-compact .hero-meta .hm-seat{ font-size:.64rem; }
+#table-root.hud-compact .hud-action{ bottom:2.35rem; width:32rem; max-width:calc(100vw - 40rem); min-height:4.4rem; padding:.5rem .7rem .45rem; gap:.36rem; }
+#table-root.hud-compact .act-btn{ height:2.45rem; font-size:.8rem; }
+#table-root.hud-compact .hud-result{ bottom:2.35rem; width:30rem; max-width:calc(100vw - 40rem); }
+#table-root.hud-compact .hud-chat{ right:.7rem; bottom:2.35rem; width:17.4rem; height:14.2rem; }
+#table-root.hud-compact .chat-log, #table-root.hud-compact .hh-log, #table-root.hud-compact .last-log{ font-size:.69rem; }
+#table-root.hud-compact .chat-tab{ font-size:.58rem; height:1.5rem; }
+#table-root.hud-compact .chat-row input{ height:1.72rem; font-size:.7rem; }
+#table-root.hud-compact .chat-row button{ height:1.72rem; }
+#table-root.hud-compact .hud-strip{ height:1.85rem; font-size:.64rem; }
+#table-root.hud-compact .hud-banner{ top:3.95rem; padding:.5rem .95rem .55rem; }
+#table-root.hud-compact .hud-banner .bn-title{ font-size:.9rem; }
+#table-root.hud-compact .hud-notice{ bottom:12.9rem; font-size:.68rem; }

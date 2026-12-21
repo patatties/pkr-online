@@ -9,6 +9,7 @@ import {
 } from './ui/widgets.js';
 import { TableHud, EMOTES } from './ui/tableHud.js';
 import { heroStrength, loadEvaluator } from './ui/strength.js';
+import { publicEquity } from './ui/equity.js';
 import { mulberry32, VARIANT_INFO, makeBlindSchedule, skillLabel } from './ui/lobbyData.js';
 import { dealerVoice, playerVoice, stopVoices, heroVoice, botVoiceFor, EMOTE_VOICE, ensureVoicesLoaded } from './ui/voice.js';
 import { trackStreetBet, drawUnique } from './ui/sessionGuards.js';
@@ -181,6 +182,17 @@ export class TableSession {
     this._mttSig = '';
     // ── G11: early public reveal (all-in) ──
     this.publicReveals = [];
+    // ── TRACK 2 interface state (G10 show choice, G12 public equity, G13 result, G14 seat panels, G15 pre-action) ──
+    this.showdownPots = [];
+    this.shownSeats = new Set();        // seats whose hole cards are public this hand (reveal / showdown / Show)
+    this.showDecision = null;           // { timer } while the hero may choose Show / Don't show
+    this.showDecisionMs = 0;            // test knob: 0 → pace(4800)
+    this.botShowChance = 0.3;           // G10: bots show a won hand without showdown now and then
+    this.publicEquity = null;           // G12: { exact, runouts, bySeat, hands }
+    this.lastResult = null;             // G13: result panel model of the last hand
+    this.preAction = null;              // G15: preselected hero action { kind, amount }
+    this.lastPreExec = null;            // G15 telemetry: { handNo, kind, action }
+    this.lastShowChoice = null;         // G10 telemetry: { handNo, show, seat }
     // ── fidelity: voices + peek ────────────────────────────────────────────
     this.seatVoice = cfg.seatVoices || this.seatVoice || new Map();   // seat → voice id (m1..m8 / f1..f8)
     this.peeked = false;
@@ -266,6 +278,8 @@ export class TableSession {
   bindHud() {
     const hud = this.hud;
     hud.onAction = (action, amount) => this.heroAct(action, amount);
+    hud.onShowChoice = (show) => this.answerShowChoice(show);
+    hud.onPreAction = (pre) => this.setPreAction(pre);
     hud.onSitOut = (want) => this.setSitOut(want);
     hud.onChat = (text) => this.heroChat(text);
     hud.onEmote = (id, target) => this.heroEmote(id, target);
@@ -406,6 +420,81 @@ export class TableSession {
   dealer(line) { if (line) dealerVoice(line); }
   sayVoice(seat, base) { if (base) playerVoice(this.voiceOf(seat), base); }
   chipStr(v) { return this.cashLike ? fmtMoney2(v) : fmtChips(v); }
+  heroName() { return (store.profile && store.profile.name) || 'You'; }
+  /** G7: tournament surfaces never show cash dollars; free-text engine summaries ("raises to $40,000") are rewritten. */
+  tourneyText(txt) {
+    const t = String(txt == null ? '' : txt);
+    if (this.cashLike) return t;
+    return t.replace(/\$\s?([0-9][0-9,]*(?:\.[0-9]+)?)/g, (m, n) => fmtNum(Math.round(Number(String(n).replace(/,/g, '')) || 0)));
+  }
+  /** G14: optional world seat→screen projection (coord-to-world W4); null → the HUD falls back to its layout ellipse. */
+  seatScreenPos(seat) {
+    try {
+      const w = store.world;
+      if (store.worldAvailable && w && typeof w.seatScreen === 'function') {
+        const p = w.seatScreen(seat);
+        if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) return p;
+      }
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+  seatAct(seat, text, opts) { if (this.hud && typeof this.hud.seatAction === 'function') this.hud.seatAction(seat, text, opts); }
+
+  // ── G15: preselected actions (Check/Fold · Call any · Call X) ──
+  heroCallAmount() {
+    const st = this.state || {};
+    const hero = st.seats ? st.seats[HERO] : null;
+    if (!hero) return 0;
+    const cur = Number(st.currentBet) || 0;
+    const bet = Number(hero.bet) || 0;
+    return Math.max(0, Math.round((cur - bet) * 100) / 100);
+  }
+  preInfo() {
+    const st = this.state || {};
+    const hero = st.seats ? st.seats[HERO] : null;
+    const live = !!(st && st.street && st.street !== 'idle' && !st.handOver && hero && !hero.folded && hero.out !== true && hero.status !== 'out' && hero.inHand !== false);
+    return { canPre: !!live && !this.closed, callAmount: live ? this.heroCallAmount() : 0 };
+  }
+  setPreAction(pre) {
+    if (!pre || !pre.kind || !['checkfold', 'callany', 'call', 'fold'].includes(pre.kind)) { this.preAction = null; return; }
+    this.preAction = { kind: pre.kind, amount: Number(pre.amount) || 0 };
+  }
+  /** Resolve the preselection against the legal actions of the REAL turn (never an illegal action). */
+  applyPreAction(legal) {
+    const pre = this.preAction;
+    this.preAction = null;
+    if (!pre || !legal) return null;
+    const call = Number(legal.callAmount) || 0;
+    let d = null;
+    if (pre.kind === 'checkfold') d = legal.canCheck ? { action: 'check' } : (legal.canFold ? { action: 'fold' } : null);
+    else if (pre.kind === 'callany') d = legal.canCheck ? { action: 'check' } : (legal.canCall ? { action: 'call' } : (legal.canFold ? { action: 'fold' } : null));
+    else if (pre.kind === 'call') {
+      if (legal.canCheck) d = { action: 'check' };
+      else if (legal.canCall && call <= (Number(pre.amount) || 0) + 1e-6) d = { action: 'call' };
+      else if (legal.canFold) d = { action: 'fold' };
+    } else if (pre.kind === 'fold') d = legal.canFold ? { action: 'fold' } : null;
+    if (d) this.lastPreExec = { handNo: this.handNo, kind: pre.kind, action: d.action };
+    return d;
+  }
+
+  // ── G12: public win percentages for the revealed hands (never for hidden cards) ──
+  computePublicEquity() {
+    const rev = (this.publicReveals || []).filter((r) => r && Array.isArray(r.cards) && r.cards.length >= 2);
+    if (rev.length < 2) { this.publicEquity = null; return; }
+    let r = null;
+    try {
+      r = publicEquity({ variant: this.variant, hands: rev.map((x) => ({ seat: x.seat, cards: x.cards.slice() })), board: this.board || [], seed: 7 + (this.handNo || 0) });
+    } catch (e) { this.err('publicEquity', e); }
+    if (!r) { this.publicEquity = null; return; }
+    const bySeat = {};
+    for (const h of r.hands) bySeat[h.seat] = h.winPct;
+    this.publicEquity = { exact: !!r.exact, runouts: r.runouts, bySeat, hands: r.hands };
+    if (this.hud && typeof this.hud.seatEquity === 'function') this.hud.seatEquity(bySeat);
+    if (typeof bySeat[HERO] === 'number' && !this.heroFolded) {
+      this.heroStr = { name: this.heroStr.name, winPct: Math.round(bySeat[HERO]) };
+      this.updateHeroPanel();
+    }
+  }
   /**
    * Hero stack label for the HUD hole-card panel: "Stack $5.00 · Seat 1" / "Stack: 1,500 · Seat 1".
    * G2: reads the snapshot of the event being PRESENTED (this.state) — never the live engine, which may
@@ -602,7 +691,7 @@ export class TableSession {
     else if (this.kind === 'sng') this.hud.chatLine('sys', '', `Sit & Go — ${fmtNum(this.startStack)} starting chips, ${this.sngEntry ? this.sngEntry.paid : 2} places paid. Good luck!`);
     else this.hud.chatLine('sys', '', `${this.tableName} — ${fmtNum(this.mttEntry.entrants)} entrants, ${fmtNum(this.startStack)} starting chips. Good luck!`);
     if (this.isLanHost) this.lanWelcome();
-    this.hud.showWaiting('the first hand');
+    this.hud.showWaiting('the first hand', { canPre: false });
     this.scheduleNextHand(this.pace(1100));
   }
 
@@ -754,6 +843,18 @@ export class TableSession {
     this.anteSum = 0;
     this.lastRefund = 0;
     this.publicReveals = [];
+    // TRACK 2: per-hand interface state
+    this.showdownPots = [];
+    this.shownSeats.clear();
+    this.publicEquity = null;
+    this.preAction = null;
+    this.showDecision = null;
+    if (this.hud) {
+      if (typeof this.hud.hideResult === 'function') this.hud.hideResult();
+      if (typeof this.hud.clearSeatPanels === 'function') this.hud.clearSeatPanels();
+    }
+    // G13 (world part, coord-to-world W3): clear a board highlight from the previous result if the world supports it
+    try { if (store.worldAvailable && store.world && typeof store.world.highlightBoard === 'function') store.world.highlightBoard(null); } catch (e) { /* ignore */ }
     this.botHoles.clear();
     this.reactUsed = new Map();   // QA issue 3a: bots never repeat a chat line / emote within one hand
     this.board = [];
@@ -793,6 +894,8 @@ export class TableSession {
       this.anteSum = Math.round(antes.reduce((s, a) => s + (Number(a.amount) || 0), 0) * 100) / 100;
       this.potCollected = this.anteSum;
       await this.w('setPot', this.potCollected);
+      // G14: a short 'Ante' flash at every seat that posted one (replaced by SB/BB on the blind seats)
+      for (const a of antes) this.seatAct(a.seat, 'Ante', { kind: 'ante', sticky: false, ms: 1500 });
     }
     for (const post of blinds) {
       if (this.closed) return;
@@ -801,6 +904,7 @@ export class TableSession {
       const next = Math.round(((this.streetBets.get(post.seat) || 0) + amt) * 100) / 100;
       this.streetBets.set(post.seat, next);
       await this.w('bet', post.seat, next);
+      this.seatAct(post.seat, post.kind === 'sb' ? 'SB' : (post.kind === 'bb' ? 'BB' : String(post.kind || '').toUpperCase()), { kind: 'blind', sticky: true });
     }
     const st = snap || this.table.getState();
     this.state = st;
@@ -856,8 +960,14 @@ export class TableSession {
       const turnSeq = this.heroTurnSeq;
       const waitP = new Promise((res) => { this.waitingHero = res; });
       this.hud.showAction(legal, st);
+      if (typeof this.hud.seatTimer === 'function') this.hud.seatTimer(HERO, true);
+      // G15: a preselected action (Check/Fold · Call any · Call X) is executed now that the turn is real,
+      // re-validated against this turn's legal actions — never an illegal action.
+      const pre = this.applyPreAction(legal);
       this.startHeroTimer(deadline, turnSeq);
-      if (typeof this.heroAuto === 'function' && !this.sitOut) {
+      if (pre) {
+        this.heroAct(pre.action, pre.amount);
+      } else if (typeof this.heroAuto === 'function' && !this.sitOut) {
         clearTimeout(this.heroAutoTimer);
         this.heroAutoTimer = setTimeout(() => {
           if (this.closed || !this.waitingHero || this.heroTurnSeq !== turnSeq) return;
@@ -871,12 +981,13 @@ export class TableSession {
       this.actorsTurn = -1;
       clearTimeout(this.heroAutoTimer);
       this.stopHeroTimer();
+      if (typeof this.hud.seatTimer === 'function') this.hud.seatTimer(HERO, false);
       return;
     }
     // remote (LAN) player turn → wait for their `act` message (45 s auto check/fold)
     if (this.clientBySeat.has(seat)) {
       const c = this.clientBySeat.get(seat);
-      this.hud.showWaiting(c.name + '…');
+      this.hud.showWaiting(c.name + '…', this.preInfo());
       this.nowait('act', seat, 'think');
       const d = await new Promise((resolve) => {
         this.remoteWait = { seat, clientId: c.clientId, legal, resolve };
@@ -896,7 +1007,7 @@ export class TableSession {
     // bot turn
     const b = this.bots.get(seat);
     const name = this.playerAt(seat).name;
-    this.hud.showWaiting(name);
+    this.hud.showWaiting(name, this.preInfo());
     this.nowait('act', seat, 'think');
     const think = Math.round(this.pace(900 + Math.floor(this.rngPace() * 1000)) * (Number(this.botThinkScale) || 1));
     await delay(think);
@@ -1001,8 +1112,13 @@ export class TableSession {
       await this.w('act', seat, allIn ? 'allin' : wAct);
       if (to > 0) await this.w('bet', seat, to);
     }
-    if (seat === HERO) this.hud.showWaiting('the table');
+    if (seat === HERO) this.hud.showWaiting('the table', this.preInfo());
     this.chatActed(p, S, pre);
+    // G14: the last action word at the seat (SB/BB stay until replaced; Fold stays dimmed; Wins lasts until the next deal)
+    if (p.action === 'fold') this.seatAct(seat, 'Fold', { kind: 'fold', sticky: true });
+    else if (p.action === 'check') this.seatAct(seat, 'Check', { kind: 'act', sticky: true });
+    else if (p.action === 'call') this.seatAct(seat, allIn ? `All-in ${this.chipStr(to)}` : `Call ${this.chipStr(to)}`, { kind: allIn ? 'allin' : 'act', sticky: true });
+    else if (p.action === 'raise' || p.action === 'bet') this.seatAct(seat, allIn ? `All-in ${this.chipStr(to)}` : `${isOpenBet ? 'Bet' : 'Raise to'} ${this.chipStr(to)}`, { kind: allIn ? 'allin' : 'act', sticky: true });
     // snapshot stacks: exactly the stacks after THIS action (not after a synchronous run-out)
     await this.w('setStacks', st.seats.map((s) => (s ? s.stack : null)));
     this.hud.setPlayers(this.playerRows(-1));
@@ -1096,9 +1212,13 @@ export class TableSession {
     await this.w('setPot', potNow);
     this.potCollected = potNow;
     const nm = { flop: 'FLOP', turn: 'TURN', river: 'RIVER' }[p.street] || String(p.street || '').toUpperCase();
+    const nmNice = { flop: 'Flop', turn: 'Turn', river: 'River' }[p.street] || nm;
     const boardTxt = this.board.map((c) => cardText(c)).join(' ');
-    this.hud.chatLine('sys', '', `*** ${nm} *** [${boardTxt}]`);
+    // G16: "Dealing Flop / Turn / River" with mini cards for only the NEW cards (3, then 1, then 1)
+    this.hud.chatLine('sys', '', `Dealing ${nmNice}`, newCards);
     this.hud.handHistoryLine(`<b>${nm}</b> ${boardTxt}`);
+    this.preAction = null;             // G15: a new street cancels a preselection
+    if ((this.publicReveals || []).length >= 2) this.computePublicEquity();   // G12: exact from the flop on
     this.hud.setPlayers(this.playerRows(-1));
     this.updateHeroStrength();
   }
@@ -1128,10 +1248,17 @@ export class TableSession {
     this.publicReveals = seats.map((r) => ({ seat: Number(r.seat), cards: (r.cards || []).slice() }));
     for (const r of this.publicReveals) {
       if (this.closed) return;
+      this.shownSeats.add(r.seat);
       if (r.seat === HERO) continue;
       await this.w('revealHole', r.seat, r.cards.slice());
       this.nowait('act', r.seat, 'show');
     }
+    for (const r of this.publicReveals) {
+      this.seatAct(r.seat, 'Show', { kind: 'show', sticky: true });
+      if (typeof this.hud.seatCards === 'function') this.hud.seatCards(r.seat, r.cards);
+    }
+    // G12: public win percentages for the hands that are now face-up (never for hidden cards)
+    this.computePublicEquity();
     this.hud.setPlayers(this.playerRows(-1));
   }
 
@@ -1149,13 +1276,25 @@ export class TableSession {
     for (const v of this.streetBets.values()) betSum += Number(v) || 0;
     this.potCollected = Math.round((this.potCollected + Math.round(betSum * 100) / 100) * 100) / 100;
     this.streetBets.clear();
+    // G13: keep the pot breakdown + the winning five cards of every revealed hand
+    this.showdownPots = (p.pots || []).map((x) => ({
+      amount: Number(x.amount) || 0,
+      winners: (x.winners || []).slice(),
+      hi: x.hi ? { winners: (x.hi.winners || []).slice(), name: x.hi.name || '', cards: (x.hi.cards || []).slice() } : null,
+      lo: x.lo ? { winners: (x.lo.winners || []).slice(), name: x.lo.name || '', cards: (x.lo.cards || []).slice() } : null,
+    }));
     this.reveals = reveals.map((r) => ({
       seat: r.seat,
       cards: (r.cards || this.botHoles.get(r.seat) || []).slice(),
       handName: (r.hand && r.hand.name) || '',
+      handCards: (r.hand && r.hand.cards ? r.hand.cards.slice() : []),
+      cat: r.hand && r.hand.cat,
     }));
     const alreadyRevealed = new Set((this.publicReveals || []).map((r) => r.seat));
     for (const r of this.reveals) {
+      this.shownSeats.add(r.seat);
+      this.seatAct(r.seat, 'Show', { kind: 'show', sticky: true });
+      if (typeof this.hud.seatCards === 'function') this.hud.seatCards(r.seat, r.cards);
       if (r.seat === HERO || alreadyRevealed.has(r.seat)) continue;   // G11: already turned face-up by the early reveal
       await this.w('revealHole', r.seat, r.cards);
       this.nowait('act', r.seat, 'show');
@@ -1266,29 +1405,57 @@ export class TableSession {
     const delta = Math.round(((Number.isFinite(heroNow) ? heroNow : 0) - (Number.isFinite(heroBefore) ? heroBefore : 0)) * 100) / 100;
     const heroHandName = (this.reveals.find((r) => r.seat === HERO) || {}).handName || '';
 
-    // ── banner text ─────────────────────────────────────────────────────────
-    let text, kind;
-    if (!winners.length) {
-      kind = 'info'; text = p.summary || 'Hand complete';
-    } else if (heroWon) {
-      kind = 'win';
-      text = `You win ${this.chipStr(heroPotWon)}`;
-      if (winSeats.length > 1) text += ' (split pot)';
-      if (wentToShowdown && heroHandName) text += ` with ${heroHandName}`;
-      else if (!wentToShowdown) text += ' — everyone folded';
-    } else {
-      kind = 'lose';
-      const w0 = winners[0];
-      const nm = this.playerAt(w0.seat).name;
-      text = this.heroFolded ? `${nm} wins ${this.chipStr(totalWin)}` : `You lose — ${nm} wins ${this.chipStr(totalWin)}`;
-      const wh = (this.reveals.find((r) => r.seat === winSeats[0]) || {}).handName;
-      if (wentToShowdown && wh) text += ` with ${wh}`;
-    }
+    // ── G13: PKR-style result (stacked lines, main / side pots, winning five, own cards) ───────
+    const model = this.buildResultModel({ winners, winSeats, winAmounts, totalWin, heroPotWon, wentToShowdown, heroWon, heroFolded: this.heroFolded, heroHandName, stacks, p });
+    const kind = model.kind === 'win' ? 'win' : (model.kind === 'lose' ? 'lose' : 'info');
+    const text = model.title;
     const hands = this.revealHandsForBanner(winSeats);
-    const sub = p.summary && p.summary !== text ? String(p.summary).slice(0, 140) : '';
-    this.hud.showBanner({ text, sub, kind, hands, duration: 4200 });
-    this.lastBanner = { kind, text, hands, at: Date.now() };
-    this.hud.handHistoryLine(`<b>${text}</b>`);
+    this.lastBanner = { kind, text, hands, at: Date.now(), result: true };
+    this.lastResult = model;
+    // G10: Show / Don't show — hero won without showdown; bots show a fold-out win now and then
+    const foldOut = !wentToShowdown && winSeats.length > 0;
+    const heroWonFoldOut = foldOut && heroWon && !this.heroFolded;
+    let botShown = null;
+    if (foldOut && !heroWon) {
+      const seat = winSeats[0];
+      const cards = (this.botHoles.get(seat) || []).slice();
+      const show = cards.length > 0 && this.rngSocial() < this.botShowChance;
+      botShown = { seat, show, cards };
+      if (show) {
+        model.winCards = cards.slice();
+        model.lines.push({ text: `${this.playerAt(seat).name} shows`, cls: 'show' });
+      } else {
+        model.lines.push({ text: `${this.playerAt(seat).name} doesn't show`, cls: 'show' });
+      }
+    } else if (heroWonFoldOut) {
+      model.showChoice = true;
+      model.lines.push({ key: 'show', text: '', cls: 'show' });
+    }
+    if (botShown) {
+      // G10: public chat line for the bot's choice (cards as mini cards when it shows)
+      this.hud.chatLine('sys', '', `${this.playerAt(botShown.seat).name} ${botShown.show ? 'shows' : "doesn't show"}`, botShown.show ? botShown.cards : null);
+      this.handHistory.push(`${this.playerAt(botShown.seat).name} ${botShown.show ? 'shows ' + botShown.cards.map(cardText).join(' ') : "doesn't show"}`);
+    }
+    this.lastResult = model;
+    if (typeof this.hud.showResult === 'function') this.hud.showResult(model);
+    else this.hud.showBanner({ text, sub: model.summary ? String(model.summary).slice(0, 140) : '', kind, hands, duration: 4200 });
+    this.hud.handHistoryLine(`<b>${text}</b>` + (model.lines || []).filter((l) => l.text).map((l) => ` · ${l.text}`).join(''));
+    for (const w of winners) this.seatAct(w.seat, `Wins ${this.chipStr(w.amount)}`, { kind: 'win', sticky: true });
+    if (this.hud && typeof this.hud.seatEquity === 'function') this.hud.seatEquity({});
+    // G13 (world part, coord-to-world W3): highlight the winning board cards on the felt when the world can
+    try { if (store.worldAvailable && store.world && typeof store.world.highlightBoard === 'function' && (model.winBoard || []).length) store.world.highlightBoard(model.winBoard.slice()); } catch (e) { /* ignore */ }
+    if (botShown && botShown.show) {
+      this.shownSeats.add(botShown.seat);
+      await this.w('revealHole', botShown.seat, botShown.cards.slice());
+      this.nowait('act', botShown.seat, 'show');
+      if (typeof this.hud.seatCards === 'function') this.hud.seatCards(botShown.seat, botShown.cards);
+      this.seatAct(botShown.seat, 'Show', { kind: 'show', sticky: true });
+      if (this.isLanHost) this.lanEmitEvent('reveal', { reason: 'show', seats: [{ seat: botShown.seat, cards: botShown.cards.slice() }] });
+    }
+    if (heroWonFoldOut) {
+      const show = await this.askShowDecision();
+      await this.applyShowDecision(show, model);
+    }
 
     // ── stats / bankroll / history ──────────────────────────────────────────
     const stats = store.profile.stats;
@@ -1310,7 +1477,7 @@ export class TableSession {
       summary: p.summary || text,
     };
     appendHand(entry).catch((e) => log('appendHand: ' + (e && e.message)));
-    this.lastHand = { handNo: this.handNo, delta, text, result, hands, wentToShowdown, heroCards: this.heroCards.slice(), board: this.board.slice() };
+    this.lastHand = { handNo: this.handNo, delta, text, result, hands, wentToShowdown, heroCards: this.heroCards.slice(), board: this.board.slice(), shown: this.shownSeats.has(HERO), resultModel: model };
     saveProfile().catch(() => {});
     emit('profile', store.profile);
     emit('bankroll', getBankroll());
@@ -1322,6 +1489,118 @@ export class TableSession {
 
     await delay(this.pace(260));
     this.afterHand(p);
+  }
+
+  /** G13: build the result panel model (also used for the "Last hand" tab and the hand history line). */
+  buildResultModel(o) {
+    const { winners, winSeats, totalWin, heroPotWon, wentToShowdown, heroWon, heroFolded, heroHandName, p } = o;
+    const chips = (v) => this.chipStr(v);
+    const nameOf = (seat) => (seat === HERO ? 'You' : this.playerAt(seat).name);
+    let pots = (this.showdownPots || []).map((x, i) => ({ ...x, idx: i }));
+    if (!pots.length && winners.length) pots = [{ amount: totalWin, winners: winSeats.slice(), hi: null, lo: null, idx: 0 }];
+    const label = (i) => (i === 0 ? 'main pot' : (pots.length === 2 ? 'side pot' : `side pot ${i}`));
+    const lines = [];
+    const potInfo = [];
+    for (const pot of pots) {
+      const hiW = pot.hi ? pot.hi.winners : pot.winners;
+      const loW = pot.lo ? pot.lo.winners : [];
+      const per = {};
+      if (loW.length) {
+        const cents = Math.round(pot.amount * 100);
+        const loAmt = Math.floor(cents / 2) / 100, hiAmt = cents / 100 - loAmt;
+        for (const sd of hiW) per[sd] = (per[sd] || 0) + hiAmt / Math.max(1, hiW.length);
+        for (const sd of loW) per[sd] = (per[sd] || 0) + loAmt / Math.max(1, loW.length);
+      } else {
+        for (const sd of hiW) per[sd] = (per[sd] || 0) + pot.amount / Math.max(1, hiW.length);
+      }
+      const ws = Object.keys(per).map(Number).filter((sd) => (per[sd] || 0) > 0.004);
+      const heroIn = ws.includes(HERO);
+      const others = ws.filter((sd) => sd !== HERO);
+      const lab = label(pot.idx);
+      if (heroIn) lines.push({ text: `from the ${lab}`, cls: 'pot' });
+      // every winner gets a line (side pots, split pots, hi/lo halves)
+      for (const sd of (heroIn ? others : ws)) lines.push({ text: `${nameOf(sd)} wins ${chips(per[sd])} from the ${lab}`, cls: 'pot' });
+      potInfo.push({ label: lab, amount: pot.amount, winners: ws.map((sd) => ({ seat: sd, name: nameOf(sd), amount: Math.round((per[sd] || 0) * 100) / 100 })) });
+    }
+    // winning hand + the winning five cards (showdown only)
+    let handName = '';
+    let winCards = [];
+    if (wentToShowdown) {
+      const w0 = winSeats[0];
+      const rv = this.reveals.find((r) => r.seat === w0) || this.reveals.find((r) => winSeats.includes(r.seat));
+      handName = (heroWon ? (heroHandName || (rv && rv.handName)) : (rv && rv.handName)) || '';
+      winCards = (rv && rv.handCards ? rv.handCards.slice() : []);
+      if (handName) lines.push({ text: `With ${handName}`, cls: 'hand' });
+    }
+    if (this.lastRefund > 0) lines.push({ text: `Uncalled ${chips(this.lastRefund)} returned`, cls: 'refund' });
+    const kind = !winners.length ? 'info' : (heroWon ? 'win' : (heroFolded ? 'folded' : 'lose'));
+    // "split" only when the hero actually shares a pot with another winner (side-pot wins are not splits)
+    const heroSplit = potInfo.some((pp) => pp.winners.some((w) => w.seat === HERO) && pp.winners.length > 1);
+    let title;
+    if (!winners.length) title = 'Hand complete';
+    else if (heroWon) title = `You win ${chips(heroPotWon)}${heroSplit ? ' (split)' : ''}`;
+    else if (heroFolded) title = 'You folded';
+    else title = 'You lose';
+    const boardSet = new Set(this.board || []);
+    return {
+      kind, title, lines, pots: potInfo, showChoice: false,
+      handName, winCards, winBoard: winCards.filter((c) => boardSet.has(c)),
+      board: (this.board || []).slice(),
+      hero: { cards: this.heroCards.slice(), faceDown: !!heroFolded || (!wentToShowdown && !this.shownSeats.has(HERO)) },
+      summary: this.tourneyText(p && p.summary ? String(p.summary) : ''),
+      totalWin, heroPotWon, wentToShowdown,
+    };
+  }
+
+  /** G10: resolve the Show / Don't show choice (buttons, S / D keys, or the auto timeout → don't show). */
+  askShowDecision() {
+    return new Promise((resolve) => {
+      if (!this.heroCards || !this.heroCards.length) { resolve(false); return; }
+      const ms = this.showDecisionMs > 0 ? this.showDecisionMs : Math.max(400, this.pace(4800));
+      const done = (v) => {
+        const sd = this.showDecision;
+        if (!sd) return;
+        this.showDecision = null;
+        clearTimeout(sd.timer);
+        resolve(!!v);
+      };
+      const timer = setTimeout(() => done(false), ms);
+      this.showDecision = { timer, deadline: Date.now() + ms, resolve: done };
+    });
+  }
+
+  answerShowChoice(show) {
+    if (!this.showDecision) return false;
+    this.showDecision.resolve(!!show);
+    return true;
+  }
+
+  async applyShowDecision(show, model) {
+    const cards = this.heroCards.slice();
+    this.lastShowChoice = { handNo: this.handNo, show: !!show, seat: HERO };
+    if (show && cards.length) {
+      this.shownSeats.add(HERO);
+      await this.w('revealHole', HERO, cards);
+      if (this.hud && typeof this.hud.resolveShowChoice === 'function') this.hud.resolveShowChoice(true, cards);
+      this.hud.chatLine('sys', '', `${this.heroName()} shows`, cards);
+      this.handHistory.push(`${this.heroName()} shows ${cards.map(cardText).join(' ')}`);
+      if (typeof this.hud.seatCards === 'function') this.hud.seatCards(HERO, cards);
+      this.seatAct(HERO, 'Show', { kind: 'show', sticky: true });
+      if (this.isLanHost) this.lanEmitEvent('reveal', { reason: 'show', seats: [{ seat: HERO, cards: cards.slice() }] });
+    } else {
+      if (this.hud && typeof this.hud.resolveShowChoice === 'function') this.hud.resolveShowChoice(false);
+      this.hud.chatLine('sys', '', `${this.heroName()} doesn't show`);
+      this.handHistory.push(`${this.heroName()} doesn't show`);
+      if (typeof this.hud.seatAction === 'function') this.seatAct(HERO, "Don't show", { kind: 'blind', sticky: true });
+    }
+    if (model) {
+      const ln = (model.lines || []).find((l) => l.key === 'show');
+      if (ln) ln.text = show ? 'You show' : "You didn't show";
+      model.show = show ? 'show' : 'hide';
+      if (show) model.hero = { cards: cards.slice(), faceDown: false };
+      if (this.lastHand) this.lastHand.shown = !!show;
+      this.lastResult = model;
+    }
   }
 
   // ── after-hand housekeeping ──────────────────────────────────────────────
@@ -1428,6 +1707,7 @@ export class TableSession {
   /** Called by the HUD (or the auto policy / harness). Returns true when the action was accepted. */
   heroAct(action, amount) {
     if (this.closed || !this.waitingHero) return false;
+    this.preAction = null;      // G15: a manual action cancels any preselection
     const legal = safe(() => this.table.legalFor(HERO)) || this.legal || {};
     if (action === 'fold' && !legal.canFold) return false;
     if (action === 'check' && !legal.canCheck) return false;
@@ -1455,7 +1735,7 @@ export class TableSession {
       this.startHeroTimer(this.heroDeadline, this.heroTurnSeq);
       return false;
     }
-    this.hud.showWaiting('the table');
+    this.hud.showWaiting('the table', this.preInfo());
     res();
     return true;
   }
@@ -2346,6 +2626,7 @@ export class TableSession {
     clearTimeout(this.heroAutoTimer);
     clearTimeout(this.remoteTimer);
     clearTimeout(this.mttBreakTimer);
+    if (this.showDecision) { clearTimeout(this.showDecision.timer); const sd = this.showDecision; this.showDecision = null; if (sd.resolve) { try { sd.resolve(false); } catch (e) { /* ignore */ } } }
     this.mttBreakTimer = null;
     this.remoteTimer = null;
     this.stopHeroTimer();
@@ -2505,6 +2786,8 @@ export class TableSession {
   updateHeroStrength() {
     try {
       const info = heroStrength(this.variant, this.heroCards, this.board, this.activeOpponents(), !!(store.settings && store.settings.showOdds));
+      // G12: while a revealed all-in runs out, the hero odds are the public equity of the known hands
+      if (this.publicEquity && typeof this.publicEquity.bySeat[HERO] === 'number' && !this.heroFolded) info.winPct = Math.round(this.publicEquity.bySeat[HERO]);
       this.heroStr = info;
       this.updateHeroPanel();
     } catch (e) { this.err('heroStrength', e); }
@@ -2596,6 +2879,12 @@ export class TableSession {
       break: this.mttBreak ? { active: !!this.mttBreak.active, remainingSecs: this.mttBreak.active ? Math.max(0, Math.ceil((this.mttBreak.until - Date.now()) / 1000)) : 0, afterLevel: this.mttBreak.afterLevel || null, pending: this.mttBreakPending ? { ...this.mttBreakPending } : null } : null,
       nextBreakInSecs: (() => { const c = this.mttClockState(); return c.nextBreakInSecs; })(),
       publicReveals: this.publicReveals.map((r) => ({ seat: r.seat, n: (r.cards || []).length })),
+      // TRACK 2 interface telemetry (G10/G12/G13/G15)
+      result: this.lastResult ? { kind: this.lastResult.kind, title: this.lastResult.title, lines: (this.lastResult.lines || []).map((l) => l.text), show: this.lastResult.show || null, showChoice: !!this.lastResult.showChoice, winCards: this.lastResult.winCards || [], handName: this.lastResult.handName || '', pots: this.lastResult.pots || [] } : null,
+      equity: this.publicEquity ? { exact: this.publicEquity.exact, runouts: this.publicEquity.runouts, bySeat: { ...this.publicEquity.bySeat } } : null,
+      preAction: this.preAction ? { ...this.preAction } : null, lastPreExec: this.lastPreExec ? { ...this.lastPreExec } : null,
+      showPending: !!this.showDecision, lastShowChoice: this.lastShowChoice ? { ...this.lastShowChoice } : null,
+      shownSeats: Array.from(this.shownSeats), heroShown: this.shownSeats.has(HERO),
     };
   }
 }
