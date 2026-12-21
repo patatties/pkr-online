@@ -92,7 +92,7 @@ export function fitHeadwear(avatar, style, hex = '#1d2e4f') {
     const dg = new THREE.SphereGeometry(1, 30, 18, 0, Math.PI * 2, 0, Math.PI * 0.66);
     dg.rotateZ(-Math.PI / 2);                                    // sphere pole (+Y) -> +X (up)
     const dome = new THREE.Mesh(dg, mat);
-    dome.scale.set(1.27 * d, 1.80 * d, sideR);                   // x-up, y-forward, z-side
+    dome.scale.set(1.16 * d, 1.72 * d, sideR * 0.96);           // x-up, y-forward, z-side (hair is tucked 0.80)
     dome.position.set(cyU, cyF, 0); dome.rotation.z = 0.04;
     group.add(dome); parts.push(dome);
     const cg = new THREE.TorusGeometry(1, 0.085, 8, 34);
@@ -107,7 +107,7 @@ export function fitHeadwear(avatar, style, hex = '#1d2e4f') {
     const sg = new THREE.SphereGeometry(1, 30, 18, 0, Math.PI * 2, 0, Math.PI * 0.62);
     sg.rotateZ(-Math.PI / 2);                                    // sphere pole (+Y) -> +X (up)
     const dome = new THREE.Mesh(sg, mat);
-    dome.scale.set(1.15 * d, 1.82 * d, sideR);
+    dome.scale.set(1.08 * d, 1.74 * d, sideR * 0.96);
     dome.position.set(cyU, cyF, 0); dome.rotation.z = 0.05;
     group.add(dome); parts.push(dome);
     const btn = new THREE.Mesh(new THREE.SphereGeometry(1, 12, 8), matDark);
@@ -153,6 +153,7 @@ export const SLOT_ADAPTERS = {
       if (av._hair) { av._hair.dispose(); av._hair = null; }
       av._hair = A.hairLibrary.fit(av.actor, { style, color: color || item.defaultColor || 'chestnut', detail: av._detail, shadows: av._hairShadows });
       av._hairState = { style, color: av._hair.look.color };
+      if (av._fitHairToHeadwear) av._fitHairToHeadwear();
     },
     update(av, item, color) {
       const style = item.asset.style;
@@ -162,6 +163,7 @@ export const SLOT_ADAPTERS = {
       if (col) next.color = col;
       av._hair.set(next);
       av._hairState = { style, color: av._hair.look.color };
+      if (av._fitHairToHeadwear) av._fitHairToHeadwear();
     },
     detach(av) { if (av._hair) { av._hair.dispose(); av._hair = null; av._hairState = null; } },
   },
@@ -386,9 +388,23 @@ export class Avatar {
     if (key === this._headwearKey) return;
     if (this._headwear) { try { this._headwear.dispose(); } catch (_) {} this._headwear = null; }
     this._headwearKey = key;
-    if (!asset) return;
+    if (!asset) { this._fitHairToHeadwear(); return; }
     const hex = HEADWEAR_HEX[col] || col;
     try { this._headwear = fitHeadwear(this.actor, style, hex); } catch (e) { this._warnOnce('headwear', e); }
+    this._fitHairToHeadwear();
+  }
+
+  /** G22 fix3: tuck the strand hair under a cap/beanie (scale it towards the scalp) so no hair tips poke through
+   *  the hat dome; restoring headwear.none brings the full hair mesh back. */
+  _fitHairToHeadwear() {
+    const on = !!this._headwearKey;
+    this._hairUnderHat = on;
+    const obj = this._hair && this._hair.object;
+    if (!obj || !obj.matrix) return;
+    if (!obj.userData._hairBase) obj.userData._hairBase = obj.matrix.clone();
+    if (on) obj.matrix.copy(obj.userData._hairBase).multiply(new THREE.Matrix4().makeScale(0.80, 0.78, 0.80));
+    else obj.matrix.copy(obj.userData._hairBase);
+    obj.matrixWorldNeedsUpdate = true;
   }
 
   // ------------------------------------------------------- outfit tint ------

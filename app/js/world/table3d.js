@@ -870,6 +870,7 @@ export class Table3D {
     const n = this.seatCount, p = seatPos(i, n);
     const c = document.createElement('canvas'); c.width = 512; c.height = 140;
     const o = this._makeSprite(c, 0.70, 0.20);
+    o.baseW = 0.70; o.baseH = 0.20;
     o.sprite.renderOrder = 12;
     o.mat.depthTest = false;
     o.hidden = i === 0;
@@ -1000,6 +1001,19 @@ export class Table3D {
   potPos() { return { x: TABLE.pot.x, z: TABLE.pot.z }; }
   platePos(i) { const p = seatPos(i, this.seatCount); return { x: p.x * 0.8, z: p.z * 0.8 }; }
 
+  /** G19: scale (and fade) the floating name plates with the camera distance so close-ups stay readable and the
+   *  plates never cover the whole frame. f=1 restores the normal size. */
+  setPlateScale(f = 1, opacity = 1) {
+    const k = Math.max(0.12, Math.min(1.2, Number.isFinite(+f) ? +f : 1));
+    const op = Math.max(0.30, Math.min(1, Number.isFinite(+opacity) ? +opacity : 1));
+    if (this._plateK === k && this._plateOp === op) return;
+    this._plateK = k; this._plateOp = op;
+    for (const o of this.plates) {
+      if (!o || o.hidden) continue;
+      o.sprite.scale.set((o.baseW || 0.70) * k, (o.baseH || 0.20) * k, 1);
+      if (o.mat) { o.mat.opacity = op; o.mat.needsUpdate = false; }
+    }
+  }
   update(dt) {
     this._t += dt;
     if (this.activeRing.visible) {

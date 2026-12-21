@@ -329,45 +329,73 @@ export function lookSignature(cfg) {
   return [v.model, v.slots.hair.id, v.slots.hair.color || '', v.slots.glasses.id, v.slots.headwear ? v.slots.headwear.id : '', v.slots.headwear ? v.slots.headwear.color || '' : '', v.slots.clothing ? v.slots.clothing.color || '' : ''].join('|');
 }
 
-// Ten curated, clearly recognisable personas: balanced bm04/fp02, different hair/colour, glasses, headwear and
-// outfit tint. Every look differs from every other in at least two visible attributes.
-export const BOT_LOOKS = [
-  { id: 'lars-classic',   cfg: { model: 'bm04', hair: ['hair.crop', 'black'],    glasses: 'glasses.none',       headwear: ['headwear.none', null],     clothing: 'sand' } },
-  { id: 'nora-teal',      cfg: { model: 'fp02', hair: ['hair.wave', 'copper'],   glasses: 'glasses.classic',    headwear: ['headwear.beanie', 'teal'], clothing: 'original' } },
-  { id: 'bald-cap',       cfg: { model: 'bm04', hair: ['hair.none', null],      glasses: 'glasses.sunglasses', headwear: ['headwear.cap', 'crimson'], clothing: 'sky' } },
-  { id: 'nora-honey',     cfg: { model: 'fp02', hair: ['hair.knot', 'honey'],    glasses: 'glasses.none',       headwear: ['headwear.none', null],     clothing: 'rose' } },
-  { id: 'lars-silver',    cfg: { model: 'bm04', hair: ['hair.crop', 'silver'],   glasses: 'glasses.amber',      headwear: ['headwear.none', null],     clothing: 'sage' } },
-  { id: 'nora-classic',   cfg: { model: 'fp02', hair: ['hair.wave', 'black'],    glasses: 'glasses.sunglasses', headwear: ['headwear.none', null],     clothing: 'gold' } },
-  { id: 'lars-beanie',    cfg: { model: 'bm04', hair: ['hair.crop', 'chestnut'], glasses: 'glasses.none',       headwear: ['headwear.beanie', 'charcoal'], clothing: 'plum' } },
-  { id: 'nora-cap',       cfg: { model: 'fp02', hair: ['hair.crop', 'honey'],    glasses: 'glasses.classic',    headwear: ['headwear.cap', 'sand'],    clothing: 'teal' } },
-  { id: 'bald-classic',   cfg: { model: 'bm04', hair: ['hair.none', null],      glasses: 'glasses.classic',    headwear: ['headwear.none', null],     clothing: 'rose' } },
-  { id: 'nora-beanie',    cfg: { model: 'fp02', hair: ['hair.wave', 'chestnut'], glasses: 'glasses.none',       headwear: ['headwear.beanie', 'navy'], clothing: 'sand' } },
-].map((l) => {
-  const the = l.cfg, slots = {
-    hair: { id: the.hair[0], ...(the.hair[1] ? { color: the.hair[1] } : {}) },
-    glasses: { id: the.glasses },
-    headwear: { id: the.headwear[0], ...(the.headwear[1] ? { color: the.headwear[1] } : {}) },
-    clothing: { id: 'clothing.standard', color: the.clothing },
-  };
-  return { id: l.id, cfg: validateAvatarConfig({ v: 2, model: the.model, slots, voice: the.model === 'fp02' ? 'f1' : 'm1', trick: 'shuffle', roomPref: 'auto' }) };
-});
+// G22 fix3: one stable persona per bot — 50 unique looks (25 bm04 / 25 fp02) indexed like the bot roster, so a
+// table NEVER re-assigns looks when someone busts/refills or when seats change order. Same name -> same look.
+const HAIR_M = [['hair.crop', 'black'], ['hair.none', null], ['hair.crop', 'espresso'], ['hair.crop', 'silver'], ['hair.crop', 'chestnut']];
+const HAIR_F = [['hair.wave', 'black'], ['hair.knot', 'honey'], ['hair.wave', 'copper'], ['hair.crop', 'honey'], ['hair.knot', 'chestnut']];
+const BOT_HAIR_COLS = ['black', 'espresso', 'chestnut', 'copper', 'honey', 'silver'];
+const BOT_GLASSES = ['glasses.none', 'glasses.classic', 'glasses.sunglasses', 'glasses.amber'];
+const BOT_HAT_COLS = ['navy', 'teal', 'crimson', 'sand', 'charcoal', 'cream'];
+const BOT_CLOTHING = ['original', 'sand', 'sky', 'sage', 'rose', 'gold', 'plum', 'teal'];
+function buildBotLooks() {
+  const out = [];
+  const used = new Set();
+  for (let i = 0; i < 50; i++) {
+    const model = i % 2 ? 'fp02' : 'bm04';
+    const j = Math.floor(i / 2);                       // 0..24 per model
+    const female = model === 'fp02';
+    const style = (female ? HAIR_F : HAIR_M)[j % 5][0];
+    const bald = style === 'hair.none';
+    const hairCol = bald ? null : BOT_HAIR_COLS[(j + Math.floor(j / 5) * (female ? 2 : 1) + (female ? 1 : 0)) % 6];
+    const glasses = BOT_GLASSES[(j + Math.floor(j / 5) * 2 + Math.floor(j / 10) + (female ? 1 : 0)) % 4];
+    // headwear pattern: none / cap / none / beanie / cap — never a cap/beanie over the high knot (clips)
+    const hwId = ['headwear.none', 'headwear.cap', 'headwear.none', 'headwear.beanie', 'headwear.cap'][j % 5];
+    // never a cap/beanie over the high knot (clips); beanies get darker knit colours, caps include sand/cream
+    const hwPick = style === 'hair.knot' ? 'headwear.none' : hwId;
+    const hwCol = hwPick === 'headwear.none' ? null
+      : hwPick === 'headwear.beanie'
+        ? ['teal', 'navy', 'charcoal', 'crimson'][(j + (female ? 1 : 0)) % 4]
+        : ['crimson', 'navy', 'sand', 'charcoal', 'cream', 'teal'][(j * 3 + Math.floor(j / 5) + (female ? 2 : 0)) % 6];
+    const clothing = BOT_CLOTHING[(j * 3 + Math.floor(j / 8) + (female ? 1 : 0)) % 8];
+    const slots = {
+      hair: { id: style, ...(hairCol ? { color: hairCol } : {}) },
+      glasses: { id: glasses },
+      headwear: { id: hwPick, ...(hwCol ? { color: hwCol } : {}) },
+      clothing: { id: 'clothing.standard', color: clothing },
+    };
+    // deterministic uniqueness repair: if this tuple collides with an earlier persona, rotate glasses → clothing →
+    // hair colour until the signature is new (never changes afterwards: the roster table is built once)
+    let cfg = validateAvatarConfig({ v: 2, model, slots, voice: female ? 'f1' : 'm1', trick: 'shuffle', roomPref: 'auto' });
+    for (let g = 1; used.has(lookSignature(cfg)) && g <= 4; g++) {
+      slots.glasses = { id: BOT_GLASSES[(BOT_GLASSES.indexOf(glasses) + g) % 4] };
+      cfg = validateAvatarConfig({ v: 2, model, slots, voice: female ? 'f1' : 'm1', trick: 'shuffle', roomPref: 'auto' });
+    }
+    for (let c = 1; used.has(lookSignature(cfg)) && c <= 8; c++) {
+      slots.clothing = { id: 'clothing.standard', color: BOT_CLOTHING[(BOT_CLOTHING.indexOf(clothing) + c) % 8] };
+      cfg = validateAvatarConfig({ v: 2, model, slots, voice: female ? 'f1' : 'm1', trick: 'shuffle', roomPref: 'auto' });
+    }
+    for (let h = 1; used.has(lookSignature(cfg)) && h <= 6 && !bald; h++) {
+      slots.hair = { id: style, color: BOT_HAIR_COLS[(BOT_HAIR_COLS.indexOf(hairCol) + h) % 6] };
+      cfg = validateAvatarConfig({ v: 2, model, slots, voice: female ? 'f1' : 'm1', trick: 'shuffle', roomPref: 'auto' });
+    }
+    used.add(lookSignature(cfg));
+    out.push({ id: `persona-${String(i + 1).padStart(2, '0')}`, cfg });
+  }
+  return out;
+}
+export const BOT_LOOKS = buildBotLooks();
 
 function hashStr(s) { let h = 2166136261 >>> 0; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; } return h >>> 0; }
 
-/** Stable, recognisable persona look for a bot name: same name -> same look; avoids looks in `avoid` (signatures). */
-export function botPersonaLook(name, avoid = []) {
+/** Stable, recognisable persona look for a bot. `index` = the bot's fixed roster slot (0..49): every roster bot has
+ *  its own unique look, independent of seat order, busts and refills. Without an index the name hash picks the look. */
+export function botPersonaLook(name, index) {
   const key = String(name || 'bot');
-  const start = hashStr(key) % BOT_LOOKS.length;
-  const skip = new Set(avoid || []);
-  for (let k = 0; k < BOT_LOOKS.length; k++) {
-    const l = BOT_LOOKS[(start + k) % BOT_LOOKS.length];
-    if (!skip.has(lookSignature(l.cfg))) {
-      const cfg = validateAvatarConfig(l.cfg);
-      cfg.voice = (cfg.model === 'fp02' ? 'f' : 'm') + (1 + (hashStr(key) % 8));
-      return cfg;
-    }
-  }
-  return validateAvatarConfig(BOT_LOOKS[start].cfg);
+  const n = Number(index);
+  const idx = Number.isFinite(n) && index !== null && index !== '' ? ((Math.trunc(n) % BOT_LOOKS.length) + BOT_LOOKS.length) % BOT_LOOKS.length : (hashStr(key) % BOT_LOOKS.length);
+  const cfg = validateAvatarConfig(BOT_LOOKS[idx].cfg);
+  cfg.voice = (cfg.model === 'fp02' ? 'f' : 'm') + (1 + (hashStr(key) % 8));
+  return cfg;
 }
 
 // Deterministic pseudo-random valid look (bots / dev scenes). Diverse models, styles and colours.

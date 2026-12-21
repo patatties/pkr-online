@@ -499,8 +499,9 @@ const FELT_PAL = {
   apartment: { light: '#8c5a34', base: '#714528', dark: '#4c2d17', ink: '#e6d8c0' },
   lounge:    { light: '#21709f', base: '#155678', dark: '#0b3650', ink: '#d4e6f2' },
   casino:    { light: '#a02c35', base: '#7d1b24', dark: '#4e0f17', ink: '#f0dfcc' },
-  // G21 tournament teal (PKR video feel): muted blue-green cloth, white oval + cream POKER lockup
-  tournament: { light: '#3fa59b', base: '#2c8881', dark: '#1b615c', ink: '#f3f8f3' },
+  // G21 fix3: deeper, greener teal matching the Astra reference felt (less minty, darker; white oval/labels keep
+  // full contrast). Rendered median ~#2f6a61 under the bright ballroom lighting.
+  tournament: { light: '#26766d', base: '#185650', dark: '#0b3936', ink: '#eaf2ee' },
 };
 export function feltTexture(roomId) {
   const pal = FELT_PAL[roomId] || FELT_PAL.lounge;
@@ -825,9 +826,12 @@ const CHIP_STYLE = {
   500:  { base: '#6b3fa0', accent: '#f1eee4', text: '#ffffff' },
   1000: { base: '#d8a536', accent: '#3a2a12', text: '#1d1d1f' },
   // G23 tournament denominations (distinct hues + high-contrast edge spots so piles stay readable at 720p)
-  5000:   { base: '#e2761f', accent: '#f8ecd4', text: '#ffffff' },
-  25000:  { base: '#c22f7f', accent: '#fbe9f4', text: '#ffffff' },
-  100000: { base: '#142a55', accent: '#f2c14e', text: '#f6e4ac' },
+  5000:    { base: '#e2761f', accent: '#f8ecd4', text: '#ffffff' },
+  25000:   { base: '#c22f7f', accent: '#fbe9f4', text: '#ffffff' },
+  100000:  { base: '#142a55', accent: '#f2c14e', text: '#f6e4ac' },
+  // G23 fix3: high-roller tournament chips so 1.2M and 1.5M differ (violet 500K, charcoal+gold 1M)
+  500000:  { base: '#5b2d82', accent: '#f4e4bd', text: '#fff3d6' },
+  1000000: { base: '#1f232a', accent: '#ffd76a', text: '#ffe6a3' },
 };
 
 export function chipFaceTexture(denom) {
@@ -859,8 +863,8 @@ export function chipFaceTexture(denom) {
   ctx.beginPath(); ctx.arc(64, 64, 34, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
   // denomination + micro text
   ctx.fillStyle = st.text; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  const label = denom >= 1000 ? `${Math.round(denom / 1000)}K` : (denom > 0 && denom < 1 ? (denom < 0.02 ? '1c' : String(Math.round(denom * 100))) : String(denom));
-  ctx.font = `800 ${label.length >= 4 ? 25 : label.length > 2 ? 30 : 36}px "Segoe UI", Arial, sans-serif`;
+  const label = denom >= 1000000 ? `${+(denom / 1000000).toFixed(1)}M` : denom >= 1000 ? `${Math.round(denom / 1000)}K` : (denom > 0 && denom < 1 ? (denom < 0.02 ? '1c' : String(Math.round(denom * 100))) : String(denom));
+  ctx.font = `800 ${label.length >= 4 ? 24 : label.length > 2 ? 30 : 36}px "Segoe UI", Arial, sans-serif`;
   ctx.fillText(label, 64, 64);
   ctx.font = '700 8px "Segoe UI", Arial, sans-serif';
   ctx.fillStyle = rgba(st.text, 0.75);
@@ -1147,17 +1151,17 @@ export function cardHighlightTexture() {
   ctx.clearRect(0, 0, W, H);
   const x = 21, y = 27, w = 214, h = 298, r = 16;      // card perimeter inside the 1.20 x 1.18 halo plane
   // warm golden wash over the card face (reads at hero distance; pip/rank contrast stays good)
-  ctx.fillStyle = 'rgba(255,214,120,0.22)'; rr(ctx, x, y, w, h, r); ctx.fill();
-  rr(ctx, x, y, w, h, r); ctx.strokeStyle = 'rgba(255,214,120,0.85)'; ctx.lineWidth = 3.5; ctx.stroke();
+  ctx.fillStyle = 'rgba(255,214,120,0.25)'; rr(ctx, x, y, w, h, r); ctx.fill();
+  rr(ctx, x, y, w, h, r); ctx.strokeStyle = 'rgba(255,214,120,0.88)'; ctx.lineWidth = 4; ctx.stroke();
   // bright gold ring just outside the card edge on the felt: strong contrast on the teal cloth + soft glow
   ctx.save();
-  ctx.shadowColor = 'rgba(255,196,84,0.95)'; ctx.shadowBlur = 14;
-  rr(ctx, 10, 15, 236, 322, 22);
-  ctx.strokeStyle = 'rgba(255,214,112,0.96)'; ctx.lineWidth = 9; ctx.stroke();
+  ctx.shadowColor = 'rgba(255,196,84,0.98)'; ctx.shadowBlur = 16;
+  rr(ctx, 9, 14, 238, 324, 22);
+  ctx.strokeStyle = 'rgba(255,214,112,0.98)'; ctx.lineWidth = 10.5; ctx.stroke();
   ctx.stroke();
   ctx.restore();
-  rr(ctx, 10, 15, 236, 322, 22); ctx.strokeStyle = '#ffcf5a'; ctx.lineWidth = 5.5; ctx.stroke();
-  rr(ctx, 12, 17, 232, 318, 20); ctx.strokeStyle = 'rgba(255,248,214,0.9)'; ctx.lineWidth = 1.8; ctx.stroke();
+  rr(ctx, 9, 14, 238, 324, 22); ctx.strokeStyle = '#ffd05a'; ctx.lineWidth = 6.5; ctx.stroke();
+  rr(ctx, 11.5, 16.5, 233, 319, 20); ctx.strokeStyle = 'rgba(255,249,220,0.94)'; ctx.lineWidth = 2.2; ctx.stroke();
   return c;
 }
 

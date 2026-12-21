@@ -6,11 +6,60 @@ import { chipFaceTexture, chipSideTexture } from './textures.js';
 
 export const CHIP_R = 0.045;
 export const CHIP_H = 0.0135;
-export const DENOMS = [100000, 25000, 5000, 1000, 500, 100, 25, 5, 1];
-// G23: tournament ladder (5,000 / 25,000 / 100,000) becomes active from 5,000 chips upward, so 25k/75k/250k/
-// 500k/1M stay compact and distinct (1 / 3 / 4 / 5 / 10 chips, max height 13.5 cm — inside the hand/card target).
-export const TMT_DENOMS = [100000, 25000, 5000];
+// G23 fix3: high-roller chips 500K / 1M on top of the tournament ladder, plus 1K..1 for change.
+export const DENOMS = [1000000, 500000, 100000, 25000, 5000, 1000, 500, 100, 25, 5, 1];
+export const TMT_DENOMS = [1000000, 500000, 100000, 25000, 5000];
 export const TMT_FROM = 5000;
+export const TMT_MAX_CHIPS = 16;              // 16 chips = 21.6 cm still fits the existing single-stack footprint
+// Cash ladder in dollars: 1000 / 500 / 100 / 25 / 5 / 1 / 0.10 / 0.05 / 0.01 (no 25c chip: $0.25 = 2x10c + 1x5c)
+export const DENOMS_CASH = [1000, 500, 100, 25, 5, 1, 0.10, 0.05, 0.01];
+export const DENOMS_CENTS = [100000, 50000, 10000, 2500, 500, 100, 10, 5, 1];
+/** Build a denomination breakdown. Greedy largest-first with a per-denomination cap (so small change still fits)
+ *  and round-half on the leftover: when the chip cap is reached the closest single chip is added (or omitted)
+ *  instead of silently flooring the amount. Works in integer units (chips for tournament, cents for cash). */
+function ladderBreakdown(a, ladder, maxChips, tmt) {
+  const counts = new Array(ladder.length).fill(0);
+  const scale = tmt ? 1 : 100;
+  const target = Math.max(1, Math.round(a * scale));      // round-half to 1 chip / 1 cent
+  const cap = Math.max(1, maxChips | 0);
+  const limit = tmt ? Math.min(cap, TMT_MAX_CHIPS) : cap;
+  let rem = target, left = limit;
+  for (let i = 0; i < ladder.length; i++) {
+    const v = Math.round(ladder[i] * scale);
+    if (rem < v) continue;
+    const capD = (v === 2500 && !tmt) ? 4 : 6;            // classic $25 piles stay a handful of chips
+    let n = Math.floor(rem / v + 1e-9);
+    n = Math.min(n, capD, Math.max(1, Math.min(left, capD)));
+    if (n <= 0) continue;
+    counts[i] = n; rem -= n * v; left -= n;
+    if (left <= 0) break;
+  }
+  if (rem > 0) {
+    // round-half: one extra chip is allowed over the cap, picking the denomination closest to the remainder
+    const total = counts.reduce((s, n) => s + n, 0);
+    if (total < limit + 1) {
+      let best = -1, bestDiff = rem;
+      for (let i = 0; i < ladder.length; i++) {
+        const v = Math.round(ladder[i] * scale);
+        const capD = (v === 2500 && !tmt) ? 4 : 6;
+        if (counts[i] >= capD) continue;
+        const diff = Math.abs(rem - v);
+        if (diff < bestDiff) { bestDiff = diff; best = i; }
+      }
+      if (best >= 0) counts[best] += 1;
+    }
+  }
+  const parts = [];
+  for (let i = 0; i < ladder.length; i++) if (counts[i] > 0) parts.push({ denom: ladder[i], count: counts[i] });
+  if (!parts.length) parts.push({ denom: tmt ? 1 : 0.05, count: 1 });
+  return parts;
+}
+
+export function chipBreakdown(amount, maxChips = 14) {
+  const a = Number(amount) || 0;
+  if (a <= 0) return [];
+  return a >= TMT_FROM ? ladderBreakdown(a, DENOMS, maxChips, true) : ladderBreakdown(a, DENOMS_CASH, maxChips, false);
+}
 
 let _sideGeo = null, _topGeo = null;
 function sideGeo() {
@@ -20,48 +69,6 @@ function sideGeo() {
 function topGeo() {
   if (!_topGeo) { _topGeo = new THREE.CircleGeometry(1, 28); _topGeo.rotateX(-Math.PI / 2); }
   return _topGeo;
-}
-
-// Cash games use cent blinds ($0.05 / $0.10 / $0.25), so the breakdown works in cents and knows the
-// fractional denominations 0.25 / 0.10 / 0.05 next to the classic 1 / 5 / 25 / 100 / 500 / 1000 chips.
-export const DENOMS_CENTS = [100000, 50000, 10000, 2500, 1000, 500, 100, 25, 10, 5, 1];
-const DENOM_OF_CENTS = { 100000: 1000, 50000: 500, 10000: 100, 2500: 25, 1000: 5, 500: 1, 100: 0.25, 25: 0.10, 10: 0.05, 5: 0.01, 1: 0.01 };
-
-export function chipBreakdown(amount, maxChips = 14) {
-  const parts = [];
-  const a = Number(amount) || 0;
-  if (a <= 0) return parts;
-  if (a >= TMT_FROM) {
-    // tournament chip ladder: greedy 100K / 25K / 5K / 1K / ... capped at 12 chips (16.2 cm) so a single
-    // stack keeps a compact footprint inside the felt layout zone (LAYOUT_STACK_R 0.055) and under hand reach.
-    let rem = Math.round(a);
-    let left = Math.max(1, Math.min(maxChips | 0, 12));
-    for (const d of DENOMS) {
-      if (rem <= 0) break;
-      if (rem < d) continue;
-      let n = Math.floor(rem / d + 1e-9);
-      n = Math.min(n, Math.max(1, left));
-      parts.push({ denom: d, count: n });
-      rem -= n * d; left -= n;
-      if (left <= 0) break;
-    }
-    if (!parts.length) parts.push({ denom: 1, count: 1 });
-    return parts;
-  }
-  let rem = Math.max(1, Math.round(a * 100));          // cents
-  let left = Math.max(1, maxChips | 0);
-  for (const c of DENOMS_CENTS) {
-    if (rem <= 0) break;
-    if (rem < c) continue;
-    let n = Math.floor(rem / c + 1e-9);
-    if (c === 2500 && n > 4) n = 4;                    // keep classic $25 piles to a handful of chips
-    n = Math.min(n, Math.max(1, Math.min(6, left)));
-    parts.push({ denom: DENOM_OF_CENTS[c], count: n });
-    rem -= n * c; left -= n;
-    if (left <= 0) break;
-  }
-  if (!parts.length) parts.push({ denom: 0.05, count: 1 });
-  return parts;
 }
 
 export class Chips3D {

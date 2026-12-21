@@ -146,7 +146,7 @@ function makeSeats(n, seed = 1, real = false) {
   for (let i = 0; i < n; i++) {
     let avatarConfig;
     if (i === 0) avatarConfig = randomAvatarConfig(seed * 31 + 1);
-    else if (real) avatarConfig = botPersonaLook(BOT_NAMES[(i * 7 + 3) % BOT_NAMES.length], []);
+    else if (real) { const bn = BOT_NAMES[(i * 7 + 3) % BOT_NAMES.length]; avatarConfig = botPersonaLook(bn, BOT_NAMES.indexOf(bn)); }
     else avatarConfig = randomAvatarConfig(seed * 31 + i * 7);
     out.push({ name: i === 0 ? 'You' : BOT_NAMES[(i * 7 + 3) % BOT_NAMES.length], avatarConfig, flag: ['gb', 'us', 'de', 'fr', 'se', 'ca', 'au', 'es', 'nl', 'br'][i % 10], isHero: i === 0 });
   }
@@ -224,18 +224,97 @@ if (mode === 'shots') {
     log(`HALLPERF-ROOM ${room} meshes=${rm.meshes} tris=${rm.tris}`);
   }
 } else if (mode === 'chips') {
-  // denomination ladder on a 10-seat tournament table: 25k / 75k / 250k / 500k / 1M on seats 1..5
-  const amounts = [25000, 75000, 250000, 500000, 1000000, 5000, 100000, 3000, 1500000, 175000];
+  // fix3 denomination ladder: 507,384 / 1.2M / 1.5M / 1M / 500K / 250K / 75K / 25K on seats 0..7
+  const amounts = [507384, 1200000, 1500000, 1000000, 500000, 250000, 75000, 25000, 5000, 3000];
   await stage('tournament', 10, { seed: 5, real: true, stacks: amounts, pot: 507384, bets: [], boardCount: 5 });
-  world.setStacks(amounts);
+  world.setChipFormatter((v) => Math.round(Number(v) || 0).toLocaleString('en-US'));
+  world.setStacks(amounts); world.setPot(507384);
   await sleep(700);
   const info = world.getDebugInfo();
   const heights = (world.reserves || []).map((r) => (r && r.group ? +((r.group.userData.height || 0).toFixed(4)) : 0));
-  report.chips = { amounts, heights, draws: info.drawCalls };
-  log('CHIPS ' + JSON.stringify(report.chips));
+  const parts = (world.reserves || []).map((r) => (r && r.group && r.group.userData.parts) || []);
+  report.chips = { amounts, heights, parts, draws: info.drawCalls };
+  log('CHIPS ' + JSON.stringify({ amounts, heights }));
   await setCam(null); await shot('chips-10-hero');
   await setCam({ tx: 0.2, ty: 0.82, tz: 0.15, yaw: 0.25, pitch: 1.02, dist: 3.6, fov: 42 }); await shot('chips-10-top');
   await setCam({ tx: 0.4, ty: 0.82, tz: 0.35, yaw: 0.8, pitch: 0.38, dist: 2.5, fov: 40 }); await shot('chips-10-close');
+  // cash ladder: $0.25 -> 2x10c + 1x5c, $10 -> 2x5, plus a few odd amounts
+  const cash = [0.25, 10, 2.5, 0.75, 0.1, 0.05, 37, 15, 0.13, 924.5];
+  await stage('lounge', 10, { seed: 5, stacks: cash, pot: 2.5, bets: [], boardCount: 5, real: false });
+  world.setStacks(cash);
+  await sleep(700);
+  world.highlightBoard(null);
+  report.cash = { amounts: cash, heights: (world.reserves || []).map((r) => (r && r.group ? +((r.group.userData.height || 0).toFixed(4)) : 0)), parts: (world.reserves || []).map((r) => (r && r.group && r.group.userData.parts) || []) };
+  log('CHIPS-CASH ' + JSON.stringify({ amounts: cash, parts: report.cash.parts }));
+  await setCam(null); await shot('chips-cash-hero');
+  await setCam({ tx: 0.2, ty: 0.82, tz: 0.15, yaw: 0.25, pitch: 1.02, dist: 3.6, fov: 42 }); await shot('chips-cash-top');
+  await setCam({ tx: 0.4, ty: 0.82, tz: 0.35, yaw: 0.8, pitch: 0.38, dist: 2.5, fov: 40 }); await shot('chips-cash-close');
+} else if (mode === 'camtour') {
+  // G19 camera probe: default / action / showdown / result / emote-off states in the tournament hall (6 + 10 seats)
+  report.cam = {};
+  for (const n of (seatsArg ? [seatsArg] : [6, 10])) {
+    await stage('tournament', n, { seed: 5, real: true, boardCount: 5, pot: 183768, bets: [[1, 12500], [3, 12500]], active: 1 });
+    world.setChipFormatter((v) => Math.round(Number(v) || 0).toLocaleString('en-US'));
+    world.setPot(world.potAmount); world.setStacks(world.stacks);
+    await sleep(500);
+    await shot(`cam-${n}-default`);
+    const cdef = world.getDebugInfo().camera;
+    await shot(`cam-${n}-action`);
+    // showdown framing (all hole cards face-up for the two players in the hand)
+    await world.revealHole(1, world.holeCards[1]); await world.revealHole(n - 2, world.holeCards[n - 2]);
+    await sleep(300); await shot(`cam-${n}-showdown`);
+    // result / winner shot exactly as awardPot sets it (dynamic director ON path, wide showdown frame)
+    world._eventCam = true; world._dynPlate(null);
+    await world._camGo(world._bustGoal(1), 9, 800);
+    const b = world.board.slice();
+    world.highlightBoard(b.slice(0, 3)); world._restoreBoardDimForProbe = null;
+    await sleep(250);
+    await shot(`cam-${n}-result`);
+    const cres = world.getDebugInfo();
+    const resPlateK = +(world.table._plateK || 1);
+    world.highlightBoard(null);
+    // emote with the dynamic camera OFF: camera must stay on the default hero framing (no automatic zoom)
+    world._eventCam = false; world.setCameraPreset('hero'); world.camK = 40; await sleep(700);
+    const before = { ...world.camState };
+    world.emote(1, 'applaud').catch(() => {});
+    await sleep(650);
+    const during = { ...world.camState };
+    await shot(`cam-${n}-emote-off`);
+    await sleep(2600);
+    const moved = Math.abs(during.dist - before.dist) + Math.abs(during.yaw - before.yaw) + Math.abs(during.pitch - before.pitch) + Math.abs(during.tx - before.tx);
+    report.cam[n] = { hero: cdef, resultCam: cres.camera, resultPlateScale: resPlateK, emote: { beforeDist: +before.dist.toFixed(3), duringDist: +during.dist.toFixed(3), moved: +moved.toFixed(4) }, dynamic: world.dynamic };
+    log(`CAMTOUR-${n} ` + JSON.stringify(report.cam[n]));
+    await sleep(300);
+  }
+} else if (mode === 'persona') {
+  // G22 fix3: same bot name -> same look, no matter who else busts / refills / changes seat
+  const n = 10;
+  await stage('tournament', n, { seed: 5, real: true, boardCount: 5, pot: 9500, bets: [[1, 250]], });
+  await sleep(500);
+  world.setChipFormatter((v) => Math.round(Number(v) || 0).toLocaleString('en-US'));
+  const names = makeSeats(n, 5, true).map((s) => s.name);
+  const readSigs = () => { const o = {}; for (let i = 0; i < n; i++) { const av = world.avatars[i]; if (av) o[world.seats[i].name] = lookSigOf(av.cfg); } return o; };
+  const lookSigOf = (c) => [c.model, c.slots.hair.id, c.slots.hair.color || '', c.slots.glasses.id, c.slots.headwear ? c.slots.headwear.id : '', c.slots.headwear ? c.slots.headwear.color || '' : '', c.slots.clothing ? c.slots.clothing.color || '' : ''].join('|');
+  const before = readSigs();
+  await shot('persona-before');
+  // seat 3 busts (null), seat 5 is replaced by a different bot (refill), seat 7 refills with another bot
+  const seatsA = makeSeats(n, 5, true);
+  seatsA[3] = null;
+  seatsA[5] = { ...seatsA[5], name: BOT_NAMES[1], avatarConfig: botPersonaLook(BOT_NAMES[1], 1) };
+  await world.setSeats(seatsA); await sleep(400);
+  const afterBust = readSigs();
+  await shot('persona-busted');
+  const seatsB = makeSeats(n, 5, true);
+  seatsB[5] = { ...seatsB[5], name: BOT_NAMES[2], avatarConfig: botPersonaLook(BOT_NAMES[2], 2) };   // refill: another new bot
+  seatsB[7] = { ...seatsB[7], name: BOT_NAMES[3], avatarConfig: botPersonaLook(BOT_NAMES[3], 3) };
+  await world.setSeats(seatsB); await sleep(400);
+  const afterRefill = readSigs();
+  await shot('persona-refill');
+  const stable = [];
+  for (const k of Object.keys(afterRefill)) if (before[k] && afterBust[k] && afterRefill[k]) stable.push({ name: k, same: before[k] === afterRefill[k] });
+  const uniqBefore = new Set(Object.values(before)).size, uniqAfter = new Set(Object.values(afterRefill)).size;
+  report.persona = { before, afterBust, afterRefill, stable, uniqBefore, uniqAfter, names };
+  log('PERSONA ' + JSON.stringify({ stable: stable.filter((s) => !s.same), uniqBefore, uniqAfter }));
 } else if (mode === 'w3w4') {
   // W3 board highlight + W4 seatScreen projection markers on 6 / 9 / 10 seats (+ resize & DPR)
   const nList = seatsArg ? [seatsArg] : [6, 9, 10];
@@ -268,7 +347,7 @@ if (mode === 'shots') {
     const winIds = n === 6 ? [b[0], b[1], b[2], b[4]] : b.slice(0, 5);
     world.highlightBoard(winIds);
     await sleep(450);
-    const hi = world.getDebugInfo().boardHi;
+    const hi = world.getDebugInfo().boardHi, dimN = world._boardDim ? world._boardDim.size : 0;
     await setCam(null); await sleep(250);
     const pts = drawMarkers(n);
     await sleep(150);
@@ -281,7 +360,7 @@ if (mode === 'shots') {
     await shot(`w3w4-${n}-off`);
     markers.innerHTML = '';
     await setCam(null);
-    report.w3[n] = { board: b, winIds, halosOn: hi, halosOff: off };
+    report.w3[n] = { board: b, winIds, halosOn: hi, halosOff: off, dim: dimN, dimAfterOff: world._boardDim ? world._boardDim.size : -1 };
     report.w4[n] = { pts };
     // resize + high-DPI check on the 10-seat table only
     if (n === 10) {

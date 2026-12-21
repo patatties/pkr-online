@@ -24,6 +24,9 @@ const lerp = (a, b, t) => a + (b - a) * t;
 //   (top header strip, bottom action panel + hero hole-card panel).
 // The table view is shifted left/up with camera.setViewOffset by HUD_VIEW_SHIFT (fractions of W/H).
 export const HUD_VIEW_SHIFT = { x: 0.095, y: 0.05 };
+// G19: the tournament hall uses a much calmer, near-centred framing (the PKR video's ballroom table sits almost
+// centred; the compact MTT HUD leaves the right column narrow enough for a 3.5% shift instead of 9.5%).
+export const HUD_VIEW_SHIFT_TMT = { x: 0.035, y: 0.03 };
 const CAM_PRESETS = {
   hero: {
     6:  { tx: 0, ty: 0.80, tz: -0.30, yaw: 0.0,   pitch: 0.86, dist: 5.95, fov: 42 },
@@ -42,8 +45,16 @@ const CAM_PRESETS = {
     10: { tx: 0, ty: 0.84, tz: -0.08, yaw: 0.30,  pitch: 0.55, dist: 2.45, fov: 36 },
   },
 };
-function presetFor(name, seatCount) {
-  const p = CAM_PRESETS[name];
+// G19: tournament hall default camera — slightly lower pitch (~45° like the reference frame f_0141 instead of
+// 49°) with the whole table, avatars, board and stacks inside the centred safe area.
+const TMT_CAM_PRESETS = {
+  hero: {
+    6:  { tx: 0, ty: 0.80, tz: -0.26, yaw: 0.0, pitch: 0.78, dist: 6.10, fov: 42 },
+    10: { tx: 0, ty: 0.80, tz: -0.26, yaw: 0.0, pitch: 0.78, dist: 6.74, fov: 42 },
+  },
+};
+function presetFor(name, seatCount, roomId) {
+  const p = (roomId === 'tournament' && TMT_CAM_PRESETS[name]) ? TMT_CAM_PRESETS[name] : CAM_PRESETS[name];
   if (!p) return null;
   return p[seatCount > 6 ? 10 : 6] || p[6];
 }
@@ -105,6 +116,7 @@ function disposeRoomGroup(group) {
 
 const SOCIAL_EMOTES = { applaud: 1, thanks: 1, laugh: 1, shipit: 1, party: 1, GG: 1 };
 const BOT_NAME_SET = new Set((BOT_ROSTER || []).map((b) => b.name));
+const BOT_INDEX = new Map((BOT_ROSTER || []).map((b, i) => [b.name, i]));
 
 export class PKRWorld {
   constructor(canvas, audio) {
@@ -147,7 +159,7 @@ export class PKRWorld {
     this.holeCards = []; this.holeFaceUp = []; this.holeCount = [];
     this.board = []; this.boardMeshes = [];
     this._boardHighlight = []; this._boardHalos = []; this._boardHaloMat = null; this._boardHaloGeo = null;
-    this._boardHaloGlowGeo = null; this._boardGlow = null; this._haloT = 0; this._seatScrV = null;
+    this._boardHaloGlowGeo = null; this._boardGlow = null; this._haloT = 0; this._seatScrV = null; this._boardDim = new Map();
     this.bets = []; this.reserves = []; this.potStack = null; this.potAmount = 0;
     this.dealer = -1; this.activeSeat = -1;
     this.dynamic = false; this.dynTimer = 0; this.dynLastKind = ''; this.dynLastSeat = -1;
@@ -416,8 +428,9 @@ export class PKRWorld {
     const w = Math.max(2, c.clientWidth || window.innerWidth || 1280);
     const h = Math.max(2, c.clientHeight || window.innerHeight || 720);
     const useShift = this.mode === 'table';
-    const ox = useShift ? HUD_VIEW_SHIFT.x * w : 0;
-    const oy = useShift ? HUD_VIEW_SHIFT.y * h : 0;
+    const sh = this.roomId === 'tournament' ? HUD_VIEW_SHIFT_TMT : HUD_VIEW_SHIFT;
+    const ox = useShift ? sh.x * w : 0;
+    const oy = useShift ? sh.y * h : 0;
     const key = `${w}|${h}|${ox.toFixed(1)}|${oy.toFixed(1)}`;
     if (this._viewKey === key) return;
     this._viewKey = key;
@@ -465,7 +478,7 @@ export class PKRWorld {
 
   // ------------------------------------------------------------- camera ------
   _setCamGoal(preset, instant = false) {
-    const p = typeof preset === 'string' ? presetFor(preset, this.seatCount) : preset;
+    const p = typeof preset === 'string' ? presetFor(preset, this.seatCount, this.roomId) : preset;
     if (!p) return;
     this.camGoal = { tx: p.tx, ty: p.ty, tz: p.tz, yaw: p.yaw, pitch: p.pitch, dist: p.dist, fov: p.fov };
     if (instant) this.camState = { ...this.camGoal };
@@ -494,7 +507,7 @@ export class PKRWorld {
       if (!this._eventCam) { this._presetHair(this.preset || 'hero'); if (this._handActive) this._returnHero(4.0); }
     }
   }
-  _returnHero(k = 4.2) { const p = presetFor('hero', this.seatCount); if (p) { this.camGoal = { ...p }; this.camK = k; } }
+  _returnHero(k = 4.2) { const p = presetFor('hero', this.seatCount, this.roomId); if (p) { this.camGoal = { ...p }; this.camK = k; } }
   /** end a temporary social cam: restore the exact previous camera goal (only if nobody else took the camera meanwhile) */
   _socialEnd(restore = true) {
     const sc = this._socialCam; if (!sc) return; this._socialCam = null;
@@ -598,7 +611,7 @@ export class PKRWorld {
   // -------------------------------------------------- event camera director --
   // (active only when setDynamicCamera(true): peekCards / dealBoard / awardPot cut away and
   //  always come back to the hero preset; with the director off the framing is left alone.)
-  _heroGoal() { return { ...presetFor('hero', this.seatCount) }; }
+  _heroGoal() { return { ...presetFor('hero', this.seatCount, this.roomId) }; }
   _camSettled() {
     const s = this.camState, g = this.camGoal;
     const e = (Math.abs(s.tx - g.tx) + Math.abs(s.ty - g.ty) + Math.abs(s.tz - g.tz)) / Math.max(0.25, g.dist)
@@ -674,13 +687,13 @@ export class PKRWorld {
   _boardCamGoal() {
     return { tx: 0.02, ty: 0.78, tz: TABLE.boardZ + 0.07, yaw: 0.28, pitch: 0.30, dist: 1.74, fov: 33 };
   }
-  // winner bust shot from the table side (used by awardPot)
+  // G19: result/winner shot — wider "showdown" frame like the PKR video (board, pot, both hands and the winner
+  // stay in frame); no more face bust that pushes the royal-flush board out of view.
   _bustGoal(i) {
-    const av = this.avatars[i]; const d = this._seatDir(i);
-    const h = av ? av.getHeadWorldPos(new THREE.Vector3()) : new THREE.Vector3(d.x, 1.28, d.z);
-    const side = (i % 2 ? -1 : 1);
-    const yaw = Math.atan2(d.dx, d.dz) + side * 0.24;
-    return { tx: h.x + d.dx * 0.05, ty: h.y - 0.02, tz: h.z + d.dz * 0.05, yaw, pitch: 0.11, dist: 2.0, fov: 33 };
+    const d = this._seatDir(i);
+    const side = (i % 2 ? -1 : 1), n = this.seatCount || 6;
+    const yaw = Math.atan2(d.dx, d.dz) * 0.30 + side * 0.16;
+    return { tx: 0, ty: 0.82, tz: -0.02, yaw, pitch: 0.60, dist: n > 6 ? 4.70 : 4.25, fov: 38 };
   }
 
   async peekCards(seatIndex) {
@@ -813,6 +826,7 @@ export class PKRWorld {
     }
     this._clearWinStacks();
     this._disposeBoardHalo();
+    this._boardDim = new Map();
     this._boardHighlight = []; this._boardHalos = [];
     this.room = null; this.roomGroup = null; this.table = null; this.cards = null; this.chips = null;
     this.avatars = []; this.seats = []; this.stacks = [];
@@ -965,7 +979,6 @@ export class PKRWorld {
     if (!this.table) return Promise.resolve();
     if (!this._avatarAssetsReady) return this.ensureAvatarAssets().then(() => this.setSeats(seats));
     const n = this.seatCount;
-    const usedSigs = [];
     for (let i = 0; i < n; i++) {
       const info = seats && seats[i] ? seats[i] : null;
       const prev = this.seats[i];
@@ -978,13 +991,13 @@ export class PKRWorld {
         if (this.reserves && this.reserves[i]) { const rg = this.reserves[i].group; if (rg && rg.parent) rg.parent.remove(rg); this.reserves[i] = null; }
         continue;
       }
-      // Bot personas (G22): every engine bot gets a stable, recognisable look (balanced bm04/fp02, hair, glasses,
-      // headwear, outfit tint) and no two seats at the table repeat the same look. Humans keep their own avatar.
+      // Bot personas (G22 fix3): every engine bot has its own fixed look from the 50-look roster table, keyed by
+      // the bot's roster index — independent of seat order, busts, refills and who else is at the table. A player
+      // keeps the same face/hair/hat/outfit for the whole tournament. Humans keep their own avatar.
       const isBot = !info.isHero && BOT_NAME_SET.has(String(info.name || ''));
       const cfg = isBot
-        ? botPersonaLook(info.name, usedSigs)
+        ? botPersonaLook(info.name, BOT_INDEX.get(String(info.name)))
         : validateAvatarConfig(info.avatarConfig || info.avatar || (prev && prev._cfg) || defaultAvatarConfig());
-      usedSigs.push(lookSignature(cfg));
       info._cfg = cfg;
       const key = JSON.stringify(cfg);
       const prevKey = prev && prev._cfg ? JSON.stringify(prev._cfg) : null;
@@ -1331,9 +1344,20 @@ export class PKRWorld {
   }
 
   _clearBoard() {
+    this._restoreBoardDim();
     for (const m of this.boardMeshes) this.cards && this.cards.releaseCard(m);
     this.boardMeshes = []; this.board = [];
     this._boardHalos = []; this._boardHighlight = [];
+  }
+
+  /** G13 fix3: restore every dimmed (non-winning) board card's own face material. */
+  _restoreBoardDim() {
+    if (!this._boardDim) return;
+    for (const [m, rec] of this._boardDim) {
+      try { if (Array.isArray(m.material) && rec && rec.orig) m.material[4] = rec.orig; } catch (_) {}
+      if (rec && rec.mat) rec.mat.dispose();
+    }
+    this._boardDim.clear();
   }
 
   // ---- W3: highlight the winning five board cards (gold border + soft glow; null/[] clears) ----------------
@@ -1354,6 +1378,7 @@ export class PKRWorld {
   }
   _syncBoardHighlight() {
     this._boardHalos = [];
+    this._restoreBoardDim();
     // always strip previous halos first (also when clearing with null/[]) — cards stay in place otherwise
     if (this.boardMeshes) {
       for (const m of this.boardMeshes) {
@@ -1370,7 +1395,17 @@ export class PKRWorld {
     for (let i = 0; i < this.boardMeshes.length; i++) {
       const m = this.boardMeshes[i];
       const card = m && m.userData ? Number(m.userData.card) : NaN;
-      if (!Number.isFinite(card) || !ids.includes(card)) continue;
+      if (!Number.isFinite(card)) continue;
+      if (!ids.includes(card)) {
+        // fix3: dim the non-winning board cards while the highlight is on (~38% darker, slightly desaturated)
+        if (Array.isArray(m.material) && m.material[4]) {
+          const orig = m.material[4];
+          const dm = orig.clone(); dm.name = 'card-dim'; dm.color.set('#7c7a74');
+          m.material[4] = dm;
+          this._boardDim.set(m, { orig, mat: dm });
+        }
+        continue;
+      }
       // gold frame + glow on the card face (child of the card mesh: follows its position / flip / scale)
       const halo = new THREE.Mesh(this._boardHaloGeo, this._boardHaloMat);
       halo.name = 'board-halo'; halo.renderOrder = 13;
@@ -1873,8 +1908,9 @@ export class PKRWorld {
     if (this.dealerOn) this.dealerSpeak('push');
 
     // ---- win close-up starts right away (arrives ~0.6 s) while the chips fly ----
+    // G19: keep plates / pot & bet labels visible in the wide result shot (they are scaled with distance instead)
     const useCam = this.dynamic && this.mode === 'table' && !this._eventCam && !!this.avatars[winners[0]];
-    if (useCam) { this._eventCam = true; this._hideLabels(); this._dynPlate(winners[0]); this._setHair('wide', winners[0], 'close'); }
+    if (useCam) { this._eventCam = true; this._dynPlate(null); this._setHair('wide', winners[0], 'close'); }
     const camP = useCam ? this._camGo(this._bustGoal(winners[0]), 6.2, 600) : null;
 
     await this._gate('awardPot');
@@ -1960,7 +1996,9 @@ export class PKRWorld {
     // A hand-end applause / thanks arrives just after awardPot (hand no longer live): allow the social cam for
     // a short grace window after the hand ended so the winner's applause still reads from the overview.
     const justEnded = (performance.now() / 1000 - (this._handEndedAt || -1e9)) < 4.2;
-    const canSocial = !canCut && SOCIAL_EMOTES[id] && this.mode === 'table' && !this._eventCam && !this._heroTurn && i !== 0 && !this._socialCam && this.preset !== 'top' && (this._handActive || justEnded);
+    // G19: no automatic emote zoom while the dynamic camera is off (it broke the overview composition); with the
+    // director ON the emote close-up is part of its own cut (canCut below).
+    const canSocial = false;
     if (this._socialCam) this._socialEnd(false);
     if (!canCut && !canSocial) this._dynPlate(i);   // hide only the emoter's name plate so hands / chest stay readable
     if (canSocial) {
@@ -2044,14 +2082,21 @@ export class PKRWorld {
       if (this._dealerAvatar) this._dealerAvatar.update(simDt, dtReal);
       if (this._boardHalos.length && this._boardHaloMat) {
         this._haloT += dtReal;
-        this._boardHaloMat.opacity = 0.80 + 0.10 * Math.sin(this._haloT * 3.2);
-        if (this._boardGlow) this._boardGlow.opacity = 0.58 + 0.12 * Math.sin(this._haloT * 3.2);
+        this._boardHaloMat.opacity = 0.90 + 0.08 * Math.sin(this._haloT * 3.2);
+        if (this._boardGlow) this._boardGlow.opacity = 0.70 + 0.10 * Math.sin(this._haloT * 3.2);
       }
       if (this.dynamic && !this._eventCam && this._handActive && !this._heroTurn) {
         this.dynTimer -= dtReal;
         if (this.dynTimer <= 0) { this._nextDynShot(); this.dynTimer = 4.2 + Math.random() * 3.8; }
       }
       this._updateCamera(dtReal);
+      // G19: name plates scale (and fade a little) with camera distance so close-ups never fill the screen
+      if (this.table && this.table.setPlateScale) {
+        const refD = (presetFor('hero', this.seatCount, this.roomId) || { dist: 6 }).dist || 6;
+        const pf = Math.max(0.20, Math.min(1, this.camState.dist / refD));
+        const pop = Math.max(0.40, Math.min(1, 0.40 + (pf - 0.20) * 1.30));
+        this.table.setPlateScale(pf, pop);
+      }
       this._render();
     } else if (this.mode === 'wardrobe' && this.wardrobe) {
       if (this.wardrobe.room) this.wardrobe.room.update(simDt, dtReal);
