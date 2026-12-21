@@ -159,6 +159,9 @@ export class LanGuestSession {
     this.publicRevealed = new Set();      // seats whose cards are face-up for the guest this hand
     this.showChoice = null;               // { handNo, pending, timer } while the guest may show
     this.showChoiceMs = 0;                // test knob: 0 → 6000 ms
+    this.pendingShowAck = null;           // F5: { handNo, cards, name, timer } — Show requested, waiting for the host
+    this.showAckMs = 0;                   // test knob: 0 → 8000 ms
+    this.showAckTimeout = false;
     this.lastShowChoice = null;           // { handNo, show }
     this.onSend = null;                   // test seam: optional transport override (default: lanSend → pkrAPI.lan.send)
     this.heroSitToastUntil = 0;
@@ -529,7 +532,8 @@ export class LanGuestSession {
   }
 
   async onHandStart(p) {
-    // F4: the next hand resolves an open Show choice as "don't show" (default) and clears the result panel
+    // F4/F5: the next hand resolves an open Show choice as "don't show" (default) and abandons an unconfirmed request
+    if (this.pendingShowAck) this.failShowAck();
     if (this.showChoice && this.showChoice.pending) this.answerShowChoice(false, true);
     this.showChoice = null;
     this.publicRevealed = new Set();
@@ -741,7 +745,12 @@ export class LanGuestSession {
       const seat = Number(r && r.seat), cards = (r && Array.isArray(r.cards)) ? r.cards.slice() : [];
       if (!(seat >= 0) || seat >= this.maxSeats || cards.length < 2) continue;
       if (!this.reveals.some((x) => x.seat === seat)) this.reveals.push({ seat, cards, handName: '' });
-      if (seat === this.seat) { this.publicRevealed.add(seat); continue; }    // own cards are already face-up locally
+      if (seat === this.seat) {
+        // F5: the host confirmed our Show (public reveal for our own seat) — only now "You show"
+        this.publicRevealed.add(seat);
+        if (this.pendingShowAck) this.confirmShowAck();
+        continue;
+      }
       if (this.publicRevealed.has(seat)) continue;
       this.publicRevealed.add(seat);
       await this.w('revealHole', this.v(seat), cards);
@@ -924,26 +933,63 @@ export class LanGuestSession {
   }
 
   /**
-   * F4: the guest answered the Show / Don't show choice. Show asks the host to reveal the guest's OWN cards
-   * (the host knows them as dealer) and broadcasts the public reveal to everyone; the default keeps them hidden.
+   * F4/F5: the guest answered Show / Don't show. Show only REQUESTS the reveal from the host (the host knows the
+   * guest's cards as dealer and broadcasts the public reveal); the panel is resolved face-up and the chat says
+   * "X shows" only when the host confirms with the reveal for our own seat (confirmShowAck). A choice that the
+   * host never processed is never confirmed — it falls back to "didn't show" (failShowAck).
+   * Don't show / timeout stay silent and immediate.
    */
   answerShowChoice(show, silent = false) {
     const sc = this.showChoice;
     if (!sc || !sc.pending) return false;
-    sc.pending = false;
-    clearTimeout(sc.timer);
+    if (sc.answered === 'show' && this.pendingShowAck) return false;      // one request per hand, no second answer while waiting
     const cards = this.heroCards.slice();
     const name = (this.seatMeta && this.seatMeta[this.seat] && this.seatMeta[this.seat].name) || (store.profile && store.profile.name) || 'You';
-    this.lastShowChoice = { handNo: sc.handNo, show: !!show };
     if (show && cards.length) {
-      this.publicRevealed.add(this.seat);
-      if (typeof this.hud.resolveShowChoice === 'function') this.hud.resolveShowChoice(true, cards);
-      if (!silent) this.hud.chatLine('sys', '', `${name} shows`);
+      sc.answered = 'show';
+      clearTimeout(sc.timer);
+      const ms = this.showAckMs > 0 ? this.showAckMs : 8000;
+      this.pendingShowAck = {
+        handNo: sc.handNo, cards: cards.slice(), name, silent: !!silent,
+        timer: setTimeout(() => { try { this.failShowAck(); } catch (e) { /* ignore */ } }, ms),
+      };
       this.send({ t: 'show', handNo: sc.handNo });
-    } else {
-      if (typeof this.hud.resolveShowChoice === 'function') this.hud.resolveShowChoice(false);
-      if (!silent) this.hud.chatLine('sys', '', `${name} doesn't show`);
+      return true;
     }
+    sc.pending = false; sc.answered = 'hide';
+    clearTimeout(sc.timer);
+    this.lastShowChoice = { handNo: sc.handNo, show: false };
+    if (typeof this.hud.resolveShowChoice === 'function') this.hud.resolveShowChoice(false);
+    if (!silent) this.hud.chatLine('sys', '', `${name} doesn't show`);
+    return true;
+  }
+
+  /** F5: the host confirmed our Show (the public reveal for our own seat arrived) — now claim "You show". */
+  confirmShowAck() {
+    const a = this.pendingShowAck;
+    if (!a) return false;
+    clearTimeout(a.timer);
+    this.pendingShowAck = null;
+    const sc = this.showChoice;
+    if (sc) { sc.pending = false; sc.answered = 'show'; }
+    this.publicRevealed.add(this.seat);
+    this.lastShowChoice = { handNo: a.handNo, show: true };
+    if (typeof this.hud.resolveShowChoice === 'function') this.hud.resolveShowChoice(true, a.cards);
+    if (!a.silent) this.hud.chatLine('sys', '', `${a.name} shows`);
+    return true;
+  }
+
+  /** F5: the host never confirmed the Show (timeout / next hand) — fall back to "didn't show", never claim it. */
+  failShowAck() {
+    const a = this.pendingShowAck;
+    if (!a) return false;
+    clearTimeout(a.timer);
+    this.pendingShowAck = null;
+    const sc = this.showChoice;
+    if (sc) { sc.pending = false; sc.answered = 'hide'; }
+    this.lastShowChoice = { handNo: a.handNo, show: false };
+    this.showAckTimeout = true;
+    if (typeof this.hud.resolveShowChoice === 'function') this.hud.resolveShowChoice(false);
     return true;
   }
 
@@ -995,6 +1041,7 @@ export class LanGuestSession {
       stacks: this.stacks.slice(), pot: this.pot, maxBet: this.maxBet, banner: this.lastBanner, lastHand: this.lastHand,
       leaks: this.leaks.length, leakDetails: this.leaks.slice(0, 5), errors: this.qErrors.slice(),
       showPending: !!(this.showChoice && this.showChoice.pending), lastShowChoice: this.lastShowChoice ? { ...this.lastShowChoice } : null,
+      pendingShowAck: !!this.pendingShowAck, showAckTimeout: !!this.showAckTimeout,
       publicRevealed: Array.from(this.publicRevealed || []), reveals: this.reveals.map((r) => ({ seat: r.seat, n: (r.cards || []).length })),
       chatReceived: this.chatReceived.length, emoteReceived: this.emoteReceived, hostCloseReason: this.hostCloseReason,
       queue: this.q.length, pumping: this.pumping, players: this.playerRows(-1),

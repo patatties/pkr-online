@@ -253,8 +253,17 @@ test('F4-4 guest show choice: Show asks the host and resolves the panel face-up;
   assert.equal(g.answerShowChoice(true), true);
   await wait(10);
   assert.deepEqual(sent.filter((o) => o.t === 'show').map((o) => ({ t: o.t, handNo: o.handNo })), [{ t: 'show', handNo: 2 }]);
+  // F5: nothing is confirmed yet — the panel turns face-up ("You show") only when the host answers with the
+  // public reveal for our own seat; a request the host never processed is never claimed
+  assert.equal(hud.resolved.length, 0, 'no confirmation before the host answers');
+  assert.equal(g.getDebugState().pendingShowAck, true);
+  assert.equal(g.lastShowChoice, null);
+  g.onHostMessage({ t: 'ev', e: 'reveal', p: { reason: 'show', seats: [{ seat: 1, cards: ['Qh', 'Qs'] }] } });
+  await wait(40);
   const r = hud.resolved[hud.resolved.length - 1];
   assert.equal(r.shown, true); assert.deepEqual(r.cards, ['Qh', 'Qs']);
+  assert.deepEqual(g.lastShowChoice, { handNo: 2, show: true });
+  assert.equal(g.getDebugState().pendingShowAck, false);
   // second time: the choice stays pending and the next hand silently resolves it as don't show
   g.onHostMessage({ t: 'ev', e: 'handStart', p: { handNo: 3, button: 1, sb: 0.5, bb: 1, ante: 0, board: [] } });
   g.onHostMessage({ t: 'ev', e: 'hole', p: { seat: 1, cards: ['Jh', 'Jd'], count: 2 } });

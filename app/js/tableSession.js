@@ -80,6 +80,11 @@ export class TableSession {
     this.goneClients = new Set();              // clients that vanished mid-hand
     this.remoteWait = null;                    // { seat, clientId, legal, resolve }
     this.remoteTimer = null;
+    // F5: guest messages that arrived before the host was ready for them (still dealing / animating / presenting).
+    // Queued per seat with the hand they belong to and applied the moment the seat is actually prompted (act)
+    // or the hand result is on the table (show) — a valid guest action is never dropped.
+    this.lanPendingActs = new Map();           // seat → { handNo, action, amount, at }
+    this.lanPendingShow = new Map();           // seat → { handNo, at }
     this.lanDropped = 0;
     if (this.isLanHost && this.lan && Array.isArray(this.lan.clients)) {
       if (!this.seatVoice) this.seatVoice = new Map();
@@ -314,7 +319,13 @@ export class TableSession {
       const snap = this.captureSnapshot();
       const pre = type === 'acted' ? this.lastPreAct : null;
       if (type === 'acted') this.lastPreAct = null;
-      if (this.isLanHost) this.lanEmitEvent(type, p);
+      if (this.isLanHost) {
+        // F5: a human guest gets its turn prompt only when the host is actually ready to receive the act
+        // (onTurn arms remoteWait after its deal/animations and emits the prompt itself). An early act that
+        // still arrives is queued per seat (lanPendingActs) and applied at the prompt.
+        const turnSeat = type === 'turn' && p ? Number(p.seat) : -1;
+        if (!(type === 'turn' && this.clientBySeat.has(turnSeat))) this.lanEmitEvent(type, p);
+      }
       this.q.push({ type, p, snap, pre });
       this.pump();
     };
@@ -910,6 +921,13 @@ export class TableSession {
     this.publicEquity = null;
     this.preAction = null;
     this.showDecision = null;
+    // F5: messages queued for an earlier hand can never be applied to this one
+    if (this.lanPendingActs && this.lanPendingActs.size) {
+      for (const [seat, e] of [...this.lanPendingActs.entries()]) if (e.handNo != null && Number(e.handNo) !== this.handNo) this.lanPendingActs.delete(seat);
+    }
+    if (this.lanPendingShow && this.lanPendingShow.size) {
+      for (const [seat, e] of [...this.lanPendingShow.entries()]) if (e.handNo != null && Number(e.handNo) !== this.handNo) this.lanPendingShow.delete(seat);
+    }
     if (this.hud) {
       if (typeof this.hud.hideResult === 'function') this.hud.hideResult();
       if (typeof this.hud.clearSeatPanels === 'function') this.hud.clearSeatPanels();
@@ -1058,16 +1076,23 @@ export class TableSession {
       const c = this.clientBySeat.get(seat);
       this.hud.showWaiting(c.name + '…', this.preInfo());
       this.nowait('act', seat, 'think');
-      const d = await new Promise((resolve) => {
-        this.remoteWait = { seat, clientId: c.clientId, legal, resolve };
-        clearTimeout(this.remoteTimer);
-        this.remoteTimer = setTimeout(() => {
-          if (this.remoteWait && this.remoteWait.seat === seat) {
-            log(`lan: seat ${seat} (${c.name}) timed out — auto ${legal.canCheck ? 'check' : 'fold'}`);
-            this.resolveRemote(legal.canCheck ? 'check' : 'fold');
-          }
-        }, LAN_TURN_MS);
-      });
+      let resolveRemoteTurn = null;
+      const remoteP = new Promise((resolve) => { resolveRemoteTurn = resolve; });
+      this.remoteWait = { seat, clientId: c.clientId, legal, resolve: resolveRemoteTurn, handNo: this.handNo };
+      clearTimeout(this.remoteTimer);
+      this.remoteTimer = setTimeout(() => {
+        if (this.remoteWait && this.remoteWait.seat === seat) {
+          log(`lan: seat ${seat} (${c.name}) timed out — auto ${legal.canCheck ? 'check' : 'fold'}`);
+          this.resolveRemote(legal.canCheck ? 'check' : 'fold');
+        }
+      }, LAN_TURN_MS);
+      // F5: the host is ready now → send the turn prompt, then apply an act that arrived while the host was
+      // still dealing/animating (queued per seat) — a click during the deal is never lost
+      if (this.isLanHost) {
+        this.lanEmitEvent('turn', { seat, legal, handNo: this.handNo });
+        this.lanFlushPendingAct(seat);
+      }
+      const d = await remoteP;
       if (this.closed) return;
       this.actorsTurn = -1;
       this.doAct(seat, d.action, d.amount);
@@ -1558,6 +1583,8 @@ export class TableSession {
       const show = await this.askShowDecision();
       await this.applyShowDecision(show, model);
     }
+    // F5: guest Show requests that arrived while this hand result was still being presented
+    if (this.isLanHost) this.lanFlushPendingShows();
 
     // ── stats / bankroll / history ──────────────────────────────────────────
     const stats = store.profile.stats;
@@ -1598,8 +1625,16 @@ export class TableSession {
   }
 
   /** G13: build the result panel model (also used for the "Last hand" tab and the hand history line). */
+  /** F5: the hand number the table is on (the engine increments it at startHand, before onHandStart's awaits). */
+  currentHandNo() {
+    let e = 0;
+    try { e = Number(this.table && this.table.handNo) || 0; } catch (x) { e = 0; }
+    return Math.max(Number(this.handNo) || 0, e);
+  }
+
   buildResultModel(o) {
     const { winners, winSeats, totalWin, heroPotWon, wentToShowdown, heroWon, heroFolded, heroHandName, p } = o;
+    const modelHandNo = this.handNo;
     const chips = (v) => this.chipStr(v);
     const nameOf = (seat) => (seat === HERO ? 'You' : this.playerAt(seat).name);
     let pots = (this.showdownPots || []).map((x, i) => ({ ...x, idx: i }));
@@ -1658,6 +1693,7 @@ export class TableSession {
     else title = 'You lose';
     const boardSet = new Set(this.board || []);
     return {
+      handNo: modelHandNo,
       kind, title, lines, pots: potInfo, showChoice: false,
       handName, winCards, winBoard: winCards.filter((c) => boardSet.has(c)),
       board: (this.board || []).slice(),
@@ -1881,10 +1917,20 @@ export class TableSession {
     this.hud.chatLine('sys', '', this.sitOut ? 'You are sitting out.' : "You're back — next hand is yours.");
     if (this.hud && typeof this.hud.setSitOut === 'function') this.hud.setSitOut(this.sitOut);
     if (this.sitOut) {
-      clearTimeout(this.nextHandTimer);
-      if (!inHand) {
-        if (this.hud && typeof this.hud.hideResult === 'function') this.hud.hideResult();
-        this.hud.showBetween({ sitOut: true });
+      if (this.isLanHost) {
+        // F5: in a LAN game the host sitting out never cancels the deal for the guests — the next hand is dealt
+        // without the host's seat (the engine skips it); the host sees the between panel + the "I'm back" bar
+        if (!inHand) {
+          if (this.hud && typeof this.hud.hideResult === 'function') this.hud.hideResult();
+          this.hud.showBetween({ sitOut: true });
+          this.scheduleNextHand(700);
+        }
+      } else {
+        clearTimeout(this.nextHandTimer);
+        if (!inHand) {
+          if (this.hud && typeof this.hud.hideResult === 'function') this.hud.hideResult();
+          this.hud.showBetween({ sitOut: true });
+        }
       }
     } else {
       if (inHand) return;                       // the hand in progress continues; the next hand is yours anyway
@@ -2299,6 +2345,7 @@ export class TableSession {
     this.remoteWait = null;
     clearTimeout(this.remoteTimer);
     this.remoteTimer = null;
+    if (this.lanPendingActs) this.lanPendingActs.delete(Number(w.seat));
     try { w.resolve({ action: a, amount: amt }); } catch (e) { /* ignore */ }
     return true;
   }
@@ -2310,8 +2357,14 @@ export class TableSession {
     if (!c) return;
     const seat = c.seat;
     if (data.t === 'act') {
-      if (!this.remoteWait || this.remoteWait.seat !== seat) return;
-      if (data.handNo != null && Number(data.handNo) !== this.handNo) return;
+      const hn = this.currentHandNo();
+      if (data.handNo != null && Number(data.handNo) !== hn) return;   // stale hand: never applied
+      if (!this.remoteWait || this.remoteWait.seat !== seat) {
+        // F5: the guest clicked while the host was still dealing/animating for this seat (no prompt armed yet):
+        // keep the action per seat and apply it at the prompt (lanFlushPendingAct); never drop it
+        this.lanPendingActs.set(seat, { handNo: data.handNo != null ? Number(data.handNo) : hn, action: data.action, amount: data.amount, at: Date.now() });
+        return;
+      }
       this.resolveRemote(data.action, data.amount);
       return;
     }
@@ -2339,8 +2392,13 @@ export class TableSession {
     }
     if (data.t === 'show') {
       // F4: a human guest who won without showdown may show their own cards (same choice the host has)
-      if (data.handNo != null && Number(data.handNo) !== this.handNo) return;
-      this.lanClientShow(seat);
+      const hnS = this.currentHandNo();
+      if (data.handNo != null && Number(data.handNo) !== hnS) return;
+      if (!this.lanClientShow(seat)) {
+        // F5: the hand result is not on the table yet (host still presenting) → keep the request and handle it
+        // at the end of onHandEnd (lanFlushPendingShows); a non-winner is rejected again there and dropped
+        this.lanPendingShow.set(seat, { handNo: hnS, at: Date.now() });
+      }
       return;
     }
     if (data.t === 'hello') {
@@ -2349,6 +2407,34 @@ export class TableSession {
       return;
     }
     if (data.t === 'leave') { this.lanLeaveClient(clientId); return; }
+  }
+
+  /** F5: apply a guest action that arrived before this seat was prompted (handNo-validated, stale dropped). */
+  lanFlushPendingAct(seat) {
+    const w = this.remoteWait;
+    if (!w || w.seat !== seat) return false;
+    const e = this.lanPendingActs.get(seat);
+    if (!e) return false;
+    this.lanPendingActs.delete(seat);
+    if (e.handNo != null && Number(e.handNo) !== this.currentHandNo()) return false;
+    if (Date.now() - (Number(e.at) || 0) > LAN_TURN_MS + 2000) return false;
+    return this.resolveRemote(e.action, e.amount);
+  }
+
+  /** F5: handle guest Show requests that arrived while the host was still presenting the hand result. */
+  lanFlushPendingShows() {
+    if (!this.lanPendingShow || !this.lanPendingShow.size) return 0;
+    let n = 0;
+    const hn = this.currentHandNo();
+    for (const [seat, e] of [...this.lanPendingShow.entries()]) {
+      if (e.handNo != null && Number(e.handNo) !== hn) { this.lanPendingShow.delete(seat); continue; }
+      if (Date.now() - (Number(e.at) || 0) > 30000) { this.lanPendingShow.delete(seat); continue; }
+      // the result is on the table now: either it shows (winner) or the request is rejected for good (non-winner)
+      const ok = this.lanClientShow(seat);
+      this.lanPendingShow.delete(seat);
+      if (ok) n += 1;
+    }
+    return n;
   }
 
   /**
@@ -2363,6 +2449,7 @@ export class TableSession {
     if (this.handRunning()) return false;                       // a new hand is already being dealt
     if ((this.reveals || []).length > 1) return false;          // showdown: everything is public already
     const model = this.lastResult;
+    if (!model || (model.handNo != null && Number(model.handNo) !== Number(this.handNo))) return false;   // F5: result of an earlier hand
     const won = !!(model && (model.pots || []).some((pot) => (pot.winners || []).some((w) => Number(w.seat) === i)));
     if (!won) return false;
     const cards = (this.botHoles.get(i) || []).slice();

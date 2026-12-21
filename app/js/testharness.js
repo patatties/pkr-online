@@ -2571,7 +2571,7 @@ async function runMttFix(ctx) {
   //    G: action amounts on the guest's own buttons (NLHE Call $49.50 · PLO "Raise to …", never $0.00 all-in)
   //    H: the sit-out toggle (guest) and the host's Sit out never wipe an active guest turn; host sits out next hand
   //    I: the guest sees public reveals (host Show); after a won hand without showdown the guest gets Show/Don't show
-  out.G = {}; out.H = {}; out.I = {};
+  out.G = {}; out.H = {}; out.I = {}; out.J = {}; out.K = {};
   out.LAN = { transport: 'in-process (host session ↔ real guest session)' };
   let LAN = null;
   const lanFix = await (async () => {
@@ -2608,15 +2608,20 @@ async function runMttFix(ctx) {
         set(o, k, v) { o[k] = v; return true; },
       });
     };
-    const setup = async ({ variant = 'NLHE', variantName = "No Limit Hold'em", stakesLabel = '$0.50/$1.00', blinds = { sb: 0.5, bb: 1 }, buyIn = 100 } = {}) => {
+    const setup = async ({ variant = 'NLHE', variantName = "No Limit Hold'em", stakesLabel = '$0.50/$1.00', blinds = { sb: 0.5, bb: 1 }, buyIn = 100, delayMs = 0, hostWorld = false } = {}) => {
       if (!LG || !LG.LanGuestSession) throw new Error('lanGuest.js not available');
       const sent = [];
-      const pair = { sent, guestSent: [], guest: null, host: null, stub: null, revealed, curReveal: () => curReveal };
+      const pair = { sent, guestSent: [], guest: null, host: null, stub: null, revealed, curReveal: () => curReveal, delayMs, hostWorld };
+      const deliver = (o) => {
+        // F5: gesimuleerde LAN-vertraging (ms per richting) — 0 = direct
+        if (delayMs > 0) setTimeout(() => { try { if (pair.guest) pair.guest.onHostMessage(o); } catch (e) { /* ignore */ } }, delayMs);
+        else if (pair.guest) pair.guest.onHostMessage(o);
+      };
       const lanHost = {
         clients: [{ clientId: 'c1', seat: 1, name: 'GuestA', flag: 'gb', avatar: null }, { clientId: 'c2', seat: 2, name: 'GuestB', flag: 'de', avatar: null }],
         fillBots: false,
-        send: (id, o) => { sent.push([id, o]); if (id === 'c1' && pair.guest) pair.guest.onHostMessage(o); },
-        broadcast: (o) => { sent.push(['*', o]); if (pair.guest) pair.guest.onHostMessage(o); },
+        send: (id, o) => { sent.push([id, o]); if (id === 'c1') deliver(o); },
+        broadcast: (o) => { sent.push(['*', o]); deliver(o); },
         stop: () => {},
       };
       const tbl = { id: 'fix4-' + variant, name: 'Fix4 ' + variant, variant, variantName, seats: 3, room: 'apartment', stakesLabel, stakes: { sb: blinds.sb, bb: blinds.bb }, buyIn };
@@ -2629,13 +2634,15 @@ async function runMttFix(ctx) {
       try { if (host.hud && typeof host.hud.destroy === 'function') host.hud.destroy(); } catch (e) { /* ignore */ }
       pair.stub = makeStub();
       host.hud = pair.stub;
-      host.w = async () => undefined; host.nowait = () => {};        // the guest owns the DOM and the 3D world view
+      // hostWorld:false → the guest owns the DOM and the 3D world view (logic-only host). hostWorld:true (F5) keeps the
+      // host's REAL world calls (real deal/collect/award animations) so the deal-timing race is exercised for real.
+      if (!hostWorld) { host.w = async () => undefined; host.nowait = () => {}; }
       pair.host = host;
       const seatMeta = [{ name: 'Host', flag: 'nl', avatar: null, voice: null }, { name: 'GuestA', flag: 'gb', avatar: null, voice: null }, { name: 'GuestB', flag: 'de', avatar: null, voice: null }];
       const welcome = { you: { seat: 1 }, cfg: { tableName: tbl.name, variant, variantName, blinds, ante: 0, maxSeats: 3, room: 'apartment', hph: 72, hostName: 'Host', stakesLabel, seatMeta } };
       const guest = new LG.LanGuestSession(welcome, { host: 'sim', port: 0 });
       pair.guest = guest;
-      guest.onSend = (o) => { pair.guestSent.push(o); setTimeout(() => { try { host.onLanClientMessage('c1', o); } catch (e) { errors.push('mttfix G/H/I send: ' + ((e && e.stack) || e)); } }, 0); };
+      guest.onSend = (o) => { pair.guestSent.push(o); setTimeout(() => { try { host.onLanClientMessage('c1', o); } catch (e) { errors.push('mttfix G/H/I/J/K send: ' + ((e && e.stack) || e)); } }, delayMs); };
       guest.showChoiceMs = 6000;
       await guest.start();
       await delay(200);
@@ -2858,6 +2865,147 @@ async function runMttFix(ctx) {
     if (ownUp < 2) errors.push(`mttfix I3: the guest's own cards are not face-up in the result panel (${ownUp} up)`);
     await lanFix.teardown(LAN); LAN = null;
   } catch (e) { errors.push('mttfix I: ' + ((e && e.stack) || e)); try { await lanFix.teardown(LAN); } catch (e2) { /* ignore */ } LAN = null; }
+
+  // ── J: F5 timing — REAL world animations on the host + 10 ms LAN delay: a guest click at 314/514/650/998 ms is
+  //    always applied (queued when the host is still dealing), never a silent fold after the 45 s timeout
+  try {
+    LAN = await lanFix.setup({ variant: 'NLHE', variantName: "No Limit Hold'em", stakesLabel: '$0.50/$1.00', blinds: { sb: 0.5, bb: 1 }, buyIn: 100, delayMs: 10, hostWorld: true });
+    const host = LAN.host, guest = LAN.guest;
+    host.heroAuto = () => ({ action: 'fold' }); host.heroAutoDelay = 20;
+    const plan = [314, 514, 650, 998];
+    const results = [];
+    const allJ = [];
+    const actedJ = [];
+    { const oa = host.handlers.acted; host.handlers.acted = async (p, sn, pre) => { if (p.seat === 1) actedJ.push({ handNo: host.handNo, action: p.action, at: Date.now() }); return oa(p, sn, pre); }; }
+    const t0 = Date.now();
+    let handsJ = 0;
+    let earlyBlocked = 0;
+    for (let k = 0; k < 16 && results.length < plan.length && Date.now() - t0 < 140000; k++) {
+      const hStart = dbg().handNo;
+      host.startNextHand();
+      await waitFor(() => dbg().handNo > hStart, 12000, 'J hand dealt');
+      handsJ += 1;
+      // F5 queue in the real harness: the headless second guest (c2) clicks Fold BEFORE the host has reached its
+      // seat (the host is still dealing/animating) → it must be queued and applied at its prompt, never a stall
+      const eH = Number(host.table.handNo);
+      host.onLanClientMessage('c2', { t: 'act', handNo: eH, action: 'fold' });
+      const guestFirst = Number(host.table.getState().button) === 1;
+      const mode = guestFirst && results.length < plan.length ? plan[results.length] : 'quick';
+      const info = { handNo: dbg().handNo, engineHandNo: eH, mode, guestFirst, label: null, aliveAtClick: null, applied: false, appliedMs: null, clickedAt: 0, c2Stalled: false };
+      let clicked = false;
+      const tEnd = Date.now() + 25000;
+      while (Date.now() < tEnd) {
+        let over = false;
+        try { over = !!host.table.getState().handOver && !host.pumping && host.q.length === 0; } catch (e) { over = false; }
+        if (over) break;
+        const d = dbg();
+        if (d.remoteWaiting === 2) { info.c2Stalled = true; try { host.resolveRemote('fold'); } catch (e) { /* ignore */ } await delay(8); continue; }
+        if (info.clickedAt && !info.applied && info.stackBefore != null) {
+          const s1 = host.table.getState().seats[1];
+          if (s1 && s1.folded === false && Math.abs(Number(s1.stack) - (info.stackBefore - 1)) < 0.001) { info.applied = true; info.appliedMs = Date.now() - info.clickedAt; }
+        }
+        if (guest.waitingHero && visible(document.getElementById('act-fold'))) {
+          if (mode === 'quick') { clickEl('#act-fold'); await delay(15); continue; }
+          if (!clicked) {
+            clicked = true;
+            info.label = btnText('#act-check');
+            info.stackBefore = host.table.getState().seats[1].stack;
+            await delay(mode);
+            info.aliveAtClick = !!guest.waitingHero && visible(document.getElementById('act-check'));
+            clickEl('#act-check');
+            info.clickedAt = Date.now();
+            await delay(10); continue;
+          }
+        }
+        if (visible(document.getElementById('rs-hide'))) { clickEl('#rs-hide'); await delay(20); continue; }
+        await delay(10);
+      }
+      await waitHand(host, 'J hand done');
+      await delay(140);
+      if (visible(document.getElementById('rs-hide'))) { clickEl('#rs-hide'); await delay(60); }
+      try { const s1 = host.table.getState().seats[1]; info.stackAfter = s1 ? s1.stack : null; info.foldedAfter = s1 ? !!s1.folded : null; } catch (e) { /* ignore */ }
+      info.acted = actedJ.filter((a) => a.handNo === info.handNo).map((a) => a.action);
+      allJ.push(info);
+      if (info.c2Stalled) errors.push(`mttfix J: the early queued fold of guest B was not applied at its prompt (hand ${info.handNo})`);
+      if (mode !== 'quick') {
+        results.push(info);
+        if (!info.applied) errors.push(`mttfix J: guest Call at ${mode} ms was NOT applied (stack ${info.stackAfter}, folded ${info.foldedAfter}, acted ${JSON.stringify(info.acted)})`);
+        else if (info.acted.includes('fold')) errors.push(`mttfix J: the engine registered fold instead of call at ${mode} ms (${JSON.stringify(info.acted)})`);
+        else if (!/^Call \$1\.00/.test(String(info.label))) errors.push(`mttfix J: guest test turn at ${mode} ms shows "${info.label}" (expected "Call $1.00")`);
+      } else if (host.handNo === info.handNo && false) { /* quick hands: nothing to assert */ }
+    }
+    out.J = { hands: handsJ, plan, results, handsAll: allJ.map((x) => ({ handNo: x.handNo, mode: x.mode, c2Stalled: x.c2Stalled, acted: x.acted })), hostWorld: true, delayMs: 10, hostErrors: (host.qErrors || []).length };
+    if (results.length < plan.length) errors.push(`mttfix J: only ${results.length}/${plan.length} timed clicks were played (hands ${handsJ})`);
+    await lanFix.teardown(LAN); LAN = null;
+  } catch (e) { errors.push('mttfix J: ' + ((e && e.stack) || e)); try { await lanFix.teardown(LAN); } catch (e2) { /* ignore */ } LAN = null; }
+
+  // ── K: F5 Show timing — the guest clicks Show ~300 ms after its choice appears while the host is still
+  //    presenting the hand: the host queues the request, reveals both guests, and only then the guest says "You show"
+  try {
+    LAN = await lanFix.setup({ variant: 'NLHE', variantName: "No Limit Hold'em", stakesLabel: '$0.50/$1.00', blinds: { sb: 0.5, bb: 1 }, buyIn: 100, delayMs: 10, hostWorld: true });
+    const host = LAN.host, guest = LAN.guest;
+    guest.showAckMs = 12000;
+    host.heroAuto = () => ({ action: 'fold' }); host.heroAutoDelay = 20;
+    host.showDecisionMs = 300;
+    // the host's hand presentation is still running when the guest clicks: every host world animation takes 450 ms
+    // longer (like the reviewer's "host verwerkt nog twee extra deelanimaties") → the Show request MUST be queued
+    const realHostW = host.w.bind(host);
+    host.w = async (...a) => { await delay(450); return realHostW(...a); };
+    host.startNextHand();                                   // hand 1: button 0 → host (button) folds via heroAuto
+    await waitFor(() => dbg().handNo >= 1, 12000, 'K hand 1 dealt');
+    await waitGuestTurn(guest, 'K guest turn (SB)');
+    clickEl('#act-check');                                  // guest SB calls 1
+    await waitFor(() => dbg().remoteWaiting === 2, 12000, 'K BB to act');
+    host.resolveRemote('fold');                             // BB folds → guest wins fold-out
+    await waitFor(() => visible(document.getElementById('rs-show')), 14000, 'K guest show choice');
+    const choiceAt = Date.now();
+    const guestCards = (host.botHoles.get(1) || []).slice();
+    const sentBefore = LAN.sent.length;
+    await delay(300);
+    const stillThere = visible(document.getElementById('rs-show'));
+    clickEl('#rs-show');
+    await delay(60);
+    const g1 = guestDbg(guest);
+    const resTxt1 = ((document.getElementById('hud-result') || {}).textContent || '').replace(/\s+/g, ' ').trim();
+    const early = { pendingAck: g1.pendingShowAck, claimedShow: g1.lastShowChoice ? g1.lastShowChoice.show : null, showPending: g1.showPending, youShow: /You show/.test(resTxt1), resTxt: resTxt1.slice(0, 90) };
+    out.K = { clicked: true, early };
+    await shot('mttfix-K-guest-show-requested', 40);
+    let ackOk = false;
+    const tAck = Date.now();
+    clearTimeout(host.nextHandTimer);
+    while (Date.now() - tAck < 9000) {
+      clearTimeout(host.nextHandTimer);                    // keep the result panel up while we wait for the ack
+      const d = guestDbg(guest);
+      if (d.lastShowChoice && d.lastShowChoice.show === true && /You show/.test(((document.getElementById('hud-result') || {}).textContent || ''))) { ackOk = true; break; }
+      await delay(30);
+    }
+    const ackMs = Date.now() - choiceAt;
+    clearTimeout(host.nextHandTimer);
+    if (!ackOk) {
+      let hr = null; try { hr = host.handRunning(); } catch (e) { hr = 'err'; }
+      out.K.diag = { pendingShow: Array.from((host.lanPendingShow || new Map()).entries()), shownSeats: Array.from(host.shownSeats || []), lastResult: host.lastResult ? { handNo: host.lastResult.handNo, kind: host.lastResult.kind, pots: (host.lastResult.pots || []).map((x) => ({ amount: x.amount, winners: (x.winners || []).map((w) => w.seat) })) } : null, handNo: host.handNo, engineHandNo: host.table.handNo, handRunning: hr, botHoles1: (host.botHoles.get(1) || []).length, revealsHost: (host.reveals || []).length, guestDebug: { showPending: g1.showPending, pendingAck: g1.pendingShowAck, handNo: g1.handNo, choice: g1.lastShowChoice }, sentReveal: LAN.sent.filter(([, o]) => o && o.t === 'ev' && o.e === 'reveal').map(([id, o]) => id + ':' + JSON.stringify(o.p).slice(0, 50)), guestSent: LAN.guestSent.map((o) => o.t + ':' + (o.handNo != null ? o.handNo : '')) };
+      errors.push('mttfix K: the guest Show was not confirmed within 9 s — ' + JSON.stringify(out.K.diag).slice(0, 700));
+    }
+    await delay(120);
+    const g2 = guestDbg(guest);
+    const reveals = LAN.sent.slice(sentBefore).filter(([, o]) => o && o.t === 'ev' && o.e === 'reveal');
+    const resTxt2 = ((document.getElementById('hud-result') || {}).textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    const ownUp2 = document.querySelectorAll('#hud-result .rs-row.own .pcard:not(.back)').length;
+    await shot('mttfix-K-guest-show-confirmed', 80);
+    out.K = { clickAfterMs: 300, hostDelayMs: 450, stillThere, early, ackOk, ackMs, choice: g2.lastShowChoice, pendingAck: g2.pendingShowAck, showAckTimeout: g2.showAckTimeout, revealTo: reveals.map(([id]) => id), revealSeats: reveals[0] && reveals[0][1].p.seats, guestCards: guestCards.join(' '), shownSeats: Array.from(dbg().shownSeats || []), hostChat: (LAN.stub.chat || []).filter((c) => /shows/.test(c.text)).map((c) => c.text), resTxt: resTxt2, ownUp: ownUp2 };
+    if (!stillThere) errors.push('mttfix K: the guest show choice vanished before the click');
+    if (!early.pendingAck) errors.push(`mttfix K: the Show request was not pending after the click (${JSON.stringify(early)})`);
+    if (early.claimedShow === true || early.youShow) errors.push(`mttfix K: the guest claimed "You show" before the host confirmed (${JSON.stringify(early)})`);
+    if (ackOk && ackMs < 450) errors.push(`mttfix K: confirmation came after ${ackMs} ms — faster than the host's 450 ms animation delay, so the queue path was not exercised`);
+    if (!(g2.lastShowChoice && g2.lastShowChoice.show === true)) errors.push(`mttfix K: the guest Show was not confirmed (${JSON.stringify(g2.lastShowChoice)})`);
+    if (reveals.length !== 2) errors.push(`mttfix K: reveal went to ${reveals.length} clients (expected c1 and c2)`);
+    if (!reveals.some(([id, o]) => id === 'c2' && o.p && o.p.seats && o.p.seats[0] && o.p.seats[0].seat === 1 && JSON.stringify(o.p.seats[0].cards) === JSON.stringify(guestCards))) errors.push(`mttfix K: the other guest did not receive the guest's cards (${JSON.stringify(reveals).slice(0, 220)})`);
+    if (!(dbg().shownSeats && Array.from(dbg().shownSeats).includes(1))) errors.push('mttfix K: host shownSeats does not include the guest seat');
+    if (!(LAN.stub.chat || []).some((c) => /GuestA shows/.test(c.text))) errors.push('mttfix K: host chat has no "GuestA shows"');
+    if (!/You show/.test(resTxt2)) errors.push(`mttfix K: confirmed panel does not say "You show" ("${resTxt2}")`);
+    if (ownUp2 < 2) errors.push(`mttfix K: own cards not face-up after the confirmation (${ownUp2})`);
+    await lanFix.teardown(LAN); LAN = null;
+  } catch (e) { errors.push('mttfix K: ' + ((e && e.stack) || e)); try { await lanFix.teardown(LAN); } catch (e2) { /* ignore */ } LAN = null; }
 
   return out;
 }
