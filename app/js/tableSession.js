@@ -810,7 +810,15 @@ export class TableSession {
 
   startNextHand() {
     if (this.closed || this.finished) return;
-    if (this.sitOut) {
+    if (this.sitOut && this.isLanHost) {
+      // F4: in a LAN game sitting out applies to the host's own seat only — the guests keep playing
+      // (the engine skips the sitting-out seat); the host sees the between panel + the "I'm back" bar
+      this.hud.showBetween({ sitOut: true });
+      if (!this.handRunning() && !this.remoteWait) {
+        // fall through: deal the next hand for the others
+      } else return;
+    }
+    if (this.sitOut && !this.isLanHost) {
       // F3: the result presentation is over → between-hand controls take over (visible "I'm back")
       if (this.hud && typeof this.hud.hideResult === 'function') this.hud.hideResult();
       if (this.hud && typeof this.hud.seatEquity === 'function') this.hud.seatEquity({});
@@ -2329,12 +2337,52 @@ export class TableSession {
       this.lanBroadcast({ t: 'emote', seat, id, target: tgt });
       return;
     }
+    if (data.t === 'show') {
+      // F4: a human guest who won without showdown may show their own cards (same choice the host has)
+      if (data.handNo != null && Number(data.handNo) !== this.handNo) return;
+      this.lanClientShow(seat);
+      return;
+    }
     if (data.t === 'hello') {
       // a late joiner while the game is running: politely refuse
       this.lanSend(clientId, { t: 'error', message: 'The game has already started.' });
       return;
     }
     if (data.t === 'leave') { this.lanLeaveClient(clientId); return; }
+  }
+
+  /**
+   * F4: a LAN guest chose "Show" after winning without showdown. Only the winner of the hand just played may show,
+   * only when nobody went to showdown (so the cards were still hidden) and only the guest's OWN cards are revealed.
+   */
+  lanClientShow(seat) {
+    if (!this.isLanHost || this.closed) return false;
+    const i = Number(seat);
+    const c = this.clientBySeat.get(i);
+    if (!c) return false;
+    if (this.handRunning()) return false;                       // a new hand is already being dealt
+    if ((this.reveals || []).length > 1) return false;          // showdown: everything is public already
+    const model = this.lastResult;
+    const won = !!(model && (model.pots || []).some((pot) => (pot.winners || []).some((w) => Number(w.seat) === i)));
+    if (!won) return false;
+    const cards = (this.botHoles.get(i) || []).slice();
+    if (cards.length < 2) return false;
+    const already = this.shownSeats.has(i);
+    this.shownSeats.add(i);
+    if (this.lastResult) this.lastResult.shownSeats = Array.from(this.shownSeats);
+    if (!already) {
+      this.nowait('revealHole', i, cards);
+      this.nowait('act', i, 'show');
+      this.hud.chatLine('sys', '', `${c.name} shows`);
+      this.handHistory.push(`${c.name} shows ${cards.map(cardText).join(' ')}`);
+      this.hud.handHistoryLine(`<b>${escHtml(c.name)}</b> shows ${cards.map(cardText).join(' ')}`);
+      if (this.lastResult && Array.isArray(this.lastResult.lines)) {
+        for (const ln of this.lastResult.lines) if (ln && /doesn't show/.test(String(ln.text)) && String(ln.text).startsWith(c.name)) ln.text = `${c.name} shows`;
+      }
+    }
+    // everyone gets the public reveal (other guests, the shower — the shower's HUD ignores its own seat)
+    this.lanEmitEvent('reveal', { reason: 'show', seats: [{ seat: i, cards: cards.slice() }] });
+    return true;
   }
 
   /** Transport said a client's socket closed (from ui/lan.js 'clientGone'). */
@@ -2526,6 +2574,33 @@ export class TableSession {
     for (const e of (this.mttElims || [])) if (e && e.name) this._usedNames.add(String(e.name));
     return this._usedNames;
   }
+  /**
+   * F4 (chip conservation): the last outsider is out → the chips still pooled outside the table are handed to the
+   * players left (MttField._absorbPool decided who gets what). Put them on the real table seats between hands.
+   */
+  mttApplyStackAdds(adds) {
+    if (!adds || !adds.length) return 0;
+    let n = 0, total = 0;
+    try {
+      for (const a of adds) {
+        const seat = Number(a.seat), add = Number(a.add) || 0;
+        if (!(seat >= 0) || !(add > 0)) continue;
+        const es = this.table && this.table.seats ? this.table.seats[seat] : null;
+        if (!es || es.empty === true || es.out || es.status === 'out' || es.stack == null) continue;
+        es.stack = Math.round(((Number(es.stack) || 0) + add) * 100) / 100;
+        n += 1; total += add;
+      }
+    } catch (e) { this.err('mttApplyStackAdds', e); }
+    if (n) {
+      this.state = safe(() => this.table.getState()) || this.state;
+      this.syncSeatsWithState(true);
+      this.hud.chatLine('sys', '', `The last outside players are out — ${this.chipStr(Math.round(total))} chips are shared by the players left.`);
+      this.hud.handHistoryLine(`<b>Field</b>: the last outsiders are out, ${this.chipStr(Math.round(total))} chips go to the ${n} players left`);
+      this.refreshMttInfo(true);
+    }
+    return n;
+  }
+
   mttOutsideBusts() {
     if (!this.mtt) return 0;
     const fm = this.mttFieldModel;
@@ -2571,6 +2646,9 @@ export class TableSession {
       this.hud.handHistoryLine(`<b>${escHtml(e.name)}</b> finished ${ordinal(e.place)}${prizeTxt}`);
     }
     this.mttRemaining = fm.outsiders;
+    // F4: the very last outsider busted → the pooled chips move to the remaining locals (also on the table)
+    const adds = typeof fm.takeAbsorb === 'function' ? fm.takeAbsorb() : [];
+    if (adds.length) this.mttApplyStackAdds(adds);
     return list.length;
   }
 
@@ -2646,6 +2724,8 @@ export class TableSession {
       this.hud.chatLine('sys', '', `${nm} joins the table.`);
       added += 1;
     }
+    const absorbed = fm && typeof fm.takeAbsorb === 'function' ? fm.takeAbsorb() : [];
+    if (absorbed.length) this.mttApplyStackAdds(absorbed);
     if (added || this._mttSeatsDirty) {
       this._mttSeatsDirty = false;
       this.state = safe(() => this.table.getState()) || this.state;

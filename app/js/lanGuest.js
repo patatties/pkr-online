@@ -155,6 +155,13 @@ export class LanGuestSession {
     this.wTimeout = 6000;
     this.heroAuto = null;
     this.streetGuess = '';
+    // F4: public reveal handling + the guest's own Show / Don't show choice after a won hand without showdown
+    this.publicRevealed = new Set();      // seats whose cards are face-up for the guest this hand
+    this.showChoice = null;               // { handNo, pending, timer } while the guest may show
+    this.showChoiceMs = 0;                // test knob: 0 → 6000 ms
+    this.lastShowChoice = null;           // { handNo, show }
+    this.onSend = null;                   // test seam: optional transport override (default: lanSend → pkrAPI.lan.send)
+    this.heroSitToastUntil = 0;
 
     this.hud = new TableHud(this);
     this.bindHud();
@@ -166,8 +173,29 @@ export class LanGuestSession {
       turn: (p) => this.onTurn(p),
       acted: (p) => this.onActed(p),
       street: (p) => this.onStreet(p),
+      reveal: (p) => this.onReveal(p),
       showdown: (p) => this.onShowdown(p),
       handEnd: (p) => this.onHandEnd(p),
+    };
+  }
+
+  /** Outgoing message to the host (heroAct / heroChat / emote / show choice). */
+  send(obj) {
+    if (typeof this.onSend === 'function') { try { return this.onSend(obj); } catch (e) { log('guest onSend: ' + (e && e.message)); } }
+    lanSend(obj);
+  }
+
+  /**
+   * F4: the state the action panel reads for the hero's amounts (call = min(due, stack), all-in labels).
+   * The HUD keeps the hero at index 0 (the guest's own seat is `this.seat` on the wire).
+   */
+  hudActionState() {
+    const stack = this.stacks[this.seat];
+    return {
+      seats: [{ index: 0, name: (store.profile && store.profile.name) || 'You', stack: stack == null ? null : (Number(stack) || 0), bet: Number(this.bets[this.seat]) || 0, isHero: true }],
+      currentBet: Number(this.maxBet) || 0,
+      pot: this.potTotal(),
+      street: this.streetGuess || 'preflop',
     };
   }
 
@@ -212,7 +240,10 @@ export class LanGuestSession {
   bindHud() {
     const hud = this.hud;
     hud.onAction = (action, amount) => this.heroAct(action, amount);
-    hud.onSitOut = () => { toast('Sitting out is not available in LAN games.', 'info', 2400); this.hud.showBetween({ sitOut: false, text: 'Waiting for the next hand…' }); };
+    // F4: sitting out is a host-only feature; the strip toggle must never clear the action buttons or the
+    // waiting panel of an active guest turn (it only shows a calm toast)
+    hud.onSitOut = () => { toast('Sitting out is not available in LAN games.', 'info', 2400); };
+    hud.onShowChoice = (show) => this.answerShowChoice(show);
     hud.onChat = (text) => this.heroChat(text);
     hud.onEmote = (id, target) => this.heroEmote(id, target);
     hud.onLeave = () => this.requestLeave();
@@ -324,6 +355,10 @@ export class LanGuestSession {
       this.refreshSeatsInWorld();
       this.hud.setPlayers(this.playerRows(-1));
       this.updateHeroPanel();
+      if (this.waitingHero && this.legal) {
+        const sig = `${this.legal.callAmount || 0}|${this.stacks[this.seat] == null ? '' : this.stacks[this.seat]}|${this.bets[this.seat] || 0}|${this.maxBet || 0}`;
+        if (sig !== this.showActionSig) { this.showActionSig = sig; this.hud.showAction(this.legal, this.hudActionState()); }
+      }
       return;
     }
     if (t === 'chat') {
@@ -494,6 +529,11 @@ export class LanGuestSession {
   }
 
   async onHandStart(p) {
+    // F4: the next hand resolves an open Show choice as "don't show" (default) and clears the result panel
+    if (this.showChoice && this.showChoice.pending) this.answerShowChoice(false, true);
+    this.showChoice = null;
+    this.publicRevealed = new Set();
+    if (this.hud && typeof this.hud.hideResult === 'function') this.hud.hideResult();
     await this.clearHandForNewHand();
     this.handNo = Number(p.handNo) || this.handNo + 1;
     this.heroStackStart = this.stacks[this.seat] == null ? 0 : Number(this.stacks[this.seat]) || 0;
@@ -584,7 +624,8 @@ export class LanGuestSession {
     this.legal = legal;
     this.heroFolded = false;
     if (!this.heroTurnSpoke) { this.heroTurnSpoke = true; this.dealer('d_your_turn'); }
-    this.hud.showAction(legal, { currentBet: this.maxBet, pot: this.potTotal() });
+    this.hud.showAction(legal, this.hudActionState());
+    this.showActionSig = `${legal.callAmount || 0}|${this.stacks[this.seat] == null ? '' : this.stacks[this.seat]}|${this.bets[this.seat] || 0}|${this.maxBet || 0}`;
     this.heroDeadline = Date.now() + HERO_TIME_MS;
     this.startHeroTimer(this.heroDeadline);
     if (typeof this.heroAuto === 'function') {
@@ -690,13 +731,35 @@ export class LanGuestSession {
     return list;
   }
 
+  /**
+   * F4: public reveal event from the host (a hand shown after a won hand, a bot's show, an all-in reveal).
+   * Only public cards arrive here; the guest turns them face-up for the seats that are not its own.
+   */
+  async onReveal(p) {
+    const seats = Array.isArray(p && p.seats) ? p.seats : [];
+    for (const r of seats) {
+      const seat = Number(r && r.seat), cards = (r && Array.isArray(r.cards)) ? r.cards.slice() : [];
+      if (!(seat >= 0) || seat >= this.maxSeats || cards.length < 2) continue;
+      if (!this.reveals.some((x) => x.seat === seat)) this.reveals.push({ seat, cards, handName: '' });
+      if (seat === this.seat) { this.publicRevealed.add(seat); continue; }    // own cards are already face-up locally
+      if (this.publicRevealed.has(seat)) continue;
+      this.publicRevealed.add(seat);
+      await this.w('revealHole', this.v(seat), cards);
+      this.nowait('act', this.v(seat), 'show');
+      this.hud.chatLine('sys', '', `${this.seatName(seat)} shows`);
+    }
+    this.updateHeroStrength();
+    this.hud.setPlayers(this.playerRows(-1));
+  }
+
   async onShowdown(p) {
     this.dealer('d_showdown');
     await this.w('collectBets');   // QA issue 1: unconditional — no-op when nothing is out there
     this.collectIntoPot();
     this.reveals = (p.reveals || []).map((r) => ({ seat: Number(r.seat), cards: (r.cards || []).slice(), handName: (r.hand && r.hand.name) || '' }));
     for (const r of this.reveals) {
-      if (r.seat === this.seat) continue;
+      if (r.seat === this.seat || this.publicRevealed.has(r.seat)) continue;   // already face-up from an earlier reveal
+      this.publicRevealed.add(r.seat);
       await this.w('revealHole', this.v(r.seat), r.cards);
       this.nowait('act', this.v(r.seat), 'show');
     }
@@ -775,6 +838,20 @@ export class LanGuestSession {
     this.hud.showBanner({ text, sub, kind, hands, duration: 4200 });
     this.lastBanner = { kind, text, hands, at: Date.now() };
     this.hud.handHistoryLine(`<b>${text}</b>`);
+    // F4: the guest won without showdown → the same calm Show / Don't show choice as the host (default: don't show)
+    if (heroWon && winners.length === 1 && heroPotWon > 0 && !wentToShowdown && this.heroCards.length) {
+      const model = {
+        kind: 'win', title: `You win ${fmtMoney2(heroPotWon)}`,
+        lines: [{ text: 'from the main pot', cls: 'pot' }, { key: 'show', text: '', cls: 'show' }],
+        hero: { cards: this.heroCards.slice(), faceDown: true },
+        board: this.board.slice(), showChoice: true,
+      };
+      if (typeof this.hud.showResult === 'function') this.hud.showResult(model);
+      this.showChoice = {
+        handNo: this.handNo, pending: true,
+        timer: setTimeout(() => { try { this.answerShowChoice(false, true); } catch (e) { /* ignore */ } }, this.showChoiceMs > 0 ? this.showChoiceMs : 6000),
+      };
+    }
 
     // guest stats + local hand history (no bankroll changes on the guest side)
     try {
@@ -840,9 +917,33 @@ export class LanGuestSession {
     this.waitingHero = null; this.waitingResolve = null;
     this.stopHeroTimer();
     clearTimeout(this.heroAutoTimer);
-    lanSend({ t: 'act', handNo: this.handNo, action, amount: amt });
+    this.send({ t: 'act', handNo: this.handNo, action, amount: amt });
     this.hud.showWaiting('the table');
     try { res(r2); } catch (e) { /* ignore */ }
+    return true;
+  }
+
+  /**
+   * F4: the guest answered the Show / Don't show choice. Show asks the host to reveal the guest's OWN cards
+   * (the host knows them as dealer) and broadcasts the public reveal to everyone; the default keeps them hidden.
+   */
+  answerShowChoice(show, silent = false) {
+    const sc = this.showChoice;
+    if (!sc || !sc.pending) return false;
+    sc.pending = false;
+    clearTimeout(sc.timer);
+    const cards = this.heroCards.slice();
+    const name = (this.seatMeta && this.seatMeta[this.seat] && this.seatMeta[this.seat].name) || (store.profile && store.profile.name) || 'You';
+    this.lastShowChoice = { handNo: sc.handNo, show: !!show };
+    if (show && cards.length) {
+      this.publicRevealed.add(this.seat);
+      if (typeof this.hud.resolveShowChoice === 'function') this.hud.resolveShowChoice(true, cards);
+      if (!silent) this.hud.chatLine('sys', '', `${name} shows`);
+      this.send({ t: 'show', handNo: sc.handNo });
+    } else {
+      if (typeof this.hud.resolveShowChoice === 'function') this.hud.resolveShowChoice(false);
+      if (!silent) this.hud.chatLine('sys', '', `${name} doesn't show`);
+    }
     return true;
   }
 
@@ -852,7 +953,7 @@ export class LanGuestSession {
     const name = (store.profile && store.profile.name) || 'You';
     this.hud.chatLine('hero', name, t);
     this.nowait('say', this.v(this.seat), t, 4);
-    lanSend({ t: 'chat', text: t });
+    this.send({ t: 'chat', text: t });
   }
 
   heroEmote(id, targetSeat = null) {
@@ -863,14 +964,14 @@ export class LanGuestSession {
     this.nowait('emote', this.v(this.seat), id, tg != null ? this.v(tg) : null);
     this.hud.chatLine('emote', name, `${em.emoji} ${em.label}${tg != null ? ' → ' + tgtName : ''}`);
     if (EMOTE_VOICE[id]) this.sayVoice(this.seat, EMOTE_VOICE[id]);
-    lanSend({ t: 'emote', id, target: tg });
+    this.send({ t: 'emote', id, target: tg });
   }
 
   requestLeave() {
     if (this.closed) return;
     confirmModal('Leave table', `Leave <b>${this.tableName}</b> and return to the lobby?`, 'Leave table', () => {
       if (this.closed) return;
-      lanSend({ t: 'leave' });
+      this.send({ t: 'leave' });
       this.closed = true;
       clearTimeout(this.nextTimer);
       clearTimeout(this.heroAutoTimer);
@@ -893,6 +994,8 @@ export class LanGuestSession {
       heroTurn: !!this.waitingHero, actorsTurn: this.actorsTurn, heroCards: this.heroCards.slice(), board: this.board.slice(),
       stacks: this.stacks.slice(), pot: this.pot, maxBet: this.maxBet, banner: this.lastBanner, lastHand: this.lastHand,
       leaks: this.leaks.length, leakDetails: this.leaks.slice(0, 5), errors: this.qErrors.slice(),
+      showPending: !!(this.showChoice && this.showChoice.pending), lastShowChoice: this.lastShowChoice ? { ...this.lastShowChoice } : null,
+      publicRevealed: Array.from(this.publicRevealed || []), reveals: this.reveals.map((r) => ({ seat: r.seat, n: (r.cards || []).length })),
       chatReceived: this.chatReceived.length, emoteReceived: this.emoteReceived, hostCloseReason: this.hostCloseReason,
       queue: this.q.length, pumping: this.pumping, players: this.playerRows(-1),
       seatMeta: this.seatMeta.map((m) => (m ? { seat: m.seat, name: m.name, flag: m.flag } : null)),

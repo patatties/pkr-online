@@ -449,10 +449,54 @@ export class MttField {
     this.outChips = this.outsiders * (Number(startStack) || 0);
     this.eliminations = [];           // [{ origin, seat?, name, place, prize }]
     this._outSeq = 0;
+    this.lastAbsorb = [];             // F4: [{ seat, add }] handed out when the last outsider busted
   }
 
   /** Total chips held by the players outside the hero table (invariant: constant minus refills taken). */
   totalChips() { return Number(this.outChips) || 0; }
+
+  /** F4: hand out the chips that are still pooled outside the table (returns and clears the pending adds). */
+  takeAbsorb() { const a = this.lastAbsorb.slice(); this.lastAbsorb = []; return a; }
+
+  /**
+   * F4 (chip conservation): once NO outsider is left, the chips still in the outsider pool belong to the players
+   * who remain: distribute them over the alive local seats, proportional to their stack (largest remainder, ties by
+   * seat) so the total playable chips stay entrants × startStack. Deterministic — no rng needed.
+   * Returns [{ seat, add }]; the caller (session) puts the chips on the real table seats.
+   */
+  _absorbPool() {
+    // whole chips only: mixing cents into a whole-chip tournament would be rounded away by the pot splitter
+    const pool = Math.round(Number(this.outChips) || 0);
+    if (pool <= 0) { this.outChips = 0; return []; }
+    const alive = [...this.local.entries()].filter(([, r]) => r.alive).map(([seat, r]) => ({ seat, r }));
+    if (!alive.length) { this.outChips = 0; return []; }
+    const stackOf = (e) => Math.max(0, Math.round(Number(e.r.stack) || 0));
+    const total = alive.reduce((a, e) => a + stackOf(e), 0);
+    const out = [];
+    if (total <= 0) {
+      const base = Math.floor(pool / alive.length);
+      let rem = pool - base * alive.length;
+      for (const e of alive) {
+        const add = base + (rem > 0 ? 1 : 0); if (rem > 0) rem -= 1;
+        if (add > 0) { e.r.stack = Math.round((Number(e.r.stack) || 0) + add); out.push({ seat: e.seat, add }); }
+      }
+    } else {
+      const parts = alive.map((e) => {
+        const exact = (stackOf(e) / total) * pool;
+        const fl = Math.floor(exact);
+        return { e, fl, frac: exact - fl };
+      });
+      let rem = pool - parts.reduce((a, p) => a + p.fl, 0);
+      const order = parts.slice().sort((a, b) => (b.frac - a.frac) || (a.e.seat - b.e.seat));
+      let k = 0;
+      while (rem > 0 && order.length) { order[k % order.length].fl += 1; rem -= 1; k += 1; if (k > order.length * 2 + 4) break; }
+      for (const p of parts) if (p.fl > 0) { p.e.r.stack = Math.round((Number(p.e.r.stack) || 0) + p.fl); out.push({ seat: p.e.seat, add: p.fl }); }
+    }
+    this.outChips = 0;
+    this.lastAbsorb = out;
+    return out;
+  }
+
 
   /** Register / replace a local seat with a live player (start or refill). */
   setLocal(seat, { name = '', stack = this.startStack } = {}) {
@@ -529,6 +573,8 @@ export class MttField {
       this.eliminations.push(e);
       out.push(e);
     }
+    // F4: the last outsider is gone → the chips still pooled outside the table move to the players left
+    if (this.outsiders === 0 && this.outChips > 0) this._absorbPool();
     return out;
   }
 
@@ -537,8 +583,9 @@ export class MttField {
     if (this.outsiders <= 0) return false;
     const st = Number(stack) || 0;
     this.outsiders -= 1;
-    this.outChips = Math.max(0, (Number(this.outChips) || 0) - st);
+    this.outChips = Math.max(0, Math.round(((Number(this.outChips) || 0) - st) * 100) / 100);
     this.setLocal(seat, { name, stack: st });
+    if (this.outsiders === 0 && this.outChips > 0) this._absorbPool();
     return true;
   }
 
