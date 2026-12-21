@@ -315,6 +315,62 @@ if (mode === 'shots') {
   const uniqBefore = new Set(Object.values(before)).size, uniqAfter = new Set(Object.values(afterRefill)).size;
   report.persona = { before, afterBust, afterRefill, stable, uniqBefore, uniqAfter, names };
   log('PERSONA ' + JSON.stringify({ stable: stable.filter((s) => !s.same), uniqBefore, uniqAfter }));
+} else if (mode === 'refund') {
+  // G1 fix4: bet 1,130 -> lowered to 230 (session refundExcessBeforeCollect) -> collectBets -> pot shows 230
+  report.refund = {};
+  for (const n of [6, 10]) {
+    await stage('tournament', n, { seed: 5, real: true, boardCount: 0, noCards: true, pot: 0, bets: [], active: 1 });
+    world.setChipFormatter((v) => Math.round(Number(v) || 0).toLocaleString('en-US'));
+    world.setPot(0);
+    const s = 1;
+    const res0 = world.reserves[s] ? world.reserves[s].amount : 0;
+    await world.bet(s, 1130);
+    await sleep(560);
+    const mid = { bet: world.bets[s] && world.bets[s].amount, res: world.reserves[s] && world.reserves[s].amount, h: +(world.bets[s] && world.bets[s].stack.userData.height || 0).toFixed(4) };
+    await shot(`g1-${n}-bet1130`);
+    await world.bet(s, 230);
+    await sleep(350);
+    const low = { bet: world.bets[s] && world.bets[s].amount, res: world.reserves[s] && world.reserves[s].amount, h: +(world.bets[s] && world.bets[s].stack.userData.height || 0).toFixed(4), labelVisible: !!(world.table.betLabels[s] && world.table.betLabels[s].sprite.visible) };
+    await shot(`g1-${n}-bet230`);
+    await world.collectBets();
+    await sleep(500);
+    const pot = world.potAmount;
+    const potH = world.potStack ? world.potStack.children.map((c) => +(c.userData.height || 0).toFixed(4)) : [];
+    const potVis = !!(world.table.potLabel && world.table.potLabel.sprite.visible);
+    await shot(`g1-${n}-pot`);
+    // cancel path: a posted bet pulled back to 0 returns its chips to the reserve stack
+    await stage('tournament', n, { seed: 5, real: true, boardCount: 0, noCards: true, pot: 0, bets: [], active: 2, stacks: [50000, 60000, 70000, 80000, 90000, 100000] });
+    world.setChipFormatter((v) => Math.round(Number(v) || 0).toLocaleString('en-US')); world.setPot(0);
+    const r0 = world.reserves[2] ? world.reserves[2].amount : 0;
+    await world.bet(2, 5000); await sleep(540);
+    const r1 = world.reserves[2] ? world.reserves[2].amount : 0;
+    await world.bet(2, 0); await sleep(260);
+    const r2 = world.reserves[2] ? world.reserves[2].amount : 0, b2 = world.bets[2] ? world.bets[2].amount : null;
+    report.refund[n] = { startRes: res0, mid, low, pot, potH, potLabelVisible: potVis, cancel: { r0, r1, r2, betAfter: b2 } };
+    log(`REFUND-${n} ` + JSON.stringify(report.refund[n]));
+  }
+} else if (mode === 'bets') {
+  // fix4: a bet on EVERY seat (big stacks) — bet labels must stay readable above the name plates
+  report.bets = {};
+  const list = [['tournament', 6], ['tournament', 9], ['tournament', 10], ['lounge', 6], ['casino', 10], ['apartment', 6]];
+  const tmtAmts = [12500, 600, 100000, 230, 75000, 5000, 32500, 175000, 9900, 1130];
+  const cashAmts = [250, 600, 1130, 230, 5000, 125, 75, 150, 80, 40];
+  for (const [room, n] of list) {
+    const tmt = room === 'tournament';
+    const amts = tmt ? tmtAmts : cashAmts;
+    const stacks = tmt ? [500000, 200000, 1000000, 150000, 750000, 50000, 325000, 1500000, 99000, 113000] : [5000, 2000, 10000, 1500, 7500, 500, 3250, 12000, 990, 1130];
+    await stage(room, n, { seed: 7, real: tmt, stacks, pot: 0, bets: [], boardCount: 5, active: 1 });
+    if (tmt) world.setChipFormatter((v) => Math.round(Number(v) || 0).toLocaleString('en-US'));
+    world.setPot(0);
+    for (let i = 0; i < n; i++) await world.bet(i, amts[i % amts.length]);
+    await sleep(250);
+    await setCam(null);
+    await shot(`bets-${room}-${n}-hero`);
+    await setCam('top');
+    await shot(`bets-${room}-${n}-top`);
+    report.bets[`${room}-${n}`] = { amts: amts.slice(0, n), bets: world.bets.map((b) => (b ? b.amount : null)) };
+    log(`BETS ${room}-${n} ` + JSON.stringify(report.bets[`${room}-${n}`].bets));
+  }
 } else if (mode === 'w3w4') {
   // W3 board highlight + W4 seatScreen projection markers on 6 / 9 / 10 seats (+ resize & DPR)
   const nList = seatsArg ? [seatsArg] : [6, 9, 10];

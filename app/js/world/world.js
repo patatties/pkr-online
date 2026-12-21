@@ -160,7 +160,7 @@ export class PKRWorld {
     this.board = []; this.boardMeshes = [];
     this._boardHighlight = []; this._boardHalos = []; this._boardHaloMat = null; this._boardHaloGeo = null;
     this._boardHaloGlowGeo = null; this._boardGlow = null; this._haloT = 0; this._seatScrV = null; this._boardDim = new Map();
-    this.bets = []; this.reserves = []; this.potStack = null; this.potAmount = 0;
+    this.bets = []; this._betDebit = []; this.reserves = []; this.potStack = null; this.potAmount = 0;
     this.dealer = -1; this.activeSeat = -1;
     this.dynamic = false; this.dynTimer = 0; this.dynLastKind = ''; this.dynLastSeat = -1;
     this.wardrobe = null; this.wardrobeYaw = 0.16;
@@ -879,7 +879,7 @@ export class PKRWorld {
     this.holeCards = Array.from({ length: n }, () => []);
     this.holeFaceUp = new Array(n).fill(false);
     this.holeCount = new Array(n).fill(0);
-    this.bets = new Array(n).fill(null); this.reserves = new Array(n).fill(null);
+    this.bets = new Array(n).fill(null); this._betDebit = new Array(n).fill(0); this.reserves = new Array(n).fill(null);
     this.board = []; this.boardMeshes = [];
     this.potStack = null; this.potAmount = 0;
     this._winStacks = []; this._winLands = []; this._chipAct = new Array(n).fill(null);
@@ -988,6 +988,7 @@ export class PKRWorld {
         this.seats[i] = null;
         this._clearSeatCards(i);
         if (this.bets[i]) { this.chips.group.remove(this.bets[i].stack); this.bets[i] = null; this.table.setBetLabel(i, null); }
+        if (this._betDebit) this._betDebit[i] = 0;
         if (this.reserves && this.reserves[i]) { const rg = this.reserves[i].group; if (rg && rg.parent) rg.parent.remove(rg); this.reserves[i] = null; }
         continue;
       }
@@ -1646,6 +1647,7 @@ export class PKRWorld {
       this._clearSeatCards(i);
       const b = this.bets[i];
       if (b) { const st = b.stack; if (st && st.parent) st.parent.remove(st); this.bets[i] = null; }
+      if (this._betDebit) this._betDebit[i] = 0;
       this.table.setBetLabel(i, null);
     }
     for (const g of (this._collected || [])) { if (g && g.parent) g.parent.remove(g); }
@@ -1673,11 +1675,41 @@ export class PKRWorld {
     const prevAmt = prev ? prev.amount : 0;
     const amt = Number(toAmount) || 0;
     if (amt <= 0.0001) {
-      if (prev) { if (prev.stack && prev.stack.parent) prev.stack.parent.remove(prev.stack); this.bets[i] = null; this.table.setBetLabel(i, null); }
+      if (prev) {
+        if (prev.stack && prev.stack.parent) prev.stack.parent.remove(prev.stack);
+        this.bets[i] = null; this.table.setBetLabel(i, null);
+        // fix4: a cancelled bet returns the chips it actually took from the visible reserve stack
+        const giveBack = Math.min(prevAmt, this._betDebit ? (this._betDebit[i] || 0) : prevAmt);
+        if (this._betDebit) this._betDebit[i] = 0;
+        if (giveBack > 0.0001) { const cr = this.reserves[i] ? this.reserves[i].amount : 0; this._setReserve(i, cr + giveBack); }
+      }
       return;
     }
     const add = amt - prevAmt;
     const bp = this.table.betPos(i), og = this._chipOrigin(i), fy = TABLE.feltY;
+    if (add <= 0.0001) {
+      if (prev && amt < prevAmt - 0.0001) {
+        // G1 (fix4): LOWERING an existing bet (e.g. 1,130 -> 230 when the engine refunds an unmatched excess at
+        // street close). Rebuild the visible bet stack for the matched amount, return the difference to the
+        // reserve stack and update bets[i].amount so collectBets sweeps only 230 into the pot (and the pot label
+        // + 3D pot chips show 230 before the flop deal).
+        const back = prevAmt - amt;
+        const giveBack = Math.min(back, this._betDebit ? (this._betDebit[i] || 0) : back);
+        if (this._betDebit) this._betDebit[i] = Math.max(0, (this._betDebit[i] || 0) - giveBack);
+        if (prev.stack && prev.stack.parent) prev.stack.parent.remove(prev.stack);
+        const g = this.chips.createStack(amt, { seed: i * 3 + 2 + (token % 5) });
+        g.position.set(bp.x, fy + 0.002, bp.z);
+        this.chips.group.add(g);
+        this.bets[i] = { stack: g, amount: amt };
+        const curRes = this.reserves[i] ? this.reserves[i].amount : 0;
+        this._setReserve(i, curRes + giveBack);
+        this.table.setBetLabel(i, this._fmtChips(amt));
+        this._chips(1);
+        return;
+      }
+      if (this.bets[i]) this.table.setBetLabel(i, this._fmtChips(amt));
+      return;
+    }
     // the avatar follows from the pick pose to the bet spot (exact root-local target) and arcs back
     const avb = this.avatars[i];
     const ca = this._chipAct && this._chipAct[i]; const fresh = !!(ca && (performance.now() - ca.at) < 1800);
@@ -1689,11 +1721,11 @@ export class PKRWorld {
         avb.playAction(fresh ? 'betpush' : 'post', Object.assign({ pushT: tg.pushT, pushDir: tg.pushDir, mode }, fresh ? {} : { pickT: null }));
       } catch (e) { this._warnOnce('betpush', e); }
     }
-    if (add <= 0.0001) { if (this.bets[i]) this.table.setBetLabel(i, this._fmtChips(amt)); return; }
     // chips leave the visible reserve in the same motion: the taken chips rest ON TOP of the remaining reserve
     // during the hand's push lead-in (no overlap), then fly to the bet spot and land on the previous bet stack.
     const curRes = this.reserves[i] ? this.reserves[i].amount : 0;
     this._setReserve(i, Math.max(0, curRes - add));
+    if (this._betDebit) this._betDebit[i] = (this._betDebit[i] || 0) + Math.min(curRes, add);
     const remH = (this.reserves[i] && this.reserves[i].group && this.reserves[i].group.userData.height) || 0;
     const prevH = prev && prev.stack ? (prev.stack.userData.height || 0) : 0;
     const gAdd = this.chips.createStack(add, { seed: i * 3 + 2 + (token % 5) });
@@ -1748,7 +1780,7 @@ export class PKRWorld {
     let k = 0;
     for (let i = 0; i < this.seatCount; i++) {
       const b = this.bets[i]; if (!b) continue;
-      any = true; total += b.amount; this.bets[i] = null;
+      any = true; total += b.amount; this.bets[i] = null; if (this._betDebit) this._betDebit[i] = 0;
       this.table.setBetLabel(i, null);
       const st = b.stack; const sx = st.position.x, sz = st.position.z;
       const sl = slots[i] || this.table.potPos();

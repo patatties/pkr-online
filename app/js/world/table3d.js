@@ -950,7 +950,10 @@ export class Table3D {
       const c = document.createElement('canvas'); c.width = 320; c.height = 96;
       const o = this._makeSprite(c, 0.56, 0.168);
       const lo = this.labelPos(i); o.sprite.position.set(lo.x, TABLE.feltY + 0.265, lo.z);
-      o.sprite.visible = false; o.sprite.renderOrder = 11;
+      // fix4: bet labels draw ABOVE the name plates (plates renderOrder 12, pot label 15) and never depth-fight
+      // with avatars/rail, so an amount is always readable even when it overlaps a nameplate.
+      o.sprite.visible = false; o.sprite.renderOrder = 14;
+      o.mat.depthTest = false;
       this.ui.add(o.sprite);
       this.betLabels.push(o);
     }
@@ -983,8 +986,13 @@ export class Table3D {
   }
   labelPos(i) {
     const bp = this.betPos(i);
-    if (i === 0) return { x: bp.x + 0.17, z: bp.z - 0.03 };
-    return { x: bp.x, z: bp.z - 0.03 };
+    // fix4: nudge the bet pill toward the pot so it sits clear of the seat's nameplate instead of under it;
+    // the two seats beside the hero get a bit more room (their plates sit in the projected label column)
+    const dx = TABLE.pot.x - bp.x, dz = TABLE.pot.z - bp.z, r = Math.hypot(dx, dz) || 1;
+    const near = (i === 1 || i === this.seatCount - 1);
+    const k = near ? 0.125 : 0.07;
+    if (i === 0) return { x: bp.x + 0.17 + (dx / r) * k, z: bp.z - 0.03 + (dz / r) * k };
+    return { x: bp.x + (dx / r) * k, z: bp.z - 0.03 + (dz / r) * k };
   }
   setPotLabel(text) {
     const o = this.potLabel;
