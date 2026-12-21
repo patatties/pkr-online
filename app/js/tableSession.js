@@ -1893,6 +1893,15 @@ export class TableSession {
     return true;
   }
 
+  /**
+   * F6: true while the session is still presenting events — the pump is busy or events are queued. During the hand
+   * result presentation (payout animations, the hero's Show decision, the guest Show queue) the next deal must be
+   * planned ONLY by afterHand(), which runs when the presentation (and the Show queue) is done.
+   */
+  presenting() {
+    return !!(this.pumping || (this.q && this.q.length > 0));
+  }
+
   /** True while a hand is being dealt or played (street != idle / not over). */
   handRunning() {
     const st = safe(() => this.table.getState()) || this.state || {};
@@ -1919,11 +1928,19 @@ export class TableSession {
     if (this.sitOut) {
       if (this.isLanHost) {
         // F5: in a LAN game the host sitting out never cancels the deal for the guests — the next hand is dealt
-        // without the host's seat (the engine skips it); the host sees the between panel + the "I'm back" bar
+        // without the host's seat (the engine skips it); the host sees the between panel + the "I'm back" bar.
+        // F6: during the hand result presentation setSitOut NEVER starts the next deal itself (that used to cut
+        // off a still-queued guest Show: the new hand pruned the Show queue). afterHand() — after the payout
+        // presentation and the Show queue — schedules the next hand, which then skips the host's seat.
         if (!inHand) {
-          if (this.hud && typeof this.hud.hideResult === 'function') this.hud.hideResult();
-          this.hud.showBetween({ sitOut: true });
-          this.scheduleNextHand(700);
+          if (this.presenting()) {
+            // presentation still running (payout animations / hero show decision / queued guest Show): leave it
+            // alone; the "I'm back" bar is already up (hud.setSitOut above), afterHand() plans the next deal
+          } else {
+            if (this.hud && typeof this.hud.hideResult === 'function') this.hud.hideResult();
+            this.hud.showBetween({ sitOut: true });
+            this.scheduleNextHand(700);
+          }
         }
       } else {
         clearTimeout(this.nextHandTimer);
@@ -1933,7 +1950,8 @@ export class TableSession {
         }
       }
     } else {
-      if (inHand) return;                       // the hand in progress continues; the next hand is yours anyway
+      // the hand or the result presentation in progress continues; afterHand() schedules the next hand
+      if (inHand || this.presenting()) return;
       if (this.hud && typeof this.hud.hideResult === 'function') this.hud.hideResult();
       this.hud.showWaiting('the next hand');
       this.scheduleNextHand(700);

@@ -2571,7 +2571,7 @@ async function runMttFix(ctx) {
   //    G: action amounts on the guest's own buttons (NLHE Call $49.50 · PLO "Raise to …", never $0.00 all-in)
   //    H: the sit-out toggle (guest) and the host's Sit out never wipe an active guest turn; host sits out next hand
   //    I: the guest sees public reveals (host Show); after a won hand without showdown the guest gets Show/Don't show
-  out.G = {}; out.H = {}; out.I = {}; out.J = {}; out.K = {};
+  out.G = {}; out.H = {}; out.I = {}; out.J = {}; out.K = {}; out.K2 = {};
   out.LAN = { transport: 'in-process (host session ↔ real guest session)' };
   let LAN = null;
   const lanFix = await (async () => {
@@ -3006,6 +3006,88 @@ async function runMttFix(ctx) {
     if (ownUp2 < 2) errors.push(`mttfix K: own cards not face-up after the confirmation (${ownUp2})`);
     await lanFix.teardown(LAN); LAN = null;
   } catch (e) { errors.push('mttfix K: ' + ((e && e.stack) || e)); try { await lanFix.teardown(LAN); } catch (e2) { /* ignore */ } LAN = null; }
+
+  // ── K2: F6 — the guest clicks Show WHILE the host clicks Sit out during the same payout presentation.
+  //    No artificial clearing of the next-deal timer: the natural timing runs. The Show must be processed
+  //    (reveal to both guests), the guest sees "You show" only after the ack, and only then hand 2 starts
+  //    without the host.
+  try {
+    LAN = await lanFix.setup({ variant: 'NLHE', variantName: "No Limit Hold'em", stakesLabel: '$0.50/$1.00', blinds: { sb: 0.5, bb: 1 }, buyIn: 100, delayMs: 10, hostWorld: true });
+    const host = LAN.host, guest = LAN.guest;
+    guest.showAckMs = 15000;
+    host.heroAuto = () => ({ action: 'fold' }); host.heroAutoDelay = 20;
+    host.showDecisionMs = 300;
+    const realHostW = host.w.bind(host);
+    host.w = async (...a) => { await delay(450); return realHostW(...a); };      // host still animating the payout
+    const schedK2 = [];
+    { const os = host.scheduleNextHand.bind(host); host.scheduleNextHand = (ms) => { schedK2.push({ ms, handNo: dbg().handNo, shown: host.shownSeats.has(1), pendingShow: (host.lanPendingShow || new Map()).size, presenting: host.presenting(), to: host.presenting ? 1 : 0 }); return os(ms); }; }
+    host.startNextHand();                                   // hand 1: button 0 → host (button) folds via heroAuto
+    await waitFor(() => dbg().handNo >= 1, 12000, 'K2 hand 1 dealt');
+    await waitGuestTurn(guest, 'K2 guest turn (SB)');
+    clickEl('#act-check');                                  // guest SB calls 1
+    await waitFor(() => dbg().remoteWaiting === 2, 12000, 'K2 BB to act');
+    host.resolveRemote('fold');                             // BB folds → guest wins fold-out
+    await waitFor(() => visible(document.getElementById('rs-show')), 14000, 'K2 guest show choice');
+    const guestCards = (host.botHoles.get(1) || []).slice();
+    const sentBefore = LAN.sent.length;
+    // the host clicks Sit out during the payout presentation (before the guest's Show arrives)
+    host.setSitOut(true);
+    const sitOutAt = { sitOut: !!dbg().sitOut, presenting: !!host.presenting(), sched: schedK2.length, handNo: dbg().handNo };
+    await delay(300);
+    const stillThere = visible(document.getElementById('rs-show'));
+    clickEl('#rs-show');
+    await delay(60);
+    const g1 = guestDbg(guest);
+    const resTxt1 = ((document.getElementById('hud-result') || {}).textContent || '').replace(/\s+/g, ' ').trim();
+    const early = { pendingAck: g1.pendingShowAck, claimedShow: g1.lastShowChoice ? g1.lastShowChoice.show : null, showPending: g1.showPending, youShow: /You show/.test(resTxt1), resTxt: resTxt1.slice(0, 90) };
+    out.K2 = { clicked: true, early, sitOutAt };
+    await shot('mttfix-K2-guest-show-with-sitout', 40);
+    // natural timing: NO clearTimeout of the next-deal timer here — wait for the host's confirmation
+    let ackOk = false; let atAck = null;
+    const tAck = Date.now();
+    while (Date.now() - tAck < 12000) {
+      const d = guestDbg(guest);
+      const rt = ((document.getElementById('hud-result') || {}).textContent || '');
+      if (d.lastShowChoice && d.lastShowChoice.show === true && /You show/.test(rt)) {
+        ackOk = true;
+        atAck = { ms: Date.now() - tAck, handNo: dbg().handNo, shownSeats: Array.from(dbg().shownSeats || []), pendingShow: (host.lanPendingShow || new Map()).size, sched: schedK2.length, resTxt: rt.replace(/\s+/g, ' ').trim().slice(0, 120), ownUp: document.querySelectorAll('#hud-result .rs-row.own .pcard:not(.back)').length };
+        break;
+      }
+      await delay(25);
+    }
+    const reveals = LAN.sent.slice(sentBefore).filter(([, o]) => o && o.t === 'ev' && o.e === 'reveal');
+    out.K2.ackOk = ackOk; out.K2.atAck = atAck; out.K2.revealTo = reveals.map(([id]) => id); out.K2.revealSeats = reveals.map(([, o]) => o.p.seats); out.K2.guestCards = guestCards.join(' ');
+    out.K2.hostChat = (LAN.stub.chat || []).filter((c) => /shows/.test(c.text)).map((c) => c.text); out.K2.sched = schedK2.slice();
+    if (ackOk) await shot('mttfix-K2-guest-show-confirmed', 40);
+    if (!sitOutAt.sitOut) errors.push('mttfix K2: host.setSitOut(true) did not register');
+    if (!sitOutAt.presenting) errors.push('mttfix K2: the host was not presenting when Sit out was clicked (test setup)');
+    if (sitOutAt.sched !== 0) errors.push(`mttfix K2: setSitOut during the presentation scheduled a next deal (${JSON.stringify(schedK2)})`);
+    if (!stillThere) errors.push('mttfix K2: the guest show choice vanished before the click');
+    if (!early.pendingAck) errors.push(`mttfix K2: the Show request was not pending after the click (${JSON.stringify(early)})`);
+    if (early.claimedShow === true || early.youShow) errors.push(`mttfix K2: the guest claimed "You show" before the host confirmed (${JSON.stringify(early)})`);
+    if (!ackOk) errors.push(`mttfix K2: the guest Show was not confirmed while the host was sitting out (sched ${JSON.stringify(schedK2)}, reveals ${reveals.length})`);
+    if (atAck && atAck.handNo !== 1) errors.push(`mttfix K2: the confirmation arrived in hand ${atAck.handNo} (expected hand 1, before the next deal)`);
+    if (atAck && !(atAck.shownSeats || []).includes(1)) errors.push(`mttfix K2: host shownSeats at the ack = ${JSON.stringify(atAck.shownSeats)}`);
+    if (reveals.length !== 2) errors.push(`mttfix K2: reveal went to ${reveals.length} clients (expected c1 and c2)`);
+    if (!reveals.some(([id, o]) => id === 'c2' && o.p && o.p.seats && o.p.seats[0] && o.p.seats[0].seat === 1 && JSON.stringify(o.p.seats[0].cards) === JSON.stringify(guestCards))) errors.push(`mttfix K2: the other guest did not receive the guest's cards (${JSON.stringify(reveals).slice(0, 220)})`);
+    if (ackOk && atAck && (atAck.ownUp < 2 || !/You show/.test(atAck.resTxt))) errors.push(`mttfix K2: confirmed panel not face-up / no "You show" (${JSON.stringify(atAck)})`);
+    if (schedK2.length && schedK2[0].shown !== true) errors.push(`mttfix K2: the first next-hand schedule happened before the guest Show was handled (${JSON.stringify(schedK2[0])})`);
+    // after the presentation the next hand is dealt WITHOUT the host; the guest plays on
+    let hand2 = null;
+    try {
+      await waitFor(() => dbg().handNo >= 2, 14000, 'K2 hand 2 dealt');
+      try { await waitFor(() => (guest.heroCards || []).length === 2 && guestDbg(guest).handNo === 2, 10000, 'K2 guest has its hand 2 cards'); } catch (e3) { /* reported below */ }
+      await delay(120);
+      const st2 = host.table.getState();
+      const g2 = guestDbg(guest);
+      hand2 = { handNo: dbg().handNo, sittingOut: !!(st2.seats[0] && st2.seats[0].sittingOut), hostHole: st2.seats[0] && st2.seats[0].hole ? st2.seats[0].hole.length : 0, guestHandNo: g2.handNo, guestCards: (guest.heroCards || []).length, sched: schedK2.slice() };
+      if (!hand2.sittingOut || hand2.hostHole) errors.push(`mttfix K2: hand 2 should be dealt without the host (${JSON.stringify(hand2)})`);
+      if (hand2.guestHandNo !== 2 || hand2.guestCards !== 2) errors.push(`mttfix K2: the guest does not play hand 2 (${JSON.stringify(hand2)})`);
+      await shot('mttfix-K2-hand2-without-host', 60);
+    } catch (e2) { errors.push('mttfix K2 hand 2: ' + ((e2 && e2.stack) || e2)); }
+    out.K2.hand2 = hand2;
+    await lanFix.teardown(LAN); LAN = null;
+  } catch (e) { errors.push('mttfix K2: ' + ((e && e.stack) || e)); try { await lanFix.teardown(LAN); } catch (e2) { /* ignore */ } LAN = null; }
 
   return out;
 }
