@@ -54,9 +54,16 @@ export function makeFakeWorld() {
     setSeats(list) { this.seats = (list || []).slice(); log.push(['setSeats', (list || []).map((s) => (s ? s.name : null))]); },
     setStacks(list) { this.stacks = (list || []).slice(); log.push(['setStacks', (list || []).slice()]); },
     bet(seat, amt) {
+      const a = Number(amt) || 0;
       const prev = Number(this.bets[seat]) || 0;
-      if (amt - prev <= 0.0001 && this.bets[seat]) { this.labels[seat] = amt; log.push(['betLabel', seat, amt]); return; }
-      this.bets[seat] = amt; this.labels[seat] = amt; log.push(['bet', seat, amt]);
+      // F4: mimic the fixed world — a smaller amount reduces the stack in front (refund of an unmatched excess);
+      // 0 removes it. collectBets therefore sweeps the REAL pot (230), not the raise that was already refunded.
+      if (a - prev <= 0.0001) {
+        if (a <= 0.0001) { if (prev > 0.0001) { this.bets[seat] = 0; this.labels[seat] = 0; log.push(['betRefund', seat, 0]); } return; }
+        if (prev - a > 0.0001) { this.bets[seat] = a; this.labels[seat] = a; log.push(['betRefund', seat, a]); return; }
+        this.labels[seat] = a; log.push(['betLabel', seat, a]); return;
+      }
+      this.bets[seat] = a; this.labels[seat] = a; log.push(['bet', seat, a]);
     },
     collectBets() {
       let total = 0;

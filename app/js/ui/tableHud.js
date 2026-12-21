@@ -33,6 +33,29 @@ export const CAMERA_PRESETS = [
 
 const esc4 = esc;
 
+/**
+ * F4: the hero's amounts for the action panel, from the legal action + the presented state.
+ * - state.seats[0] is the hero (stack / current street bet). A MISSING stack is never read as 0 or as infinite:
+ *   the call is then simply the full amount due, with no all-in label and no all-in preset (guest / partial state).
+ * - "all in X" only when raising to the max really uses the whole stack (heroStack + heroBet <= maxRaiseTo).
+ */
+export function actionAmounts(legal, state) {
+  const l = legal || {};
+  const canCheck = !!l.canCheck, canCall = !!l.canCall, canRaise = !!l.canRaise;
+  const minTo = Number(l.minRaiseTo), maxTo = Number(l.maxRaiseTo);
+  const callDue = Math.max(0, Number(l.callAmount) || 0);
+  const heroSeat = state && Array.isArray(state.seats) ? state.seats[0] : null;
+  const rawStack = heroSeat && heroSeat.stack != null ? Number(heroSeat.stack) : NaN;
+  const haveStack = Number.isFinite(rawStack) && rawStack >= 0;
+  const heroStack = haveStack ? rawStack : Infinity;
+  const heroBet = Math.max(0, Number(heroSeat && heroSeat.bet) || 0);
+  const callAmt = callDue > 0 ? (haveStack ? Math.min(callDue, Math.round(heroStack * 100) / 100) : callDue) : 0;
+  const callIsAllIn = canCall && callDue > 0 && haveStack && callAmt < callDue - 1e-9;
+  const canRaiseUsable = canRaise && Number.isFinite(minTo) && Number.isFinite(maxTo) && maxTo >= minTo && maxTo > 0;
+  const allInMax = canRaiseUsable && haveStack && (heroStack + heroBet) <= maxTo + 1e-6;
+  return { canCheck, canCall, canRaise, canRaiseUsable, minTo, maxTo, callDue, callAmt, callIsAllIn, heroStack, heroBet, haveStack, allInMax };
+}
+
 export class TableHud {
   constructor(session) {
     this.session = session;
@@ -547,26 +570,13 @@ export class TableHud {
     if (!el) return;
     const bb = (this.session && this.session.bb) ? this.session.bb() : 0.1;
     const canFold = !!legal.canFold;
-    const canCheck = !!legal.canCheck;
-    const canCall = !!legal.canCall;
-    const canRaise = !!legal.canRaise;
-    const minTo = Number(legal.minRaiseTo);
-    const maxTo = Number(legal.maxRaiseTo);
     const step = Number(legal.raiseUnit) || Math.max(0.01, Math.min(1, bb / 2));
-    const callDue = Number(legal.callAmount) || 0;
-    const heroSeat = state && state.seats ? state.seats[0] : null;
-    const heroStack = Math.max(0, Number(heroSeat && heroSeat.stack) || 0);
-    const heroBet = Math.max(0, Number(heroSeat && heroSeat.bet) || 0);
-    // F3: a short stack can only call what it has — the button and the pre-select row show the REAL call
-    const callAmt = callDue > 0 ? Math.min(callDue, Math.round(heroStack * 100) / 100) : 0;
-    const callIsAllIn = canCall && callDue > 0 && callAmt < callDue - 1e-9;
+    // F4: shared helper — a missing hero stack falls back to the full call (no 0 / no all-in label); see actionAmounts
+    const am = actionAmounts(legal, state);
+    const { canCheck, canCall, canRaise, minTo, maxTo, callDue, callAmt, callIsAllIn, allInMax, canRaiseUsable } = am;
     const curBet = Number(state && state.currentBet) || 0;
     const pot = Number(state && state.pot) || 0;
     const street = String((state && state.street) || 'preflop');
-    const canRaiseUsable = canRaise && Number.isFinite(minTo) && Number.isFinite(maxTo) && maxTo >= minTo && maxTo > 0;
-    // F3: "All in X" only when raising to the maximum really puts the hero all-in (a pot-limit max with chips
-    // behind is a normal "Raise to X", never "All in X")
-    const allInMax = canRaiseUsable && (heroStack + heroBet) <= maxTo + 1e-6;
     this.betweenSitOut = false; this.applySitControls();
     this.actionState = { legal, state, minTo: canRaiseUsable ? minTo : 0, maxTo: canRaiseUsable ? maxTo : 0, step, canRaiseUsable, canFold, canCheck, canCall, canCallAmt: callAmt, callDue, callIsAllIn, allInMax, curBet, pot, street, bb };
     this._heroTurn = true;

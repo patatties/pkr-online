@@ -1478,14 +1478,14 @@ img{ -webkit-user-drag:none; }
 .rs-row .pcard.dim{ opacity:.3; filter:saturate(.35); }
 .hud-result .rs-line[data-line="show"]{ color:var(--muted); }
 .hud-sitback{
-  position:absolute; left:50%; bottom:12.4rem; transform:translateX(-50%); z-index:12;
+  position:absolute; left:50%; bottom:15.9rem; transform:translateX(-50%); z-index:12;
   display:flex; align-items:center; gap:.7rem; padding:.3rem .45rem .3rem .9rem; border-radius:.7rem;
   background:linear-gradient(180deg, rgba(10,40,49,.95), rgba(2,17,23,.97)); border:1px solid var(--line-bright);
   box-shadow:0 .8rem 1.8rem rgba(0,0,0,.5); font-size:.76rem; color:var(--text); pointer-events:auto;
 }
 .hud-sitback .sb-txt{ color:var(--muted); }
 .hud-sitback .btn{ height:1.9rem; font-size:.7rem; padding:0 .9rem; }
-#table-root.hud-compact .hud-sitback{ bottom:11.6rem; font-size:.72rem; }
+#table-root.hud-compact .hud-sitback{ bottom:15.3rem; font-size:.72rem; }
 .act-between.is-break .ab-txt{ color:var(--gold); }
 
 /* F3 — G14/G19 typography of the compact tournament profile: readable sizes + no empty block under the list */

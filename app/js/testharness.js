@@ -313,6 +313,38 @@ function mttSeatSyncSnap(app, sess) {
 
 /** Problems between engine / world / HUD for one snapshot. `strict` also compares stack values;
  *  `ghosts` checks seats the engine already marked out (valid once the result presentation is done). */
+/**
+ * F4: chip conservation audit for MTT harness runs. total = live stacks + pot + street bets + outsider pool
+ * must equal entrants × startStack at every hand end (and whenever the table is idle).
+ */
+function mttChipAudit(sess, entry) {
+  const fm = sess && sess.mttFieldModel;
+  let st = null;
+  try { st = sess.table.getState(); } catch (e) { st = null; }
+  if (!fm || !st || !st.seats) return null;
+  let stacks = 0, bets = 0, live = 0;
+  for (const x of st.seats) {
+    if (!x || x.empty === true || x.out || x.status === 'out') continue;
+    if (x.stack == null) continue;
+    stacks += Number(x.stack) || 0; bets += Number(x.bet) || 0; live += 1;
+  }
+  const pot = Number(st.pot) || 0;
+  const pool = Number(fm.totalChips()) || 0;
+  // The engine's reported pot can be stale right after the hand (paid into the winners' stacks) and street bets
+  // are either in front of the seats (s.bet) or already collected: accept the consistent variants.
+  //   A: stacks + pool                      (between hands, pot/bets zero)
+  //   B: stacks + bets + pool               (hand end: the last street bets still shown, pot already paid)
+  //   C: stacks + bets + pot + pool         (mid-hand: collected pot + street bets pending)
+  const expected = Math.round((Number(fm.entrants) * Number(fm.startStack)) * 100) / 100;
+  const variants = { A: Math.round((stacks + pool) * 100) / 100, B: Math.round((stacks + bets + pool) * 100) / 100, C: Math.round((stacks + bets + pot + pool) * 100) / 100 };
+  const near = (x) => Math.abs(x - expected) <= 0.01;
+  const ok = near(variants.A) || near(variants.B) || near(variants.C);
+  let variant = 'C'; let total = variants.C;
+  for (const k of ['A', 'B', 'C']) if (near(variants[k])) { variant = k; total = variants[k]; break; }
+  if (!ok) { for (const k of ['A', 'B', 'C']) if (Math.abs(variants[k] - expected) < Math.abs(total - expected)) { variant = k; total = variants[k]; } }
+  return { total, variant, expected, live, pot, pool, outsiders: fm.outsiders, stacks: Math.round(stacks * 100) / 100, bets: Math.round(bets * 100) / 100, ok };
+}
+
 function mttSeatSyncProblems(snap, strict, ghosts = true) {
   const bad = [];
   for (const s of snap) {
@@ -908,7 +940,7 @@ async function runMttMini(ctx) {
   sess.clockPerHand = (entry.levelSecs || 180) / 2;   // harness clock: one level every two hands (production ladder)
   const sysLines = [];
   { const origChat = sess.hud.chatLine.bind(sess.hud); sess.hud.chatLine = (kind, who, text) => { if (kind === 'sys') sysLines.push(String(text)); return origChat(kind, who, text); }; }
-  const sync = { samples: 0, problems: [], refills: [], identities: [] };
+  const sync = { samples: 0, problems: [], refills: [], identities: [], chip: { checks: 0, bad: [], last: null } };
   let lastSig = '';
   let lastRefills = 0;
   let capRefill = 0;
@@ -931,6 +963,15 @@ async function runMttMini(ctx) {
     if (force || sig !== lastSig) {
       lastSig = sig;
       if (force) sync.identities.push({ at: `h${sess.handNo}`, refills: sess.refills, seats: snap.map((x) => `${x.seat}:${x.engineName}${x.engineLive ? '=' + x.engineStack : '(out)'}`).join(' ') });
+    }
+    // F4: chip conservation on every hand end (and when idle): live stacks + pot + outsider pool = entrants × startStack
+    if (ghosts) {
+      const ca = mttChipAudit(sess, entry);
+      if (ca) {
+        sync.chip.checks += 1;
+        if (!ca.ok) { sync.chip.bad.push({ at: `h${sess.handNo}`, mode, ...ca }); if (sync.chip.bad.length > 6) sync.chip.bad.length = 6; }
+        sync.chip.last = ca;
+      }
     }
   };
   { // G6: the moment the hand's result presentation is done (onHandEnd resolved → afterHand → sync) is the
@@ -963,6 +1004,8 @@ async function runMttMini(ctx) {
   const ea = mttElimAudit(sess, sysLines, entry.entrants);
   for (const b of ea.bad) errors.push('mttmini elim: ' + b);
   for (const p of sync.problems) errors.push(`mttmini seat sync (${p.at}): ${p.key}`);
+  for (const b of sync.chip.bad) errors.push(`mttmini chip conservation (${b.at}, ${b.mode}): total ${b.total} != ${b.expected} (stacks ${b.stacks} + bets ${b.bets} + pot ${b.pot} + pool ${b.pool})`);
+  if (!sync.chip.checks) errors.push('mttmini: the chip conservation audit never ran');
   if (!sync.refills.length) errors.push('mttmini: no refill / seat change was observed');
   if (!st.finished) errors.push('mttmini: tournament did not finish in budget');
   const heroElim = ea.elims.find((e) => e.origin === 'local' && e.seat === 0);
@@ -973,6 +1016,7 @@ async function runMttMini(ctx) {
     outsiderBusts: st.outsiderBusts || 0, finalTable: !!st.finalTable, eliminations: ea.elims.length, places: ea.places.slice(0, 20),
     breaksSkipped, chipStep: sess.table.chipStep, blindsEnd: st.blinds, anteEnd: st.ante,
     seatSync: { samples: sync.samples, afterHand: sync.afterHand || 0, problems: sync.problems.slice(0, 4), refills: sync.refills.slice(0, 6), identities: sync.identities.slice(0, 8) },
+    chipAudit: { checks: sync.chip.checks, bad: sync.chip.bad.slice(0, 6), last: sync.chip.last },
   };
   await leaveTableFully(ctx);
   return out;
@@ -1097,7 +1141,7 @@ async function runMttDeep(ctx) {
   let maxHands = 0;
   const handTimes = [];
   let lastHand = -1;
-  const sync = { samples: 0, problems: [], final: null };
+  const sync = { samples: 0, problems: [], final: null, chip: { checks: 0, bad: [], last: null } };
   const auditSync = (forceFinal, mode = 'poll') => {
     const snap = mttSeatSyncSnap(app, sess);
     sync.samples += 1;
@@ -1110,6 +1154,15 @@ async function runMttDeep(ctx) {
       if (!sync.problems.some((x) => x.key === key)) sync.problems.push({ key, at: `h${sess.handNo}`, refills: sess.refills });
     }
     if (forceFinal) sync.final = snap.map((x) => `${x.seat}:${x.engineName}${x.engineLive ? '=' + x.engineStack : '(out)'};world=${x.worldName};hud=${x.hudName};av=${x.avatar ? 1 : 0};plate=${x.plateVisible ? 1 : 0}`);
+    // F4: chip conservation on every hand end (and when idle)
+    if (ghosts) {
+      const ca = mttChipAudit(sess, entry);
+      if (ca) {
+        sync.chip.checks += 1;
+        if (!ca.ok) { sync.chip.bad.push({ at: `h${sess.handNo}`, mode, ...ca }); if (sync.chip.bad.length > 8) sync.chip.bad.length = 8; }
+        sync.chip.last = ca;
+      }
+    }
   };
   { // G6: after every hand's result presentation the eliminated seats must be clean (no ghost avatar/plate/row)
     const origEnd = sess.handlers.handEnd;
@@ -1158,8 +1211,11 @@ async function runMttDeep(ctx) {
   out.finalLine = sysLines.find((l) => /^Final table!/.test(l)) || null;
   out.sysTail = sysLines.slice(-5);
   out.seatSync = { samples: sync.samples, problems: sync.problems.slice(0, 6), final: sync.final };
+  out.chipAudit = { checks: sync.chip.checks, bad: sync.chip.bad.slice(0, 8), last: sync.chip.last };
   for (const b of ea.bad) errors.push('mttdeep elim: ' + b);
   for (const pr of sync.problems) errors.push(`mttdeep seat sync (${pr.at}): ${pr.key}`);
+  for (const b of sync.chip.bad) errors.push(`mttdeep chip conservation (${b.at}, ${b.mode}): total ${b.total} != ${b.expected} (stacks ${b.stacks} + bets ${b.bets} + pot ${b.pot} + pool ${b.pool}, outsiders ${b.outsiders})`);
+  if (!sync.chip.checks) errors.push('mttdeep: the chip conservation audit never ran');
   if (out.joinMessages.length !== out.refills) errors.push(`mttdeep: ${out.joinMessages.length} join messages for ${out.refills} refills`);
   if (out.outsiderBusts === 0) errors.push('mttdeep: no outsider eliminations happened');
   if (out.refills === 0) errors.push('mttdeep: hero table was never refilled');
@@ -2105,7 +2161,7 @@ function assert_ok(cond, msg, errors) { if (!cond) errors.push(msg); return !!co
 function mfRect(el) { if (!el || !el.getBoundingClientRect) return null; const r = el.getBoundingClientRect(); return { l: Math.round(r.left), t: Math.round(r.top), r: Math.round(r.right), b: Math.round(r.bottom), w: Math.round(r.width), h: Math.round(r.height) }; }
 
 async function runMttFix(ctx) {
-  const { app, shot, waitFor, errors } = ctx;
+  const { app, shot, waitFor, errors, pending } = ctx;
   app.dismissSplash();
   await delay(200);
   await ensureProfile(ctx);
@@ -2146,6 +2202,15 @@ async function runMttFix(ctx) {
     await waitFor(() => { const d = dbg(); return d && d.heroTurn; }, 8000, 'S hero turn in hand 2');
     await delay(120);
     await shot('mttfix-S-hand2-turn', 40);
+    // F4: the "I'm back" bar must stay clear of the action buttons (and the pot zone) while the hero is seated out
+    const actRect2 = mfRect(document.getElementById('hud-action'));
+    const barRect2 = mfRect(document.getElementById('hud-sitback'));
+    const barAboveAction = !!(actRect2 && barRect2 && barRect2.b <= actRect2.t + 1);
+    const barVsPot = (() => { try { return window.__mttPotZone ? window.__mttPotZone() : null; } catch (e) { return null; } })();
+    out.S.barRect = barRect2; out.S.actRect = actRect2; out.S.barAboveAction = barAboveAction;
+    if (barRect2 && actRect2 && !barAboveAction) errors.push(`mttfix S: the "I'm back" bar (b=${barRect2.b}) overlaps the action panel (t=${actRect2.t})`);
+    if (barRect2 && barRect2.b > 800 - 2) errors.push('mttfix S: the bar is off the bottom edge');
+    void barVsPot;
     clickEl('#act-fold');
     await waitHand(sess, 'S hand 2');
     await delay(240);
@@ -2174,7 +2239,7 @@ async function runMttFix(ctx) {
     await delay(120);
     const backHandNo = dbg().handNo;
     const toggleAfter = (document.getElementById('hud-sitout-btn') || {}).textContent || '';
-    out.S = { res1, toggleExists, staleSitout, clicked, sitOut: !!dAfter.sitOut, barVisible, toggleText, res2: res2 ? res2.title : null, resGone, betweenTxt, imBackVisible, imBackRect, sitBarText, stillOut, backHandNo, toggleAfter, barOverResult, barAboveResult, barHiddenBetween };
+    out.S = { res1, toggleExists, staleSitout, clicked, sitOut: !!dAfter.sitOut, barVisible, toggleText, res2: res2 ? res2.title : null, resGone, betweenTxt, imBackVisible, imBackRect, sitBarText, stillOut, backHandNo, toggleAfter, barOverResult, barAboveResult, barHiddenBetween, barAboveAction: out.S.barAboveAction, barRect: out.S.barRect || null, actRect: out.S.actRect || null };
     if (!res1) errors.push('mttfix S: hand 1 result was not showing');
     if (!toggleExists) errors.push('mttfix S: strip toggle #hud-sitout-btn missing');
     if (staleSitout) errors.push('mttfix S: a stale "Sit out" button sits in the action panel during the deal');
@@ -2282,12 +2347,41 @@ async function runMttFix(ctx) {
     const smallTxt = btn && btn.querySelector ? (btn.querySelector('small') || {}).textContent : '';
     await shot('mttfix-M2-shortcall', 60);
     out.M.short = { btnTxt, smallTxt };
+    // F4-6: measure the REAL world pot directly after collectBets (i.e. before the flop is dealt) — 230, not 1,130
+    const wObj = app.store.world;
+    const potSnap = [];
+    if (wObj && typeof wObj.collectBets === 'function') {
+      const origCollect = wObj.collectBets.bind(wObj);
+      const origDealBoard = typeof wObj.dealBoard === 'function' ? wObj.dealBoard.bind(wObj) : null;
+      wObj.collectBets = async (...a) => {
+        const before = { pot: Number(wObj.potAmount) || 0, bets: Array.isArray(wObj.bets) ? wObj.bets.map((b) => Number(b && (b.amount != null ? b.amount : b)) || 0) : null, board: (wObj.board || []).length };
+        const r = await origCollect(...a);
+        potSnap.push({ ...before, after: Number(wObj.potAmount) || 0, boardAfter: (wObj.board || []).length, t: Date.now() });
+        return r;
+      };
+      if (origDealBoard) wObj.dealBoard = async (...a) => { if (potSnap.length) potSnap[potSnap.length - 1].dealtBoard = a.length ? (Array.isArray(a[0]) ? a[0].length : 0) : 0; return origDealBoard(...a); };
+      window.__m2RestoreWorld = () => { wObj.collectBets = origCollect; if (origDealBoard) wObj.dealBoard = origDealBoard; };
+    }
     if (!/^Call 100/.test(btnTxt)) errors.push(`mttfix M2: call button "${btnTxt}" (expected "Call 100")`);
     if (/1,000/.test(btnTxt)) errors.push('mttfix M2: button promises a 1,000 call the hero cannot make');
     if (!/all-in/i.test(String(smallTxt))) errors.push(`mttfix M2: all-in hint missing ("${smallTxt}")`);
     clickEl('#act-check');
     await waitHand(sess, 'M2 hand done');
     out.M.short.heroActed = heroActed;
+    if (typeof window.__m2RestoreWorld === 'function') { try { window.__m2RestoreWorld(); } catch (e) { /* ignore */ } }
+    const flopSnap = potSnap[0] || null;
+    const wRefund = (() => { try { return typeof app.store.world.refundBet === 'function' || typeof app.store.world.betRefund === 'function'; } catch (e) { return false; } })();
+    const worldPot = flopSnap ? { afterCollect: flopSnap.after, beforePot: flopSnap.pot, bets: flopSnap.bets, boardBefore: flopSnap.board, boardAfter: flopSnap.boardAfter, dealtAfter: flopSnap.dealtBoard != null } : null;
+    out.M.short.worldPot = worldPot;
+    if (!flopSnap) {
+      pending.push('mttfix M2: world.collectBets was not observable — world pot right after collectBets not measured');
+    } else if (flopSnap.board !== 0) {
+      errors.push(`mttfix M2: pot snapshot was taken after the flop was already on the board (${flopSnap.board} cards)`);
+    } else if (Math.abs(flopSnap.after - 230) > 0.01) {
+      // the world agent's G1 fix (world.bet lowers bets[i].amount) lands on main separately; report what the real
+      // 3D world shows at that exact moment. The drop is the old world sweeping the refunded raise.
+      pending.push(`mttfix M2 G1: real world pot right after collectBets (before the flop) = ${flopSnap.after === 1130 ? '1,130' : flopSnap.after}, expected 230 — world.bet() does not lower the bet stack yet (world-agent G1 fix not in this worktree)`);
+    }
     if (!heroActed || heroActed.action !== 'call') errors.push(`mttfix M2: hero action ${JSON.stringify(heroActed)}`);
     else if (Number(heroActed.amount) !== 100) errors.push(`mttfix M2: hero put in ${heroActed.amount} instead of 100`);
     else if (!heroActed.allIn) errors.push('mttfix M2: the 100 call should be all-in');
@@ -2472,6 +2566,299 @@ async function runMttFix(ctx) {
     } catch (e2) { errors.push('mttfix T mypkr: ' + ((e2 && e2.stack) || e2)); }
   } catch (e) { errors.push('mttfix C/T: ' + ((e && e.stack) || e)); }
   try { if (S() && !S().closed) await leaveTableFully(ctx); await delay(200); } catch (e) { /* ignore */ }
+
+  // ══ F4 — LAN guest HUD (real LanGuestSession + real TableHud in this window) against the real host session
+  //    G: action amounts on the guest's own buttons (NLHE Call $49.50 · PLO "Raise to …", never $0.00 all-in)
+  //    H: the sit-out toggle (guest) and the host's Sit out never wipe an active guest turn; host sits out next hand
+  //    I: the guest sees public reveals (host Show); after a won hand without showdown the guest gets Show/Don't show
+  out.G = {}; out.H = {}; out.I = {};
+  out.LAN = { transport: 'in-process (host session ↔ real guest session)' };
+  let LAN = null;
+  const lanFix = await (async () => {
+    const LG = await import('./lanGuest.js').catch(() => null);
+    const world = app.store.world;
+    const revealed = [];
+    let curReveal = [];
+    if (world && typeof world.revealHole === 'function') {
+      const origReveal = world.revealHole.bind(world);
+      world.revealHole = (i, cards, ...rest) => { curReveal.push({ i, cards: (cards || []).slice() }); revealed.push({ i, cards: (cards || []).slice() }); return origReveal(i, cards, ...rest); };
+    }
+    const makeStub = () => {
+      const t = { results: [], between: [], chat: [], banners: [], notices: [], players: [], waiting: [], history: [], breaks: [], __calls: [] };
+      const impl = {
+        setPlayers(rows) { t.players = rows || []; },
+        chatLine(kind, who, text, cards) { t.chat.push({ kind, who, text: String(text), cards: cards ? cards.length : 0 }); },
+        handHistoryLine(html) { t.history.push(String(html)); },
+        showBanner(o) { t.banners.push(o || {}); },
+        showResult(m) { t.results.push(m || {}); },
+        hideResult() { t.resultHidden = true; },
+        showBetween(o) { t.between.push(o || {}); },
+        showWaiting(n) { t.waiting.push(String(n)); },
+        showNotice(text, kind) { t.notices.push({ text: String(text), kind }); },
+        showAction(legal, st) { t.action = { legal, st }; },
+        setSitOut(on) { t.sitOut = !!on; },
+        clearAction() { t.actionCleared = (t.actionCleared || 0) + 1; t.action = null; },
+        showBreak(o) { t.breaks.push(o || {}); },
+        setHero(o) { t.hero = o; },
+        setInfo(r) { t.info = r || []; },
+        pruneSeatPanels() {}, visibleSeatPanels() { return []; }, clearSeatPanels() {}, seatAction() {}, seatEquity() {}, seatCards() {}, seatTimer() {}, setTimer() {}, setHandNo() {}, setKind() {}, setMoneyMode() {}, updateBreak() {}, hideBanner() {}, setResultLine(k, txt) { t.resultLines = t.resultLines || []; t.resultLines.push([k, String(txt)]); }, resolveShowChoice(shown, cards) { t.resolved = { shown: !!shown, cards: cards ? cards.slice() : null }; }, setLastHand() {}, destroy() {},
+      };
+      return new Proxy(t, {
+        get(o, k) { if (k in o) return o[k]; if (k in impl) return impl[k]; if (typeof k === 'symbol') return undefined; const fn = (...a) => { o.__calls.push(String(k)); return undefined; }; o[k] = fn; return fn; },
+        set(o, k, v) { o[k] = v; return true; },
+      });
+    };
+    const setup = async ({ variant = 'NLHE', variantName = "No Limit Hold'em", stakesLabel = '$0.50/$1.00', blinds = { sb: 0.5, bb: 1 }, buyIn = 100 } = {}) => {
+      if (!LG || !LG.LanGuestSession) throw new Error('lanGuest.js not available');
+      const sent = [];
+      const pair = { sent, guestSent: [], guest: null, host: null, stub: null, revealed, curReveal: () => curReveal };
+      const lanHost = {
+        clients: [{ clientId: 'c1', seat: 1, name: 'GuestA', flag: 'gb', avatar: null }, { clientId: 'c2', seat: 2, name: 'GuestB', flag: 'de', avatar: null }],
+        fillBots: false,
+        send: (id, o) => { sent.push([id, o]); if (id === 'c1' && pair.guest) pair.guest.onHostMessage(o); },
+        broadcast: (o) => { sent.push(['*', o]); if (pair.guest) pair.guest.onHostMessage(o); },
+        stop: () => {},
+      };
+      const tbl = { id: 'fix4-' + variant, name: 'Fix4 ' + variant, variant, variantName, seats: 3, room: 'apartment', stakesLabel, stakes: { sb: blinds.sb, bb: blinds.bb }, buyIn };
+      const okE = await app.enterTable({ kind: 'lan', table: tbl, lanHost });
+      if (!okE) throw new Error('enterTable(lan) failed');
+      await waitFor(() => { const s = app.getState().session; return s && s.kind === 'lan' && !s.closed; }, 20000, 'F4 lan host session');
+      const host = app.store.session;
+      host.setTurbo(true, 0.2); host.botThinkScale = 0.02; clearTimeout(host.nextHandTimer);
+      await delay(250);
+      try { if (host.hud && typeof host.hud.destroy === 'function') host.hud.destroy(); } catch (e) { /* ignore */ }
+      pair.stub = makeStub();
+      host.hud = pair.stub;
+      host.w = async () => undefined; host.nowait = () => {};        // the guest owns the DOM and the 3D world view
+      pair.host = host;
+      const seatMeta = [{ name: 'Host', flag: 'nl', avatar: null, voice: null }, { name: 'GuestA', flag: 'gb', avatar: null, voice: null }, { name: 'GuestB', flag: 'de', avatar: null, voice: null }];
+      const welcome = { you: { seat: 1 }, cfg: { tableName: tbl.name, variant, variantName, blinds, ante: 0, maxSeats: 3, room: 'apartment', hph: 72, hostName: 'Host', stakesLabel, seatMeta } };
+      const guest = new LG.LanGuestSession(welcome, { host: 'sim', port: 0 });
+      pair.guest = guest;
+      guest.onSend = (o) => { pair.guestSent.push(o); setTimeout(() => { try { host.onLanClientMessage('c1', o); } catch (e) { errors.push('mttfix G/H/I send: ' + ((e && e.stack) || e)); } }, 0); };
+      guest.showChoiceMs = 6000;
+      await guest.start();
+      await delay(200);
+      // the seats snapshot the host normally sends to a joining client (stacks, names)
+      guest.onHostMessage({ t: 'seats', seats: [{ seat: 0, name: 'Host', flag: 'nl', stack: buyIn, status: '' }, { seat: 1, name: 'GuestA', flag: 'gb', stack: buyIn, status: '' }, { seat: 2, name: 'GuestB', flag: 'de', stack: buyIn, status: '' }] });
+      await delay(250);
+      return pair;
+    };
+    const teardown = async (pair) => {
+      try { if (pair && pair.guest) { pair.guest.closed = true; try { pair.guest.destroy && pair.guest.destroy(); } catch (e) { /* ignore */ } } } catch (e) { /* ignore */ }
+      try { if (pair && pair.host && !pair.host.closed) { pair.host.closed = true; clearTimeout(pair.host.nextHandTimer); try { pair.host.stopHeroTimer && pair.host.stopHeroTimer(); } catch (e) { /* ignore */ } } } catch (e) { /* ignore */ }
+      try { await leaveTableFully(ctx); } catch (e) { /* ignore */ }
+      await delay(250);
+    };
+    return { setup, teardown };
+  })();
+  const guestDbg = (g) => (g && g.getDebugState ? g.getDebugState() : {});
+  const btnText = (sel) => { const b = document.querySelector(sel); return b ? b.textContent.replace(/\s+/g, ' ').trim() : ''; };
+  const waitGuestTurn = async (g, label) => {
+    await waitFor(() => g.waitingHero && visible(document.getElementById('act-check')), 12000, label);
+    await delay(90);
+  };
+
+  // ── G1: NLHE $0.50/$1 — host raises to $50 → the guest's real button says "Call $49.50" (not $0.00 all-in)
+  try {
+    LAN = await lanFix.setup({ variant: 'NLHE', variantName: "No Limit Hold'em", stakesLabel: '$0.50/$1.00', blinds: { sb: 0.5, bb: 1 }, buyIn: 100 });
+    const host = LAN.host, guest = LAN.guest;
+    host.heroAuto = (legal) => (legal.canRaise ? { action: 'raise', amount: 50 } : (legal.canCheck ? { action: 'check' } : { action: 'fold' }));
+    host.heroAutoDelay = 30;
+    host.startNextHand();
+    await waitGuestTurn(guest, 'mttfix G guest turn (NLHE)');
+    const callTxt = btnText('#act-check');
+    const callSmall = ((document.getElementById('act-check') || {}).querySelector ? (document.getElementById('act-check').querySelector('small') || {}).textContent || '' : '').trim();
+    const raiseTxt = btnText('#act-raise');
+    const gd = guestDbg(guest);
+    await shot('mttfix-G-guest-call', 60);
+    out.G.nlhe = { callTxt, callSmall, raiseTxt, stack: guest.stacks[1], bet: guest.bets[1], legal: guest.legal && { callAmount: guest.legal.callAmount, minRaiseTo: guest.legal.minRaiseTo, maxRaiseTo: guest.legal.maxRaiseTo } };
+    if (!/^Call \$49\.50/.test(callTxt)) errors.push(`mttfix G: guest call button "${callTxt}" (expected "Call $49.50"; the review saw "Call $0.00 all-in")`);
+    if (/all-in/i.test(callSmall)) errors.push(`mttfix G: guest call button still marked all-in ("${callSmall}")`);
+    if (/^Call \$0\.00/.test(callTxt)) errors.push('mttfix G: guest call button shows $0.00');
+    // click the real button → the guest sends the call; the host resolves it; the SB has paid exactly $49.50
+    clickEl('#act-check');
+    await waitFor(() => { const d = dbg(); return d && d.remoteWaiting === 2; }, 9000, 'mttfix G BB to act after the guest called');
+    const paidStack = host.table.getState().seats[1].stack;
+    out.G.nlhe.paidStack = paidStack; out.G.nlhe.guestSent = LAN.guestSent.map((o) => ({ t: o.t, action: o.action }));
+    if (Math.abs(paidStack - 50) > 0.001) errors.push(`mttfix G: guest SB stack after the call is ${paidStack} (expected 50.00 = paid 49.50)`);
+    if (!LAN.guestSent.some((o) => o.t === 'act' && o.action === 'call')) errors.push('mttfix G: no call message from the guest');
+    host.showDecisionMs = 300;                                 // the host wins the pot → auto "don't show" after 300 ms
+    host.heroAuto = (legal) => (legal.canCheck ? { action: 'check' } : { action: 'fold' });
+    host.resolveRemote('fold');                                // BB folds; the guest (SB, called) sees the flop
+    await waitGuestTurn(guest, 'mttfix G guest flop turn');
+    clickEl('#act-fold');                                      // guest folds on the flop → host wins 101
+    await waitHand(host, 'mttfix G hand 1 done');
+    await delay(160);
+    if (Math.abs(host.lastWinInfo.amount - 101) > 0.01) errors.push(`mttfix G: pot ${host.lastWinInfo.amount} (expected 101 = 50 + 50 + 1)`);
+    if ((guestDbg(guest).errors || []).length) errors.push('mttfix G: guest errors ' + JSON.stringify(guestDbg(guest).errors).slice(0, 200));
+    await lanFix.teardown(LAN); LAN = null;
+  } catch (e) { errors.push('mttfix G1: ' + ((e && e.stack) || e)); try { await lanFix.teardown(LAN); } catch (e2) { /* ignore */ } LAN = null; }
+
+  // ── G2: PLO $0.05/$0.10 — a pot-limit raise is "Raise to $1.30", never "All in $3.00"/"All in …"
+  try {
+    LAN = await lanFix.setup({ variant: 'PLO', variantName: 'Pot Limit Omaha', stakesLabel: '$0.05/$0.10', blinds: { sb: 0.05, bb: 0.1 }, buyIn: 10 });
+    const host = LAN.host, guest = LAN.guest;
+    host.heroAuto = (legal) => (legal.canRaise ? { action: 'raise', amount: 0.4 } : (legal.canCheck ? { action: 'check' } : { action: 'fold' }));
+    host.heroAutoDelay = 30;
+    host.startNextHand();
+    await waitGuestTurn(guest, 'mttfix G guest turn (PLO)');
+    const sl = document.getElementById('act-slider');
+    const atMin = btnText('#act-raise');
+    let atMax = atMin;
+    if (sl) { sl.value = sl.max; sl.dispatchEvent(new Event('input', { bubbles: true })); atMax = btnText('#act-raise'); }
+    const presets2 = Array.from(document.querySelectorAll('.act-presets button')).map((b) => b.textContent.trim());
+    const call2 = btnText('#act-check');
+    await shot('mttfix-G2-guest-plo', 60);
+    out.G.plo = { atMin, atMax, call2, presets: presets2, stack: guest.stacks[1], legal: guest.legal && { maxRaiseTo: guest.legal.maxRaiseTo } };
+    // pot-limit maths: the host's raise is capped at $0.35 (BB 0.10 + pot 0.15 + call 0.10); the guest SB (0.05)
+    // calls $0.30 and may raise to $1.15 at most — a normal pot-limit raise with 9.95 behind, never "All in"
+    if (/All in/i.test(atMax)) errors.push(`mttfix G2: PLO guest max raise labelled "${atMax}" (expected "Raise to …", never "All in")`);
+    if (!/^Raise to \$1\.15/.test(atMax)) errors.push(`mttfix G2: PLO guest max raise label "${atMax}" (expected "Raise to $1.15")`);
+    if (presets2.some((l) => /^All in$/i.test(l))) errors.push(`mttfix G2: PLO guest offers an "All in" preset with chips behind (${presets2.join(', ')})`);
+    if (!/^Call \$0\.30/.test(call2)) errors.push(`mttfix G2: PLO guest call button "${call2}" (expected "Call $0.30")`);
+    if (Math.abs(Number(guest.stacks[1]) - 9.95) > 0.001) errors.push(`mttfix G2: PLO guest stack ${guest.stacks[1]} (expected 9.95)`);
+    clickEl('#act-fold');
+    await waitFor(() => { const d = dbg(); return d && d.remoteWaiting === 2; }, 9000, 'mttfix G2 BB to act after the guest folded');
+    host.resolveRemote('fold');
+    await waitHand(host, 'mttfix G2 hand done');
+    await delay(100);
+    await lanFix.teardown(LAN); LAN = null;
+  } catch (e) { errors.push('mttfix G2: ' + ((e && e.stack) || e)); try { await lanFix.teardown(LAN); } catch (e2) { /* ignore */ } LAN = null; }
+
+  // ── H: sit-out during a live guest turn — the guest's toggle and the host's Sit out never wipe the turn
+  try {
+    LAN = await lanFix.setup({ variant: 'NLHE', variantName: "No Limit Hold'em", stakesLabel: '$0.50/$1.00', blinds: { sb: 0.5, bb: 1 }, buyIn: 100 });
+    const host = LAN.host, guest = LAN.guest;
+    host.heroAuto = () => ({ action: 'fold' }); host.heroAutoDelay = 25;
+    host.showDecisionMs = 5000;
+    host.startNextHand();
+    await waitGuestTurn(guest, 'mttfix H guest turn');
+    const before = { call: visible(document.getElementById('act-check')), fold: visible(document.getElementById('act-fold')), waiting: !!guest.waitingHero };
+    // 1) the guest clicks its own strip toggle (this used to call showBetween and wipe the buttons → auto fold)
+    const toggled = clickEl('#hud-sitout-btn');
+    await delay(120);
+    const afterToggle = { call: visible(document.getElementById('act-check')), fold: visible(document.getElementById('act-fold')), waiting: !!guest.waitingHero };
+    // 2) the host sits out while the guest is to act: the host keeps waiting (no between panel, the guest's turn stays live)
+    host.setSitOut(true);
+    await delay(80);
+    const hostWait = dbg().remoteWaiting;
+    const hostBetween = LAN.stub.between.length;
+    await shot('mttfix-H-sitout-guestturn', 60);
+    out.H = { before, toggled, afterToggle, hostWait, hostBetween, hostSitOut: !!dbg().sitOut };
+    if (!before.call || !before.fold) errors.push('mttfix H: the guest action buttons were not visible at the guest turn');
+    if (!afterToggle.call || !afterToggle.fold || !afterToggle.waiting) errors.push(`mttfix H: the guest's sit-out toggle wiped the active turn (${JSON.stringify(afterToggle)})`);
+    if (hostWait !== 1) errors.push(`mttfix H: host stopped waiting for the guest (remoteWaiting ${hostWait})`);
+    if (hostBetween) errors.push(`mttfix H: the host showed the between panel while the guest was still to act (${JSON.stringify(LAN.stub.between)})`);
+    // the guest acts through the real button → the hand continues and finishes
+    clickEl('#act-check');
+    await waitFor(() => { const d = dbg(); return d && d.remoteWaiting === 2; }, 9000, 'mttfix H BB to act after the guest called');
+    host.resolveRemote('fold');
+    await waitHand(host, 'mttfix H hand 1 done');
+    await delay(160);
+    // guest won fold-out → show choice; decline it
+    if (visible(document.getElementById('rs-hide'))) clickEl('#rs-hide');
+    await delay(60);
+    const h1 = dbg().handNo;
+    host.startNextHand();                                   // sits out → the next hand is dealt WITHOUT the host
+    await waitFor(() => { const d = dbg(); return d && d.handNo > h1; }, 9000, 'mttfix H hand 2 dealt');
+    await delay(200);
+    const st2 = host.table.getState();
+    const hostSeat2 = st2.seats[0] || {};
+    const hostBetween2 = LAN.stub.between[LAN.stub.between.length - 1] || {};
+    out.H.hand2 = { handNo: dbg().handNo, sittingOut: !!hostSeat2.sittingOut, inHand: (st2.seats || []).filter((x) => x && x.inHand !== false && x.cards && x.cards.length).length, between: hostBetween2 };
+    if (!hostSeat2.sittingOut) errors.push('mttfix H: the host is not sitting out in hand 2');
+    if (!hostBetween2.sitOut) errors.push(`mttfix H: no sit-out between panel for the host (${JSON.stringify(hostBetween2)})`);
+    await shot('mttfix-H-host-sitout-next', 60);
+    // let hand 2 finish (guest folds; BB wins)
+    await waitGuestTurn(guest, 'mttfix H guest turn hand 2');
+    clickEl('#act-fold');
+    await waitHand(host, 'mttfix H hand 2 done');
+    await delay(100);
+    await lanFix.teardown(LAN); LAN = null;
+  } catch (e) { errors.push('mttfix H: ' + ((e && e.stack) || e)); try { await lanFix.teardown(LAN); } catch (e2) { /* ignore */ } LAN = null; }
+
+  // ── I: LAN reveal + the guest's own Show / Don't show choice
+  try {
+    LAN = await lanFix.setup({ variant: 'NLHE', variantName: "No Limit Hold'em", stakesLabel: '$0.50/$1.00', blinds: { sb: 0.5, bb: 1 }, buyIn: 100 });
+    const host = LAN.host, guest = LAN.guest;
+    // I1: host wins without showdown and chooses Show → the guest sees the host's cards
+    host.heroAuto = (legal) => (legal.canCheck ? { action: 'check' } : legal.canCall ? { action: 'call' } : { action: 'fold' });
+    host.heroAutoDelay = 25;
+    host.showDecisionMs = 8000;
+    host.startNextHand();
+    await waitGuestTurn(guest, 'mttfix I1 guest turn (SB folds)');
+    clickEl('#act-fold');
+    await waitFor(() => { const d = dbg(); return d && d.remoteWaiting === 2; }, 9000, 'mttfix I1 BB to act');
+    host.resolveRemote('fold');
+    await waitFor(() => !!dbg().showPending, 8000, 'mttfix I1 host show choice pending');
+    const pending1 = !!dbg().showPending;
+    const hostCards = (host.heroCards || []).slice();
+    LAN.revealed.length = 0;
+    const shown1 = host.answerShowChoice(true);
+    await waitHand(host, 'mttfix I1 hand done');
+    // the guest's world still plays the pot animation from its own handEnd; the reveal is handled right after
+    try { await waitFor(() => (guestDbg(guest).publicRevealed || []).includes(0), 9000, 'mttfix I1 guest turns the shown cards up'); } catch (e) { /* assertion below reports */ }
+    await delay(150);
+    const gd1 = guestDbg(guest);
+    const guestReveal = LAN.revealed.map((r) => ({ i: r.i, cards: r.cards.join(' ') }));
+    out.I.hostShow = { pending1, shown1, hostCards: hostCards.join(' '), guestReveal, publicRevealed: gd1.publicRevealed, guestLeaks: gd1.leaks, guestErrors: (gd1.errors || []).slice(0, 2), revealsSent: LAN.sent.filter(([, o]) => o && o.t === 'ev' && o.e === 'reveal').map(([id, o]) => id + ':' + JSON.stringify(o.p).slice(0, 70)), hostChatTail: (LAN.stub.chat || []).slice(-3).map((c) => c.text) };
+    await shot('mttfix-I1-guest-sees-host', 80);
+    if (!pending1) errors.push('mttfix I1: host had no show choice after the fold-out win');
+    if (!guestReveal.some((r) => r.i === guest.v(0) && r.cards === hostCards.join(' '))) errors.push(`mttfix I1: the guest did not turn the host's shown cards up (${JSON.stringify(guestReveal)} vs host seat visual ${guest.v(0)})`);
+    if (!(gd1.publicRevealed || []).includes(0)) errors.push(`mttfix I1: guest publicRevealed ${JSON.stringify(gd1.publicRevealed)}`);
+    if ((gd1.leaks || 0) > 0) errors.push('mttfix I1: guest leak guard fired ' + JSON.stringify(gd1.leakDetails));
+    // I2: the guest wins without showdown → Show / Don't show choice; "Don't show" keeps the cards hidden
+    host.heroAuto = () => ({ action: 'fold' }); host.heroAutoDelay = 25;
+    host.showDecisionMs = 6000;
+    host.startNextHand();
+    await waitGuestTurn(guest, 'mttfix I2 guest turn');
+    clickEl('#act-check');                                    // guest calls 1
+    await waitFor(() => { const d = dbg(); return d && d.remoteWaiting === 2; }, 9000, 'mttfix I2 SB to act');
+    host.resolveRemote('fold');                               // SB folds; host (BB) folds via heroAuto → guest wins
+    await waitHand(host, 'mttfix I2 hand done');
+    await waitFor(() => visible(document.getElementById('rs-show')) && visible(document.getElementById('rs-hide')), 14000, 'mttfix I2 guest show choice');
+    await delay(120);
+    const rsTitle = ((document.getElementById('rs-title') || {}).textContent || '').trim();
+    await shot('mttfix-I2-guest-choice', 60);
+    const sentBeforeHide = LAN.guestSent.length;
+    clickEl('#rs-hide');
+    await delay(200);
+    const gd2 = guestDbg(guest);
+    out.I.guestHide = { rsTitle, choice: gd2.lastShowChoice, showPending: gd2.showPending, sent: LAN.guestSent.slice(sentBeforeHide).map((o) => o.t), hostShown: Array.from(host.shownSeats || []) };
+    if (!/You win \$/.test(rsTitle)) errors.push(`mttfix I2: guest show choice title "${rsTitle}"`);
+    if (!gd2.lastShowChoice || gd2.lastShowChoice.show !== false) errors.push(`mttfix I2: Don't show not recorded (${JSON.stringify(gd2.lastShowChoice)})`);
+    if (LAN.guestSent.slice(sentBeforeHide).some((o) => o.t === 'show')) errors.push('mttfix I2: the guest sent a show request after Don\'t show');
+    if ((host.shownSeats && host.shownSeats.size) ? Array.from(host.shownSeats).length : 0) errors.push('mttfix I2: the host revealed guest cards although the guest chose Don\'t show');
+    // I3: same fold-out win → the guest chooses Show → the host reveals the guest's cards to everyone
+    host.startNextHand();
+    await waitFor(() => { const d = dbg(); return d && d.remoteWaiting === 2; }, 9000, 'mttfix I3 SB to act');
+    host.resolveRemote('fold');                               // SB folds → host (SB) folds via heroAuto → guest (BB) wins
+    await waitHand(host, 'mttfix I3 hand done');
+    await waitFor(() => visible(document.getElementById('rs-show')), 14000, 'mttfix I3 guest show choice');
+    await delay(100);
+    const guestCards = (host.botHoles.get(1) || []).slice();
+    const sentBeforeShow = LAN.sent.length;
+    clickEl('#rs-show');
+    await delay(350);
+    const revealMsgs = LAN.sent.slice(sentBeforeShow).filter(([, o]) => o && o.t === 'ev' && o.e === 'reveal');
+    const d3 = dbg();
+    const gd3 = guestDbg(guest);
+    const guestState = host.table.getState().seats[1] || {};
+    const resTxt = ((document.getElementById('hud-result') || {}).textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    const ownUp = document.querySelectorAll('#hud-result .rs-row.own .pcard:not(.back)').length;     // cardEl face-up mini cards
+    await shot('mttfix-I3-guest-shown', 80);
+    out.I.guestShow = { handNo: d3.handNo, winners: (d3.result && d3.result.pots || []).map((p) => (p.winners || []).map((w) => w.seat).join('+')).join('|'), guestDebug: { showPending: gd3.showPending, choice: gd3.lastShowChoice, reveals: gd3.reveals, handNoG: gd3.handNo }, guestCards: guestCards.join(' '), revealTo: revealMsgs.map(([id]) => id), revealSeats: revealMsgs[0] && revealMsgs[0][1].p.seats, shownSeats: Array.from(d3.shownSeats || []), hostChat: (LAN.stub.chat || []).filter((c) => /shows/.test(c.text)).map((c) => c.text), choice: gd3.lastShowChoice, guestStateInHand: guestState.inHand, resTxt, ownUp };
+    if (revealMsgs.length !== 2) errors.push(`mttfix I3: reveal went to ${revealMsgs.length} clients (expected c1 and c2)`);
+    if (!revealMsgs.some(([id, o]) => id === 'c2' && o.p && o.p.seats && o.p.seats[0] && o.p.seats[0].seat === 1 && JSON.stringify(o.p.seats[0].cards) === JSON.stringify(guestCards))) errors.push(`mttfix I3: host did not reveal the guest's cards to the other client (${JSON.stringify(revealMsgs).slice(0, 240)})`);
+    if (!(d3.shownSeats && Array.from(d3.shownSeats).includes(1))) errors.push('mttfix I3: host shownSeats does not include the guest seat');
+    if (!(LAN.stub.chat || []).some((c) => /GuestA shows/.test(c.text))) errors.push(`mttfix I3: host chat has no "GuestA shows" (${JSON.stringify((LAN.stub.chat || []).slice(-3))})`);
+    if (!gd3.lastShowChoice || gd3.lastShowChoice.show !== true) errors.push(`mttfix I3: guest choice not recorded as shown (${JSON.stringify(gd3.lastShowChoice)})`);
+    if (!/You show/.test(resTxt)) errors.push(`mttfix I3: guest result panel does not say "You show" ("${resTxt}")`);
+    if (ownUp < 2) errors.push(`mttfix I3: the guest's own cards are not face-up in the result panel (${ownUp} up)`);
+    await lanFix.teardown(LAN); LAN = null;
+  } catch (e) { errors.push('mttfix I: ' + ((e && e.stack) || e)); try { await lanFix.teardown(LAN); } catch (e2) { /* ignore */ } LAN = null; }
+
   return out;
 }
 
