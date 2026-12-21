@@ -198,7 +198,7 @@ function buildSnGs() {
       prizePool,
       paid: t.seats === 6 ? 2 : 3,
       startStack: 1500,
-      room: i % 3 === 1 ? 'lounge' : (i % 3 === 2 ? 'casino' : 'apartment'),
+      room: 'tournament',
       status: left <= 1 ? '1 seat left' : (left <= 2 ? `${left} seats left` : 'Registering'),
       statusKind: left <= 1 ? 'soon' : (left <= 2 ? 'soon' : ''),
       registered,
@@ -254,7 +254,7 @@ function buildMtts() {
       breakSkip: true,
       status: t.status,
       statusKind: t.status === 'Late reg' ? 'soon' : '',
-      room: i === 1 ? 'casino' : (i % 2 === 0 ? 'lounge' : 'apartment'),
+      room: 'tournament',
     };
   });
 }

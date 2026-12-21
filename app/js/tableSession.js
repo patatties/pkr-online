@@ -3064,7 +3064,7 @@ export async function startTableSession(cfg) {
   if (store.worldAvailable && world) {
     try {
       if (typeof world.showTable === 'function') {
-        const p = world.showTable(room, maxSeats);
+        const p = world.showTable(room, maxSeats, { kind });
         if (p && typeof p.then === 'function') await Promise.race([p.catch((e) => log('showTable: ' + e.message)), delay(7000)]);
       }
       if (typeof world.enableDealer === 'function') { try { world.enableDealer(true); } catch (e) { log('enableDealer: ' + (e && e.message)); } }
