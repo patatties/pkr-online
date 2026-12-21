@@ -2,7 +2,7 @@
   "id": "pkr",
   "title": "PKR",
   "type": "game",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "entry": "PKR.exe",
   "update": { "provider": "github-releases", "repo": "patatties/pkr-online" },
   "save_dir": "%DOCUMENTS%\\My Games\\PKR",

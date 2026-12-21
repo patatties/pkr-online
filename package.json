@@ -1,7 +1,7 @@
 {
   "name": "pkr",
   "productName": "PKR",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "PKR \u2014 3D online poker (from-scratch rebuild of PKR.com)",
   "main": "main.cjs",
   "author": "patatties",
