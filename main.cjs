@@ -50,8 +50,11 @@ for (const sub of ['config', 'saves', 'logs', 'cache']) {
   fs.mkdirSync(path.join(STATE_DIR, sub), { recursive: true });
 }
 const LOG_FILE = path.join(STATE_DIR, 'logs', 'pkr.log');
+function appendLineSafe(file, line) {
+  try { fs.appendFileSync(file, line); } catch (_) {}
+}
 function logLine(msg) {
-  try { fs.appendFileSync(LOG_FILE, `[${new Date().toISOString()}] ${msg}\n`); } catch (_) {}
+  appendLineSafe(LOG_FILE, `[${new Date().toISOString()}] ${msg}\n`);
 }
 process.on('uncaughtException', (e) => logLine('uncaughtException: ' + (e && e.stack || e)));
 
@@ -65,7 +68,7 @@ const AUTO_UPDATE_ALLOWED = !FLAGS.test && !FLAGS.updateOnly && !IS_DEV;
 
 function updateLog(msg) {
   const line = `[${new Date().toISOString()}] ${msg}`;
-  try { fs.appendFileSync(UPDATE_LOG, line + '\n'); } catch (_) {}
+  appendLineSafe(UPDATE_LOG, line + '\n');
   logLine('updater: ' + msg);
 }
 
