@@ -6,7 +6,11 @@ import { chipFaceTexture, chipSideTexture } from './textures.js';
 
 export const CHIP_R = 0.045;
 export const CHIP_H = 0.0135;
-export const DENOMS = [1000, 500, 100, 25, 5, 1];
+export const DENOMS = [100000, 25000, 5000, 1000, 500, 100, 25, 5, 1];
+// G23: tournament ladder (5,000 / 25,000 / 100,000) becomes active from 5,000 chips upward, so 25k/75k/250k/
+// 500k/1M stay compact and distinct (1 / 3 / 4 / 5 / 10 chips, max height 13.5 cm — inside the hand/card target).
+export const TMT_DENOMS = [100000, 25000, 5000];
+export const TMT_FROM = 5000;
 
 let _sideGeo = null, _topGeo = null;
 function sideGeo() {
@@ -27,6 +31,23 @@ export function chipBreakdown(amount, maxChips = 14) {
   const parts = [];
   const a = Number(amount) || 0;
   if (a <= 0) return parts;
+  if (a >= TMT_FROM) {
+    // tournament chip ladder: greedy 100K / 25K / 5K / 1K / ... capped at 12 chips (16.2 cm) so a single
+    // stack keeps a compact footprint inside the felt layout zone (LAYOUT_STACK_R 0.055) and under hand reach.
+    let rem = Math.round(a);
+    let left = Math.max(1, Math.min(maxChips | 0, 12));
+    for (const d of DENOMS) {
+      if (rem <= 0) break;
+      if (rem < d) continue;
+      let n = Math.floor(rem / d + 1e-9);
+      n = Math.min(n, Math.max(1, left));
+      parts.push({ denom: d, count: n });
+      rem -= n * d; left -= n;
+      if (left <= 0) break;
+    }
+    if (!parts.length) parts.push({ denom: 1, count: 1 });
+    return parts;
+  }
   let rem = Math.max(1, Math.round(a * 100));          // cents
   let left = Math.max(1, maxChips | 0);
   for (const c of DENOMS_CENTS) {

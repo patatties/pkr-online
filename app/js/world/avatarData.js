@@ -21,6 +21,25 @@ export const AVATAR_CATALOG = {
       { id: 'honey', name: 'Honey', hex: '#d8b16a' },
       { id: 'silver', name: 'Silver', hex: '#8d8b84' },
     ],
+    headwear: [
+      { id: 'navy', name: 'Navy', hex: '#1d2e4f' },
+      { id: 'teal', name: 'Teal', hex: '#1f8d88' },
+      { id: 'crimson', name: 'Crimson', hex: '#a52a34' },
+      { id: 'sand', name: 'Sand', hex: '#d9c49c' },
+      { id: 'charcoal', name: 'Charcoal', hex: '#33363c' },
+      { id: 'cream', name: 'Cream', hex: '#efe6d2' },
+    ],
+    // outfit tints multiply the neutral GLB clothing textures (values > 1 brighten; see OutfitTint in avatar.js)
+    clothing: [
+      { id: 'original', name: 'Original', hex: '#8e938e' },
+      { id: 'sand', name: 'Sand', hex: '#d6bd93' },
+      { id: 'sky', name: 'Sky', hex: '#9fb9dc' },
+      { id: 'sage', name: 'Sage', hex: '#8fb596' },
+      { id: 'rose', name: 'Rose', hex: '#cf9aa2' },
+      { id: 'gold', name: 'Gold', hex: '#d9b272' },
+      { id: 'plum', name: 'Plum', hex: '#a48fc4' },
+      { id: 'teal', name: 'Teal', hex: '#6fa9aa' },
+    ],
   },
   // Each item: unique id, slot, label, allowed models, optional colour set + default colour,
   // and an asset descriptor consumed by the slot adapter in avatar.js.
@@ -36,22 +55,32 @@ export const AVATAR_CATALOG = {
     // EXTENSIBILITY PROOF (only a catalog entry — no renderer/customizer code change):
     // tinted lenses via the generic glasses adapter parameters (variant / tint / lensAlpha).
     'glasses.amber':      { slot: 'glasses', name: 'Amber glasses', models: ['bm04', 'fp02'], asset: { kind: 'glasses', variant: 'classic', tint: '#b8791f', lensAlpha: 0.55 } },
+
+    'headwear.none':      { slot: 'headwear', name: 'None', models: ['bm04', 'fp02'], asset: null },
+    'headwear.cap':       { slot: 'headwear', name: 'Baseball cap', models: ['bm04', 'fp02'], colors: 'headwear', defaultColor: 'navy', asset: { kind: 'headwear', style: 'cap' } },
+    'headwear.beanie':    { slot: 'headwear', name: 'Beanie', models: ['bm04', 'fp02'], colors: 'headwear', defaultColor: 'teal', asset: { kind: 'headwear', style: 'beanie' } },
+
+    'clothing.standard':  { slot: 'clothing', name: 'Outfit tint', models: ['bm04', 'fp02'], colors: 'clothing', defaultColor: 'original', asset: { kind: 'clothing', style: 'tint' } },
   },
   // The customizer UI is built from these (order, label, control type). Unknown slots are skipped by the UI.
   categories: [
     { id: 'model', label: 'Model', slot: 'model', type: 'model', hint: 'Base character' },
     { id: 'hair', label: 'Hair', slot: 'hair', type: 'items+color', colors: 'hair' },
     { id: 'glasses', label: 'Glasses', slot: 'glasses', type: 'items' },
+    { id: 'headwear', label: 'Headwear', slot: 'headwear', type: 'items+color', colors: 'headwear' },
+    { id: 'clothing', label: 'Outfit', slot: 'clothing', type: 'items+color', colors: 'clothing' },
   ],
   // Optional cross-slot rules: { item: 'hair.x', excludes: ['glasses.y'] } — none needed with the current assets.
   compatibility: [],
   // Slots the editor will support later; they exist in AvatarConfig.slots but no items/assets exist yet
   // (see work/notes/avatar-assets-nodig.md — no empty UI for them).
-  reservedSlots: ['face', 'body', 'top', 'bottom', 'shoes', 'headwear', 'facialHair', 'accessories', 'tattoos'],
+  reservedSlots: ['face', 'body', 'top', 'bottom', 'shoes', 'facialHair', 'accessories', 'tattoos'],
 };
 
 const DEFAULT_LOOK = { bm04: { hair: 'hair.crop', color: 'espresso' }, fp02: { hair: 'hair.wave', color: 'chestnut' } };
-const COLOR_SETS = { hair: 'hair' };
+const DEFAULT_HEADWEAR = 'headwear.none';
+const DEFAULT_CLOTHING = 'clothing.standard';
+const COLOR_SETS = { hair: 'hair', headwear: 'headwear', clothing: 'clothing' };
 const HAIR_STYLE_BY_ITEM = {};
 
 function modelIds() { return AVATAR_CATALOG.models.map((m) => m.id); }
@@ -204,16 +233,60 @@ function migrateLook(c) {
   } else if (Number.isFinite(+gRaw)) glassesId = LEGACY_GLASSES_TO_ITEM[Math.max(0, Math.min(2, Math.round(+gRaw)))] || 'glasses.none';
   const gItem = AVATAR_CATALOG.items[glassesId];
   if (!gItem || gItem.slot !== 'glasses' || !gItem.models.includes(model)) glassesId = 'glasses.none';
-  return { model, hairId, color, glassesId };
+  // headwear (explicit catalog id; otherwise legacy numeric hat 1=cap, 3=beanie when present)
+  const hw = (src.slots && src.slots.headwear) || {};
+  let hwRaw = hw.id ?? src.headwear ?? src.headwearId;
+  if (hwRaw && typeof hwRaw === 'object') hwRaw = hwRaw.id;
+  if (hwRaw == null) {
+    const hatN = src.legacy && src.legacy.hat != null ? src.legacy.hat : src.hat;
+    if (Number.isFinite(+hatN) && +hatN > 0) hwRaw = Math.round(+hatN) === 1 ? 'headwear.cap' : Math.round(+hatN) === 3 ? 'headwear.beanie' : 'headwear.none';
+  }
+  let headwearId = DEFAULT_HEADWEAR;
+  if (typeof hwRaw === 'string') {
+    if (Object.hasOwn(AVATAR_CATALOG.items, hwRaw)) headwearId = hwRaw;
+    else if (['none', 'cap', 'beanie'].includes(hwRaw)) headwearId = 'headwear.' + hwRaw;
+  }
+  const hwItem = AVATAR_CATALOG.items[headwearId];
+  if (!hwItem || hwItem.slot !== 'headwear' || !hwItem.models.includes(model)) headwearId = DEFAULT_HEADWEAR;
+  const hwItem2 = AVATAR_CATALOG.items[headwearId];
+  let hwColor = null;
+  if (hwItem2.colors) {
+    const ids = colorIds(hwItem2.colors);
+    let cRaw = hw.color ?? src.headwearColor;
+    if (cRaw && typeof cRaw === 'object') cRaw = cRaw.id ?? cRaw.value;
+    hwColor = (typeof cRaw === 'string' && ids.includes(cRaw)) ? cRaw : (hwItem2.defaultColor || ids[0]);
+  }
+  // outfit tint
+  const cl = (src.slots && src.slots.clothing) || {};
+  let clRaw = cl.id ?? src.clothing ?? src.clothingId;
+  if (clRaw && typeof clRaw === 'object') clRaw = clRaw.id;
+  let clothingId = DEFAULT_CLOTHING;
+  if (typeof clRaw === 'string') {
+    if (Object.hasOwn(AVATAR_CATALOG.items, clRaw)) clothingId = clRaw;
+    else if (clRaw === 'standard' || clRaw === 'tint') clothingId = 'clothing.standard';
+  }
+  const clItem = AVATAR_CATALOG.items[clothingId];
+  if (!clItem || clItem.slot !== 'clothing' || !clItem.models.includes(model)) clothingId = DEFAULT_CLOTHING;
+  const clItem2 = AVATAR_CATALOG.items[clothingId];
+  let clColor = null;
+  if (clItem2.colors) {
+    const ids = colorIds(clItem2.colors);
+    let cRaw = cl.color ?? src.clothingColor;
+    if (cRaw && typeof cRaw === 'object') cRaw = cRaw.id ?? cRaw.value;
+    clColor = (typeof cRaw === 'string' && ids.includes(cRaw)) ? cRaw : (clItem2.defaultColor || ids[0]);
+  }
+  return { model, hairId, color, glassesId, headwearId, hwColor, clothingId, clColor };
 }
 
 /** Validate/migrate any config (v2, v1-flat, legacy numeric) into a new normalised AvatarConfig v2. */
 export function validateAvatarConfig(cfg) {
   const c = (cfg && typeof cfg === 'object') ? cfg : {};
-  const { model, hairId, color, glassesId } = migrateLook(c);
+  const { model, hairId, color, glassesId, headwearId, hwColor, clothingId, clColor } = migrateLook(c);
   const hairItem = AVATAR_CATALOG.items[hairId];
-  const slots = { hair: { id: hairId }, glasses: { id: glassesId } };
+  const slots = { hair: { id: hairId }, glasses: { id: glassesId }, headwear: { id: headwearId }, clothing: { id: clothingId } };
   if (color) slots.hair.color = color;
+  if (hwColor) slots.headwear.color = hwColor;
+  if (clColor) slots.clothing.color = clColor;
   // future/reserved slots: carry over only catalog-known slot objects untouched (empty today)
   if (c.slots && typeof c.slots === 'object') {
     for (const k of AVATAR_CATALOG.reservedSlots) if (c.slots[k] && typeof c.slots[k] === 'object') slots[k] = { ...c.slots[k] };
@@ -243,8 +316,58 @@ export function normalizeLook(cfg) {
   const gi = ['glasses.none', 'glasses.classic', 'glasses.sunglasses'].indexOf(v.slots.glasses.id);
   return {
     model: v.model, hairStyle, hairColor: v.slots.hair.color || (v.model === 'fp02' ? 'chestnut' : 'espresso'),
-    glasses: gi < 0 ? 1 : gi, face: {}, clothing: {}, accessories: {},
+    glasses: gi < 0 ? 1 : gi,
+    headwear: (v.slots.headwear && v.slots.headwear.id) || 'headwear.none',
+    clothing: (v.slots.clothing && v.slots.clothing.color) || 'original',
+    face: {}, clothing3d: {}, accessories: {},
   };
+}
+
+// Look signature used to keep neighbours / table lineups visually distinct.
+export function lookSignature(cfg) {
+  const v = validateAvatarConfig(cfg);
+  return [v.model, v.slots.hair.id, v.slots.hair.color || '', v.slots.glasses.id, v.slots.headwear ? v.slots.headwear.id : '', v.slots.headwear ? v.slots.headwear.color || '' : '', v.slots.clothing ? v.slots.clothing.color || '' : ''].join('|');
+}
+
+// Ten curated, clearly recognisable personas: balanced bm04/fp02, different hair/colour, glasses, headwear and
+// outfit tint. Every look differs from every other in at least two visible attributes.
+export const BOT_LOOKS = [
+  { id: 'lars-classic',   cfg: { model: 'bm04', hair: ['hair.crop', 'black'],    glasses: 'glasses.none',       headwear: ['headwear.none', null],     clothing: 'sand' } },
+  { id: 'nora-teal',      cfg: { model: 'fp02', hair: ['hair.wave', 'copper'],   glasses: 'glasses.classic',    headwear: ['headwear.beanie', 'teal'], clothing: 'original' } },
+  { id: 'bald-cap',       cfg: { model: 'bm04', hair: ['hair.none', null],      glasses: 'glasses.sunglasses', headwear: ['headwear.cap', 'crimson'], clothing: 'sky' } },
+  { id: 'nora-honey',     cfg: { model: 'fp02', hair: ['hair.knot', 'honey'],    glasses: 'glasses.none',       headwear: ['headwear.none', null],     clothing: 'rose' } },
+  { id: 'lars-silver',    cfg: { model: 'bm04', hair: ['hair.crop', 'silver'],   glasses: 'glasses.amber',      headwear: ['headwear.none', null],     clothing: 'sage' } },
+  { id: 'nora-classic',   cfg: { model: 'fp02', hair: ['hair.wave', 'black'],    glasses: 'glasses.sunglasses', headwear: ['headwear.none', null],     clothing: 'gold' } },
+  { id: 'lars-beanie',    cfg: { model: 'bm04', hair: ['hair.crop', 'chestnut'], glasses: 'glasses.none',       headwear: ['headwear.beanie', 'charcoal'], clothing: 'plum' } },
+  { id: 'nora-cap',       cfg: { model: 'fp02', hair: ['hair.crop', 'honey'],    glasses: 'glasses.classic',    headwear: ['headwear.cap', 'sand'],    clothing: 'teal' } },
+  { id: 'bald-classic',   cfg: { model: 'bm04', hair: ['hair.none', null],      glasses: 'glasses.classic',    headwear: ['headwear.none', null],     clothing: 'rose' } },
+  { id: 'nora-beanie',    cfg: { model: 'fp02', hair: ['hair.wave', 'chestnut'], glasses: 'glasses.none',       headwear: ['headwear.beanie', 'navy'], clothing: 'sand' } },
+].map((l) => {
+  const the = l.cfg, slots = {
+    hair: { id: the.hair[0], ...(the.hair[1] ? { color: the.hair[1] } : {}) },
+    glasses: { id: the.glasses },
+    headwear: { id: the.headwear[0], ...(the.headwear[1] ? { color: the.headwear[1] } : {}) },
+    clothing: { id: 'clothing.standard', color: the.clothing },
+  };
+  return { id: l.id, cfg: validateAvatarConfig({ v: 2, model: the.model, slots, voice: the.model === 'fp02' ? 'f1' : 'm1', trick: 'shuffle', roomPref: 'auto' }) };
+});
+
+function hashStr(s) { let h = 2166136261 >>> 0; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; } return h >>> 0; }
+
+/** Stable, recognisable persona look for a bot name: same name -> same look; avoids looks in `avoid` (signatures). */
+export function botPersonaLook(name, avoid = []) {
+  const key = String(name || 'bot');
+  const start = hashStr(key) % BOT_LOOKS.length;
+  const skip = new Set(avoid || []);
+  for (let k = 0; k < BOT_LOOKS.length; k++) {
+    const l = BOT_LOOKS[(start + k) % BOT_LOOKS.length];
+    if (!skip.has(lookSignature(l.cfg))) {
+      const cfg = validateAvatarConfig(l.cfg);
+      cfg.voice = (cfg.model === 'fp02' ? 'f' : 'm') + (1 + (hashStr(key) % 8));
+      return cfg;
+    }
+  }
+  return validateAvatarConfig(BOT_LOOKS[start].cfg);
 }
 
 // Deterministic pseudo-random valid look (bots / dev scenes). Diverse models, styles and colours.

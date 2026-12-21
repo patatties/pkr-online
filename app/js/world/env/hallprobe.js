@@ -1,0 +1,323 @@
+// PKR tournament-hall probe — world-level screenshots / perf / chip + avatar checks.
+// Usage: electron . --test --page "js/world/env/hallprobe.html?mode=shots&room=tournament&seats=10"
+import * as THREE from '../../../vendor/three/three.module.js';
+import { PKRWorld } from '../world.js';
+import { randomAvatarConfig, botPersonaLook, BOT_LOOKS } from '../avatarData.js';
+import { BOTS } from '../../engine/botData.js';
+
+const log = (m) => { try { window.pkrAPI.log('[hallprobe] ' + m); } catch (_) {} };
+window.addEventListener('error', (e) => { log('ERROR ' + (e.message || e.error) + ' @' + (e.filename || '') + ':' + (e.lineno || '')); setTimeout(() => { try { window.pkrAPI.quit(); } catch (_) {} }, 700); });
+window.addEventListener('unhandledrejection', (e) => log('REJECTION ' + (e.reason && (e.reason.stack || e.reason))));
+
+const params = new URLSearchParams((location.search || '').replace(/^\?/, ''));
+const mode = params.get('mode') || 'shots';
+const onlyRoom = params.get('room') || '';
+const seatsArg = parseInt(params.get('seats') || '0', 10);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const canvas = document.getElementById('gl');
+const stubAudio = { play() {}, playChips() {}, startAmbient() {}, stopAmbient() {}, startMusic() {}, stopMusic() {} };
+const shots = [];
+
+async function shot(name) {
+  await window.pkrAPI.capture(name);
+  shots.push(name); log(`shot ${name}`);
+}
+
+// ---------------------------------------------------------------- head probe --
+if (mode === 'headprobe') {
+  const { loadAvatarAssets, avatarAssets } = await import('../seat/avatarAssets.js');
+  await loadAvatarAssets();
+  const A = avatarAssets();
+  const scene = new THREE.Scene();
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+  renderer.setSize(1280, 800, false);
+  const out = {};
+  for (const id of ['bm04', 'fp02']) {
+    const actor = A.templates[id].create({ phase: 0, shadows: false });
+    scene.add(actor.root);
+    actor.root.updateMatrixWorld(true);
+    actor.update(0);
+    actor.root.updateMatrixWorld(true);
+    const head = actor.head;
+    head.updateWorldMatrix(true, true);
+    const inv = new THREE.Matrix4().copy(head.matrixWorld).invert();
+    const bb = new THREE.Box3();
+    let meshInfo = null;
+    const v = new THREE.Vector3();
+    actor.root.traverse((o) => {
+      if (!o.isSkinnedMesh) return;
+      const mname = o.material && o.material.name;
+      if (mname !== 'head') return;
+      const pos = o.geometry.attributes.position;
+      const step = Math.max(1, Math.floor(pos.count / 4000));
+      let n = 0;
+      for (let i = 0; i < pos.count; i += step) {
+        o.getVertexPosition(i, v);
+        v.applyMatrix4(o.matrixWorld);
+        v.applyMatrix4(inv);
+        bb.expandByPoint(v); n++;
+      }
+      meshInfo = { name: mname, verts: pos.count, sampled: n, material: o.material.name };
+    });
+    const lp = (bone) => { const b = actor.bones.get(bone); if (!b) return null; const p = b.getWorldPosition(new THREE.Vector3()); inv.multiply ? null : null; p.applyMatrix4(inv); return [+p.x.toFixed(4), +p.y.toFixed(4), +p.z.toFixed(4)]; };
+    const bones = [];
+    for (const k of actor.bones.keys()) if (/Head|Scalp|Eye|Neck|Hair/i.test(k)) bones.push(k);
+    const eyeL = lp('Bip01_LEye'), eyeR = lp('Bip01_REye');
+    const mid = eyeL && eyeR ? [(eyeL[0] + eyeR[0]) / 2, (eyeL[1] + eyeR[1]) / 2, (eyeL[2] + eyeR[2]) / 2] : null;
+    out[id] = {
+      headMesh: meshInfo,
+      headLocalBox: { min: bb.min.toArray().map((x) => +x.toFixed(4)), max: bb.max.toArray().map((x) => +x.toFixed(4)) },
+      eyeL, eyeR, eyeMid: mid, eyeDist: eyeL && eyeR ? +Math.hypot(eyeL[0] - eyeR[0], eyeL[1] - eyeR[1], eyeL[2] - eyeR[2]).toFixed(4) : null,
+      bones,
+      boneLocal: Object.fromEntries(['Bip01_HeadNub', 'Bip01_Neck', 'Bip01_Head'].filter((b) => actor.bones.has(b)).map((b) => [b, lp(b)])),
+    };
+    scene.remove(actor.root);
+    actor.dispose();
+  }
+  log('HEADPROBE ' + JSON.stringify(out));
+  try { await window.pkrAPI.report('headprobe', out); } catch (_) {}
+  await window.pkrAPI.quit();
+}
+
+if (mode === 'headmeasure') {
+  // measure head mesh, hair and headwear bounds in Bip01_Head local space on real Avatar instances
+  const { loadAvatarAssets, avatarAssets } = await import('../seat/avatarAssets.js');
+  const { Avatar } = await import('../avatar.js');
+  await loadAvatarAssets();
+  const out = {};
+  const cases = {
+    bm04_cap: { model: 'bm04', slots: { hair: { id: 'hair.crop', color: 'black' }, glasses: { id: 'glasses.none' }, headwear: { id: 'headwear.cap', color: 'crimson' } } },
+    bm04_none: { model: 'bm04', slots: { hair: { id: 'hair.crop', color: 'black' }, glasses: { id: 'glasses.none' } } },
+    fp02_beanie: { model: 'fp02', slots: { hair: { id: 'hair.wave', color: 'copper' }, glasses: { id: 'glasses.none' }, headwear: { id: 'headwear.beanie', color: 'teal' } } },
+    fp02_none: { model: 'fp02', slots: { hair: { id: 'hair.wave', color: 'copper' }, glasses: { id: 'glasses.none' } } },
+  };
+  for (const [name, cfg] of Object.entries(cases)) {
+    const av = new Avatar(cfg, { pose: 'stand', detail: 'close', phase: 0.2 });
+    av.root.updateMatrixWorld(true);
+    const head = av.actor.head; head.updateWorldMatrix(true, true);
+    const inv = new THREE.Matrix4().copy(head.matrixWorld).invert();
+    const box = (pred) => {
+      const bb = new THREE.Box3(); const v = new THREE.Vector3(); const n = [];
+      av.actor.root.traverse((o) => {
+        if (!o.isMesh || !pred(o)) return;
+        n.push(o.name || (o.material && o.material.name));
+        const pos = o.geometry.attributes.position; const step = Math.max(1, Math.floor(pos.count / 1500));
+        for (let i = 0; i < pos.count; i += step) {
+          if (o.isSkinnedMesh) o.getVertexPosition(i, v); else v.fromBufferAttribute(pos, i);
+          v.applyMatrix4(o.matrixWorld); v.applyMatrix4(inv);
+          bb.expandByPoint(v);
+        }
+      });
+      return { n, min: bb.min.toArray().map((x) => +x.toFixed(3)), max: bb.max.toArray().map((x) => +x.toFixed(3)) };
+    };
+    const eyeL = head.worldToLocal(av.actor.bones.get('Bip01_LEye').getWorldPosition(new THREE.Vector3()));
+    out[name] = {
+      eyeL: eyeL.toArray().map((x) => +x.toFixed(3)),
+      head: box((o) => o.material && o.material.name === 'head'),
+      hair: box((o) => o.name === 'StrandHair'),
+      headwear: box((o) => o.name === 'Headwear' || (o.parent && o.parent.name === 'Headwear')),
+    };
+    av.dispose();
+  }
+  log('HEADMEASURE ' + JSON.stringify(out));
+  try { await window.pkrAPI.report('headmeasure', out); } catch (_) {}
+  await window.pkrAPI.quit();
+}
+
+const world = mode === 'lineup' || mode === 'headprobe' || mode === 'headmeasure' ? null : new PKRWorld(canvas, stubAudio);
+if (world) window.__world = world;
+const info = await window.pkrAPI.info();
+function geomStats(obj) {
+  let meshes = 0, tris = 0, instTris = 0, instCount = 0;
+  obj.traverse((o) => {
+    if (!o.isMesh) return;
+    meshes++;
+    const g = o.geometry; if (!g) return;
+    const n = g.index ? g.index.count : (g.attributes.position ? g.attributes.position.count : 0);
+    const t = Math.floor(n / 3);
+    if (o.isInstancedMesh) { instTris += t * o.count; instCount += o.count; }
+    else tris += t;
+  });
+  return { meshes, tris: tris + instTris, instanced: instCount };
+}
+const BOT_NAMES = BOTS.map((b) => b.name);
+function makeSeats(n, seed = 1, real = false) {
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    let avatarConfig;
+    if (i === 0) avatarConfig = randomAvatarConfig(seed * 31 + 1);
+    else if (real) avatarConfig = botPersonaLook(BOT_NAMES[(i * 7 + 3) % BOT_NAMES.length], []);
+    else avatarConfig = randomAvatarConfig(seed * 31 + i * 7);
+    out.push({ name: i === 0 ? 'You' : BOT_NAMES[(i * 7 + 3) % BOT_NAMES.length], avatarConfig, flag: ['gb', 'us', 'de', 'fr', 'se', 'ca', 'au', 'es', 'nl', 'br'][i % 10], isHero: i === 0 });
+  }
+  return out;
+}
+const hole = [[51, 46], [48, 44], [41, 42], [39, 36], [29, 25], [22, 20], [16, 13], [10, 7], [5, 4], [2, 1]];
+const board = [49, 40, 37, 34, 31];
+async function stage(room, n, o = {}) {
+  await world.showTable(room, n);
+  world.enableDealer(o.dealer !== false);
+  const seats = makeSeats(n, o.seed || 1, o.real);
+  if (o.seatOverride) Object.assign(seats, o.seatOverride);
+  await world.setSeats(seats);
+  world.setStacks(seats.map((_, i) => (o.stacks ? o.stacks[i % o.stacks.length] : 950 + ((i * 373 + 137) % 1900))));
+  world.setDealer(o.dealerSeat ?? 2);
+  if (o.noCards !== true) {
+    for (let i = 0; i < n; i++) await world.dealHole(i, hole[i % hole.length], i === 0 || i === 1);
+    await world.dealBoard(board.slice(0, o.boardCount ?? 4));
+  }
+  for (const [s, amt] of (o.bets || [[1, 100], [3, 100], [n - 2, 100]])) if (s < n) await world.bet(s, amt);
+  world.setPot(o.pot ?? 400);
+  world.setActive(o.active ?? 0);
+  world.setDynamicCamera(false);
+  world.setCameraPreset('hero');
+  await sleep(450);
+}
+const CAMS = {
+  hero: null,
+  wide: 'wide',
+  top: 'top',
+  low: { tx: 0.1, ty: 1.02, tz: -1.0, yaw: 0.42, pitch: 0.08, dist: 4.35, fov: 42 },
+  low2: { tx: -0.3, ty: 1.0, tz: -0.6, yaw: -0.78, pitch: 0.07, dist: 4.1, fov: 44 },
+  ceiling: { tx: 0, ty: 3.45, tz: -2.6, yaw: 0.0, pitch: -0.34, dist: 3.9, fov: 60 },
+  table: { tx: 0.0, ty: 0.84, tz: 0.5, yaw: 0.42, pitch: 0.36, dist: 1.95, fov: 38 },
+  back: { tx: -0.4, ty: 1.05, tz: 0.5, yaw: Math.PI - 0.62, pitch: 0.14, dist: 4.6, fov: 48 },
+  bgtables: { tx: 0.0, ty: 1.05, tz: -3.0, yaw: 0.0, pitch: 0.24, dist: 4.8, fov: 52 },
+  bgL: { tx: -3.4, ty: 1.0, tz: -3.7, yaw: 0.35, pitch: 0.3, dist: 3.4, fov: 46 },
+  bgR: { tx: 3.4, ty: 1.0, tz: -3.5, yaw: -0.35, pitch: 0.3, dist: 3.4, fov: 46 },
+};
+async function setCam(c) {
+  if (!c) { world.setCameraPreset('hero'); world.camK = 60; await sleep(750); return; }
+  if (typeof c === 'string') { world.setCameraPreset(c); world.camK = 60; await sleep(750); return; }
+  world.camGoal = { ...c }; world.camK = 60; await sleep(500);
+}
+
+const report = { mode, rooms: {}, perf: {}, shots };
+
+if (mode === 'shots') {
+  const room = onlyRoom || 'tournament';
+  const n = seatsArg || 10;
+  await stage(room, n, { seed: 5, real: true, boardCount: 5, pot: 10250, bets: [[1, 500], [3, 500], [n - 2, 500]] });
+  await sleep(600);
+  const rs = geomStats(world.room.group), ts = geomStats(world.table.static);
+  const d = world.getDebugInfo();
+  report.rooms[room] = { room: rs, tableStatic: ts, draws: d.drawCalls, tris: d.triangles, fps: d.fps };
+  log(`HALLSTATS ${room}-${n} roomMeshes=${rs.meshes} roomTris=${rs.tris} tableMesh=${ts.meshes} draws=${d.drawCalls} tris=${d.triangles}`);
+  const camNames = (params.get('cams') || 'hero,wide,low,back,bgtables,ceiling').split(',');
+  for (const name of camNames) {
+    if (!(name in CAMS)) continue;
+    await setCam(CAMS[name]);
+    await shot(`${room}${n}-${name}`);
+  }
+} else if (mode === 'perf') {
+  const list = [['tournament', 10], ['lounge', 6], ['casino', 10]];
+  for (const [room, n] of list) {
+    if (onlyRoom && onlyRoom !== room) continue;
+    await stage(room, n, { seed: 21, real: room === 'tournament', boardCount: 5, bets: [[1, 200], [3, 200], [5, 200]], pot: 900, active: 2 });
+    await sleep(1700);
+    const s = []; for (let k = 0; k < 10; k++) { await sleep(500); s.push(world.getDebugInfo().fps); }
+    const d = world.getDebugInfo();
+    const rec = { fps: s, avg: Math.round(s.reduce((a, b) => a + b, 0) / s.length), min: Math.min(...s), drawCalls: d.drawCalls, triangles: d.triangles, canvas: `${world.renderer.domElement.width}x${world.renderer.domElement.height}`, dpr: world.renderer.getPixelRatio(), post: d.post };
+    report.perf[`${room}-${n}+dealer`] = rec;
+    log(`HALLPERF ${room}-${n} fps=${s.join(',')} avg=${rec.avg} min=${rec.min} draws=${rec.drawCalls} tris=${rec.triangles}`);
+    const rm = geomStats(world.room.group);
+    log(`HALLPERF-ROOM ${room} meshes=${rm.meshes} tris=${rm.tris}`);
+  }
+} else if (mode === 'chips') {
+  // denomination ladder on a 10-seat tournament table: 25k / 75k / 250k / 500k / 1M on seats 1..5
+  const amounts = [25000, 75000, 250000, 500000, 1000000, 5000, 100000, 3000, 1500000, 175000];
+  await stage('tournament', 10, { seed: 5, real: true, stacks: amounts, pot: 507384, bets: [], boardCount: 5 });
+  world.setStacks(amounts);
+  await sleep(700);
+  const info = world.getDebugInfo();
+  const heights = (world.reserves || []).map((r) => (r && r.group ? +((r.group.userData.height || 0).toFixed(4)) : 0));
+  report.chips = { amounts, heights, draws: info.drawCalls };
+  log('CHIPS ' + JSON.stringify(report.chips));
+  await setCam(null); await shot('chips-10-hero');
+  await setCam({ tx: 0.2, ty: 0.82, tz: 0.15, yaw: 0.25, pitch: 1.02, dist: 3.6, fov: 42 }); await shot('chips-10-top');
+  await setCam({ tx: 0.4, ty: 0.82, tz: 0.35, yaw: 0.8, pitch: 0.38, dist: 2.5, fov: 40 }); await shot('chips-10-close');
+} else if (mode === 'mttlabels') {
+  // W1/W2 (G7): MTT chip formatter hook + readable 6-digit pot label on the felt
+  const fmt = (v) => Math.round(Number(v) || 0).toLocaleString('en-US');
+  const amounts = [507384, 1250000, 75000, 250000, 500000, 1000000, 3000, 32500, 175000, 9900];
+  await stage('tournament', 10, { seed: 5, real: true, stacks: amounts, pot: 507384, bets: [[1, 12500], [4, 25000], [7, 5000]], boardCount: 5 });
+  world.setChipFormatter(fmt);                 // session calls this in MTT/SNG (null in cash) — must refresh live labels
+  world.setPot(507384);
+  await sleep(700);
+  const plates = (world.table._platesData || []).map((d) => d.stackText);
+  const betLabels = (world.table.betLabels || []).map((b) => !!(b.sprite && b.sprite.visible));
+  report.mtt = { plates, dollarInPlates: plates.some((t) => String(t).includes('$')), potVisible: !!(world.table.potLabel && world.table.potLabel.sprite.visible), fmtSet: typeof world._chipFmt === 'function', drawCalls: world.getDebugInfo().drawCalls };
+  log('MTTLABELS ' + JSON.stringify(report.mtt));
+  await setCam(null); await shot('mtt-labels-hero');
+  await setCam({ tx: 0, ty: 0.8, tz: 0.22, yaw: 0, pitch: 1.18, dist: 2.2, fov: 40 }); await shot('mtt-labels-pot');
+  // cash fallback: null restores the default '$' formatter
+  world.setChipFormatter(null); world.setPot(925);
+  await sleep(250);
+  report.mtt.cashPlates = (world.table._platesData || []).map((d) => d.stackText);
+  log('MTTLABELS-cash ' + JSON.stringify(report.mtt.cashPlates));
+} else if (mode === 'lineup') {
+  // NOTE: no PKRWorld here (one WebGL renderer per canvas) — own studio canvas instead of #gl.
+  canvas.style.display = 'none';
+  const gl2 = document.createElement('canvas'); gl2.id = 'studio';
+  gl2.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;display:block';
+  document.body.appendChild(gl2);
+  // 10 fixed bot personas standing in a row on a plain studio backdrop (silhouette + clothing/headwear check)
+  const { loadAvatarAssets, avatarAssets } = await import('../seat/avatarAssets.js');
+  const { Avatar } = await import('../avatar.js');
+  await loadAvatarAssets();
+  const A = avatarAssets();
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color('#cfd6da');
+  const renderer = new THREE.WebGLRenderer({ canvas: gl2, antialias: true, preserveDrawingBuffer: true });
+  renderer.setPixelRatio(1); renderer.setSize(1280, 800, false);
+  renderer.outputColorSpace = THREE.SRGBColorSpace; renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.05;
+  renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  const cam = new THREE.PerspectiveCamera(30, 1280 / 800, 0.05, 40);
+  const setStudioCam = (yaw, pitch, dist, ty) => {
+    const cp = Math.cos(pitch), sp = Math.sin(pitch);
+    cam.position.set(dist * Math.sin(yaw) * cp, ty + dist * sp, dist * Math.cos(yaw) * cp);
+    cam.lookAt(0, ty, 0); cam.updateProjectionMatrix();
+  };
+  const hemi = new THREE.HemisphereLight('#ffffff', '#8a94a0', 1.35); scene.add(hemi);
+  const key = new THREE.DirectionalLight('#fff2e0', 2.2); key.position.set(2.5, 4.2, 4.5); key.castShadow = true;
+  key.shadow.mapSize.set(2048, 2048); key.shadow.camera.left = -4; key.shadow.camera.right = 4; key.shadow.camera.top = 3; key.shadow.camera.bottom = -1; scene.add(key);
+  const fill = new THREE.DirectionalLight('#dfe8ff', 0.9); fill.position.set(-3, 2.5, 2.5); scene.add(fill);
+  const rim = new THREE.DirectionalLight('#ffffff', 1.1); rim.position.set(0, 3, -4); scene.add(rim);
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(20, 12), new THREE.MeshStandardMaterial({ color: '#aab3b8', roughness: 0.95 }));
+  floor.rotation.x = -Math.PI / 2; floor.receiveShadow = true; scene.add(floor);
+
+  const looks = (params.get('looks') === 'roster') ? BOT_LOOKS : BOT_LOOKS;
+  report.looks = looks.map((l) => ({ id: l.id, name: l.name, model: l.cfg.model, hair: l.cfg.slots.hair, glasses: l.cfg.slots.glasses.id, headwear: l.cfg.slots.headwear ? l.cfg.slots.headwear.id : null, tint: l.cfg.slots.clothing ? l.cfg.slots.clothing.color : null }));
+  const avs = [];
+  const N = Math.min(10, looks.length);
+  const spacing = N > 8 ? 0.64 : 0.78;
+  for (let i = 0; i < N; i++) {
+    const cfg = looks[i].cfg;
+    const av = new Avatar(cfg, { pose: 'stand', detail: 'close', forward: 0, phase: 0.21 + i * 0.13, bubbleRoot: null });
+    av.root.position.set((i - (N - 1) / 2) * spacing, 0, 0);
+    av.root.rotation.y = 0.0;
+    scene.add(av.root); avs.push(av);
+  }
+  const settle = async (frames = 90) => { for (let k = 0; k < frames; k++) { for (const av of avs) av.update(1 / 60, 1 / 60); renderer.render(scene, cam); await sleep(1); } };
+  setStudioCam(0, 0.08, 7.4, 1.0); await settle(70);
+  renderer.render(scene, cam); await shot('lineup-front');
+  setStudioCam(0.55, 0.10, 7.4, 1.0); await settle(6); renderer.render(scene, cam); await shot('lineup-3q');
+  setStudioCam(Math.PI, 0.10, 7.4, 1.0); await settle(6); renderer.render(scene, cam); await shot('lineup-back');
+  // close-up of headwear seats
+  const closeups = looks.map((l, i) => ({ l, i })).filter(({ l }) => l.cfg.slots.headwear && l.cfg.slots.headwear.id !== 'headwear.none');
+  for (const { l, i } of closeups.slice(0, 4)) {
+    const px = (i - (N - 1) / 2) * spacing;
+    setStudioCam(0.32, 0.06, 1.9, 1.62);
+    cam.position.x += px; cam.lookAt(px, 1.62, 0);
+    await settle(4); renderer.render(scene, cam); await shot(`lineup-close-${l.id}`);
+  }
+} else if (mode === 'wardrobe') {
+  await world.showWardrobe(randomAvatarConfig(3));
+  await sleep(1200);
+  await shot('wardrobe-avatar');
+}
+
+try { await window.pkrAPI.report('hallprobe-' + mode, report); } catch (_) {}
+log('HALLPROBE done ' + mode + ' shots=' + shots.length);
+await sleep(150);
+try { window.pkrAPI.quit(); } catch (_) {}

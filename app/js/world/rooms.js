@@ -11,10 +11,12 @@ import {
 } from './env/kit.js';
 import {
   carpetCanvas, rugCanvas, windowCanvas, haloCanvas, envTex, mirrorCanvas,
+  floorEmblemCanvas, tournamentSignCanvas,
 } from './env/tex.js';
 import {
   addClubChair, addSofa, addPlant, addBottle, addGlass, addPicture, curtainGeo, addBookRow, addSconce,
   addPendant, addVase, addBooksStack, addCandlestick, addFruitBowl, squirclePoints, pipingLoop,
+  addBackgroundTable,
 } from './env/props.js';
 
 const ROOM_W = 11.2, ROOM_D = 10.4, ROOM_H = 3.45;
@@ -1459,11 +1461,214 @@ function buildWardrobe(opts) {
   return finish(root, b, lights, key, () => {});
 }
 
+// ======================================================= TOURNAMENT HALL =====
+// Bright tournament ballroom (G20/G21): royal-blue patterned carpet with a large POKER floor emblem, cream
+// panelled walls, teal drapes, higher coffered ceiling with chandeliers, cream rails + sand chairs on the
+// hero table, and two partially visible background tables with seated (static, merged) players.
+function buildTournamentHall(opts) {
+  const root = new THREE.Group(); root.name = 'room-tournament';
+  const M = new MatStore(); const b = new Builder();
+  const art = new THREE.Group(); root.add(art);
+  const W = 13.2, D = 12.0, H = 4.35;
+
+  const P = {
+    gold: M.metal('trn-gold', '#d6b063', { rough: 0.28, metal: 0.92 }),
+    goldDim: M.metal('trn-goldD', '#b28e46', { rough: 0.34, metal: 0.88 }),
+    goldCeil: M.metal('trn-goldC', '#c2a156', { rough: 0.62, metal: 0.36 }),
+    wood: M.wood('trn-wood', '#b0804a', { seed: 71, repeat: [1.5, 1.5], rough: 0.42, normal: 1.3 }),
+    woodD: M.wood('trn-woodD', '#7d5630', { seed: 73, repeat: [1.5, 1.5], rough: 0.48, normal: 1.3 }),
+    woodL: M.wood('trn-woodL', '#c99a62', { seed: 75, repeat: [1.5, 1.5], rough: 0.4, normal: 1.3 }),
+    dado: M.paint('trn-dado', '#e9dfc8', { rough: 0.62 }),
+    panel: M.paint('trn-panel', '#f2ead7', { rough: 0.58 }),
+    frame: M.wood('trn-frame', '#d9c8a4', { seed: 77, repeat: [2, 2], rough: 0.55, normal: 0.8 }),
+    rail: M.paint('trn-rail', '#f4ecd9', { rough: 0.5 }),
+    base: M.wood('trn-base', '#a17b4c', { seed: 79, repeat: [3, 1], rough: 0.55, normal: 0.8 }),
+    pil: M.paint('trn-pil', '#efe5cf', { rough: 0.55 }),
+    ceil: M.plaster('trn-ceil', '#f5efdf', { repeat: [2.6, 2.3], rough: 0.95, normal: 0.32 }),
+    ceilBeam: M.wood('trn-cbeam', '#c7a877', { seed: 81, repeat: [3, 1], rough: 0.66, normal: 0.9 }),
+    marble: M.marble('trn-marble', '#efe8da', { seed: 83, repeat: [1, 1], rough: 0.24, normal: 1.0, nScale: 0.3 }),
+    marbleD: M.marble('trn-marbleD', '#4a4f58', { seed: 85, repeat: [1, 1], rough: 0.26, normal: 1.0, nScale: 0.3, metal: 0.1 }),
+    teal: M.plain('trn-teal', '#1f7d7a', { rough: 0.92, seed: 11, repeat: [2, 2] }),
+    tealD: M.plain('trn-tealD', '#145a5c', { rough: 0.94, seed: 13, repeat: [2, 2] }),
+    glowWarm: M.paint('trn-glowW', '#fff0d2', { rough: 0.6, emissive: '#ffd08a', emissiveIntensity: 2.4 }),
+    glowBulb: M.paint('trn-bulb', '#fff6e2', { rough: 0.3, emissive: '#ffe0a6', emissiveIntensity: 3.3 }),
+    crystal: M.paint('trn-crystal', '#f2f8fa', { rough: 0.06, metal: 0.08, emissive: '#ffecc8', emissiveIntensity: 0.5, transparent: true, opacity: 0.75 }),
+    glass: M.glass('glass', '#d7ecf2', 0.26),
+    wine: M.plain('wine', '#6e1224', { rough: 0.1, transparent: true, opacity: 0.84, depthWrite: false }),
+    whisky: M.plain('whisky', '#b25f1c', { rough: 0.12, transparent: true, opacity: 0.86, depthWrite: false }),
+    book1: M.paint('book1', '#8a3b30', { rough: 0.85 }), book3: M.paint('book3', '#c9b26a', { rough: 0.85 }),
+    book4: M.paint('book4', '#e2d8c2', { rough: 0.85 }),
+    matBoard: M.paint('trn-mat', '#f4efe2', { rough: 0.9 }),
+    leafA: M.paint('leafA', '#2f7a52', { rough: 0.5, side: THREE.DoubleSide }),
+    leafB: M.paint('leafB', '#42986a', { rough: 0.5, side: THREE.DoubleSide }),
+    trunk: M.paint('trunk', '#5a4330', { rough: 0.85 }),
+    soil: M.paint('soil', '#3a2a1c', { rough: 0.95 }),
+    pot: M.paint('trn-pot', '#e8dcc2', { rough: 0.42, metal: 0.05 }),
+    halo: haloMat('#ffd9a0', 0.45),
+    candle: M.paint('trn-candle', '#f8e7bc', { rough: 0.5, emissive: '#ffe3a8', emissiveIntensity: 1.2 }),
+  };
+  const wallMat = M.damask('trn-wall', '#ecdfc6', { kind: 'tournament', repeat: [5.6, 2.2], rough: 0.88, normal: 0.9 });
+  const S = buildShell(root, b, M, {
+    W, D, H,
+    floorFn: () => carpetCanvas('tournament'), floorKey: 'carpet|tournament', floorRepeat: [6.6, 6.0], floorRough: 0.94, floorNormal: 1.3, floorNScale: 0.5,
+    wallMat, ceilMat: P.ceil,
+  });
+  const blobRoom = blobMat(0.5);
+  const blobFurn = blobMat(0.44);
+
+  // floor emblem inlay (large pale-blue POKER lockup + rings; the play table hides the centre)
+  {
+    const t = envTex('floorEmblem', floorEmblemCanvas, { repeat: [1, 1], aniso: 16 });
+    const mat = new THREE.MeshStandardMaterial({ map: t, roughness: 0.95, metalness: 0, transparent: true, opacity: 0.92, depthWrite: false });
+    mat.name = 'trn-floorEmblem';
+    b.add(new THREE.PlaneGeometry(8.6, 6.05), mat, { x: 0, y: 0.0125, z: -0.15, rx: -Math.PI / 2, cast: false, recv: false });
+    // soft contact shadow of the hero table on the carpet
+    blob(b, blobRoom, 6.4, 4.1, 0, 0.0, 0.018);
+  }
+
+  // ------------------------------------------------------------- joinery ----
+  for (const side of ['back', 'front', 'left', 'right']) {
+    addWainscot(b, S.walls[side], M, { h: 1.15, dado: P.dado, panel: P.panel, frame: P.frame, rail: P.rail, base: P.base, gold: P.gold, bayW: side === 'back' || side === 'front' ? 1.65 : 1.6, inlay: true });
+    addCrown(b, S.walls[side], P.rail, P.gold, H);
+    wAdd(b, S.walls[side], new THREE.BoxGeometry(S.walls[side].len - 0.2, 0.03, 0.03), P.glowWarm, 0, H - 0.40, 0.035, { cast: false, recv: false });
+  }
+  for (const side of ['left', 'right']) {
+    const T = S.walls[side];
+    for (const lx of [-4.4, -1.5, 1.5, 4.4]) addPilaster(b, T, { lx, y0: 1.2, H, mat: P.pil, gold: P.goldDim });
+    for (const cx of [-4.4, -1.5, 1.5, 4.4]) { addWallFrame(b, T, P.frame, cx, 1.62, H - 0.62, 2.15); addWallFrame(b, T, P.goldDim, cx, 1.72, H - 0.72, 1.95); }
+  }
+  for (const lx of [-6.1, -2.6, 0, 2.6, 6.1]) addPilaster(b, S.walls.back, { lx, y0: 1.2, H, mat: P.pil, gold: P.goldDim });
+  for (const lx of [-6.1, -2.9, 2.9, 6.1]) addPilaster(b, S.walls.front, { lx, y0: 1.2, H, mat: P.pil, gold: P.goldDim });
+
+  // ------------------------------------------------------------- ceiling ----
+  addCeilingDetail(b, S, { beamMat: P.ceilBeam, goldMat: P.goldCeil, cols: 5, rows: 2, bulbMat: P.glowBulb, housingMat: P.woodD, trimMat: P.goldCeil, spotPair: true, header: true, border: true });
+  addCeilingRose(b, 0, -2.2, H, P.goldCeil, 0.5);
+  addCeilingRose(b, -3.7, -3.1, H, P.goldCeil, 0.38);
+  addChandelier(b, M, 0, H - 0.06, -2.2, 1.16, { gold: P.gold, glow: P.glowBulb, crystal: P.crystal, glass: P.glass, candle: P.candle });
+  addChandelier(b, M, -3.7, H - 0.06, -3.1, 0.80, { gold: P.gold, glow: P.glowBulb, crystal: P.crystal, glass: P.glass, candle: P.candle });
+
+  // ------------------------------------------------- back-wall feature sign --
+  {
+    const T = S.walls.back, cx = 0, cy = 2.86, w = 3.0, h = 0.94;
+    // applied teal panel + gold frame behind the sign
+    wAdd(b, T, bevelBox(w + 0.36, h + 0.34, 0.06, 0.05, 0.02, 3, 2), P.tealD, cx, cy, 0.05, { cast: false });
+    wAdd(b, T, bevelBox(w + 0.44, 0.075, 0.10, 0.03, 0.014, 3, 2), P.gold, cx, cy + h / 2 + 0.19, 0.075, { cast: false });
+    wAdd(b, T, bevelBox(w + 0.44, 0.075, 0.10, 0.03, 0.014, 3, 2), P.gold, cx, cy - h / 2 - 0.19, 0.075, { cast: false });
+    wAdd(b, T, bevelBox(0.075, h + 0.34, 0.10, 0.03, 0.014, 3, 2), P.gold, cx - w / 2 - 0.19, cy, 0.075, { cast: false });
+    wAdd(b, T, bevelBox(0.075, h + 0.34, 0.10, 0.03, 0.014, 3, 2), P.gold, cx + w / 2 + 0.19, cy, 0.075, { cast: false });
+    const dtex = envTex('tournamentSign', tournamentSignCanvas, { repeat: [1, 1], aniso: 16 });
+    const smat = new THREE.MeshStandardMaterial({ map: dtex, roughness: 0.5, metalness: 0.05, emissive: '#ffffff', emissiveMap: dtex, emissiveIntensity: 0.42 });
+    smat.name = 'trn-sign';
+    b.add(new THREE.PlaneGeometry(w, h), smat, { x: cx, y: cy, z: -D / 2 + 0.085, ry: 0, cast: false, recv: false });
+  }
+  for (const sx of [-2.6, 2.6]) addSconce(b, M, { x: sx, y: 2.42, z: -D / 2 + 0.085, ry: 0, goldMat: P.gold, shadeMat: P.glowWarm, haloMat: P.halo, bulbMat: P.glowBulb, crystalMat: P.crystal });
+  for (const sx of [-1, 1]) addSconce(b, M, { x: sx * (W / 2 - 0.085), y: 2.42, z: 0.6, ry: sx * -Math.PI / 2, goldMat: P.gold, shadeMat: P.glowWarm, haloMat: P.halo, bulbMat: P.glowBulb, crystalMat: P.crystal });
+
+  // back-wall art panels + consoles between the pilasters
+  addPicture(art, M, { builder: b, kind: 'poker', w: 0.86, h: 1.08, x: -4.4, y: 2.28, z: -D / 2 + 0.075, ry: 0, frameMat: P.gold, matMat: P.matBoard, glow: 0.14 });
+  addPicture(art, M, { builder: b, kind: 'abstract', w: 0.86, h: 1.08, x: 4.4, y: 2.28, z: -D / 2 + 0.075, ry: 0, frameMat: P.gold, matMat: P.matBoard, glow: 0.12 });
+  for (const cx of [-4.4, 4.4]) {
+    const cz = -D / 2 + 0.36, cw = 1.9;
+    b.add(bevelBox(cw, 0.66, 0.5, 0.03, 0.02, 3, 2), P.wood, { x: cx, y: 0.52, z: cz });
+    b.add(bevelBox(cw + 0.08, 0.055, 0.56, 0.02, 0.014, 3, 2), P.marble, { x: cx, y: 0.885, z: cz });
+    b.add(new THREE.BoxGeometry(cw - 0.1, 0.09, 0.44), P.woodD, { x: cx, y: 0.15, z: cz });
+    for (const dx of [-0.6, 0, 0.6]) {
+      b.add(bevelBox(0.54, 0.48, 0.03, 0.02, 0.014, 2, 2), P.woodL, { x: cx + dx, y: 0.52, z: cz + 0.255 });
+      b.add(new THREE.SphereGeometry(0.022, 10, 8), P.gold, { x: cx + dx, y: 0.54, z: cz + 0.275 });
+    }
+    for (const [lx, lz] of [[-cw / 2 + 0.12, 0.16], [cw / 2 - 0.12, 0.16], [-cw / 2 + 0.12, -0.16], [cw / 2 - 0.12, -0.16]]) b.add(lathe([[0.022, 0], [0.038, 0.02], [0.026, 0.08], [0.036, 0.15]], 12), P.gold, { x: cx + lx, y: 0.02, z: cz + lz });
+    // decor: big silver trophy cup (left) / vase + books (right)
+    if (cx < 0) {
+      b.add(lathe([[0.0, 0], [0.14, 0], [0.15, 0.025], [0.08, 0.06], [0.06, 0.12], [0.075, 0.17], [0.16, 0.26], [0.185, 0.40], [0.17, 0.46], [0.16, 0.47]], 26), P.gold, { x: cx, y: 0.915, z: cz });
+      for (const sx of [-1, 1]) b.add(new THREE.TorusGeometry(0.075, 0.02, 8, 20, Math.PI * 1.3), P.gold, { x: cx + sx * 0.16, y: 1.31, z: cz, rz: sx > 0 ? -0.5 : Math.PI + 0.5, ry: 0 });
+      b.add(new THREE.BoxGeometry(0.16, 0.06, 0.12), P.woodD, { x: cx, y: 0.94, z: cz });
+    } else {
+      addVase(b, M, { x: cx - 0.5, y: 0.915, z: cz, mat: P.teal, s: 1.05, prof: [[0, 0], [0.07, 0], [0.09, 0.03], [0.11, 0.12], [0.075, 0.22], [0.045, 0.28], [0.06, 0.32], [0.05, 0.335]] });
+      addBooksStack(b, M, { x: cx + 0.42, y: 0.915, z: cz, n: 3, ry: 0.18, mats: [P.book1, P.book3, P.book4] });
+      addCandlestick(b, M, { x: cx + 0.12, y: 0.915, z: cz + 0.04, s: 0.9, mat: P.gold, candleMat: P.book4 });
+    }
+    blob(b, blobFurn, 2.3, 0.8, cx, cz + 0.05, 0.019);
+  }
+
+  // teal velvet drapes in the back corners
+  for (const cx of [-6.25, 6.25]) {
+    for (const side of [-1, 1]) {
+      const cg = curtainGeo(0.5, 2.6, 4, 0.055, 0.35, Math.round(cx * 7 + side));
+      b.add(cg, side < 0 ? P.teal : P.tealD, { x: cx + side * 0.27, y: 0.98, z: -D / 2 + 0.17, cast: true, recv: true });
+    }
+    b.add(bevelBox(1.3, 0.16, 0.16, 0.03, 0.02, 3, 2), P.woodD, { x: cx, y: 3.76, z: -D / 2 + 0.17 });
+    b.add(new THREE.BoxGeometry(1.22, 0.03, 0.03), P.gold, { x: cx, y: 3.68, z: -D / 2 + 0.24 });
+    b.add(new THREE.TorusGeometry(0.27, 0.02, 8, 20, Math.PI), P.gold, { x: cx, y: 1.76, z: -D / 2 + 0.235, rx: Math.PI / 2 });
+  }
+
+  // ---------------------------------------------- background tournament tables
+  // Two partially visible occupied tables (royal-blue hall, teal felt, cream rails, sand chairs, 5 figures each).
+  const bg = {
+    rail: M.leather('trn-bg-rail', '#d8c7a6', { seed: 5, repeat: [2, 2], rough: 0.62, normal: 1.8 }),
+    railTop: M.leather('trn-bg-railTop', '#efe2c6', { seed: 9, repeat: [2, 2], rough: 0.52, normal: 1.8 }),
+    wood: M.wood('trn-bg-wood', '#b0804a', { seed: 71, repeat: [1.5, 1.5], rough: 0.48, normal: 1.0 }),
+    woodD: M.wood('trn-bg-woodD', '#7d5630', { seed: 73, repeat: [1.5, 1.5], rough: 0.52, normal: 1.0 }),
+    felt: M.paint('trn-bg-felt', '#2b8a84', { rough: 0.95, metal: 0 }),
+    pip: M.metal('trn-bg-pip', '#e9e2cf', { rough: 0.36, metal: 0.65 }),
+    card: M.paint('trn-bg-card', '#f4f2ea', { rough: 0.6 }),
+    chairSeat: M.leather('trn-bg-cseat', '#e0cfad', { seed: 31, repeat: [2, 2], rough: 0.56, normal: 1.8 }),
+    chairD: M.leather('trn-bg-cdark', '#c4ad86', { seed: 35, repeat: [2, 2], rough: 0.54, normal: 1.8 }),
+    stitch: M.paint('stitch', '#f2e8d0', { rough: 0.75 }),
+    brass: P.gold, dark: M.paint('trn-bg-dark', '#272220', { rough: 0.6 }),
+    chipA: M.paint('trn-bg-chipA', '#c9302c', { rough: 0.5 }), chipB: M.paint('trn-bg-chipB', '#2f8d5b', { rough: 0.5 }),
+    chipC: M.paint('trn-bg-chipC', '#26282d', { rough: 0.5 }), chipD: M.paint('trn-bg-chipD', '#d8a536', { rough: 0.5 }),
+    skinA: M.paint('trn-bg-skinA', '#e6ba94', { rough: 0.78 }), skinB: M.paint('trn-bg-skinB', '#b07c56', { rough: 0.78 }),
+    hairA: M.paint('trn-bg-hairA', '#2a1d16', { rough: 0.85 }), hairB: M.paint('trn-bg-hairB', '#6b4a2c', { rough: 0.85 }), hairC: M.paint('trn-bg-hairC', '#9a9488', { rough: 0.85 }),
+    cloth1: M.paint('trn-bg-cloth1', '#2b8f8a', { rough: 0.86 }), cloth2: M.paint('trn-bg-cloth2', '#8a2f3c', { rough: 0.86 }),
+    cloth3: M.paint('trn-bg-cloth3', '#d6c39c', { rough: 0.86 }), cloth4: M.paint('trn-bg-cloth4', '#2c3f66', { rough: 0.86 }),
+    cloth5: M.paint('trn-bg-cloth5', '#6a7078', { rough: 0.86 }),
+    pants: M.paint('trn-bg-pants', '#333842', { rough: 0.88 }),
+    hatA: M.paint('trn-bg-hatA', '#a52a34', { rough: 0.86 }), hatB: M.paint('trn-bg-hatB', '#1f8d88', { rough: 0.86 }),
+  };
+  addBackgroundTable(b, bg, { x: -3.62, z: -3.72, ry: 0.42, s: 0.86, seed: 2 });
+  addBackgroundTable(b, bg, { x: 3.62, z: -3.60, ry: -0.40, s: 0.86, seed: 5 });
+  blob(b, blobRoom, 3.4, 2.4, -3.55, -3.72, 0.019);
+  blob(b, blobRoom, 3.4, 2.4, 3.55, -3.60, 0.019);
+
+  // ------------------------------------------------------------ plants -------
+  addPlant(b, M, { x: -5.95, z: -5.3, s: 1.18, style: 'palm', leafA: P.leafA, leafB: P.leafB, potMat: P.pot, rimMat: P.gold, soilMat: P.soil, trunk: P.trunk, leafScale: 1.05 });
+  addPlant(b, M, { x: 5.95, z: -5.3, s: 1.18, style: 'palm', leafA: P.leafA, leafB: P.leafB, potMat: P.pot, rimMat: P.gold, soilMat: P.soil, trunk: P.trunk, leafScale: 1.05 });
+  addPlant(b, M, { x: -5.9, z: 4.9, s: 1.05, style: 'ficus', leafA: P.leafA, leafB: P.leafB, potMat: P.pot, rimMat: P.gold, soilMat: P.soil, trunk: P.trunk });
+  addPlant(b, M, { x: 5.9, z: 4.9, s: 1.05, style: 'ficus', leafA: P.leafA, leafB: P.leafB, potMat: P.pot, rimMat: P.gold, soilMat: P.soil, trunk: P.trunk });
+  for (const [px, pz, r] of [[-5.85, -5.2, 1.5], [5.85, -5.2, 1.5], [-5.8, 4.82, 1.3], [5.8, 4.82, 1.3]]) blob(b, blobFurn, r, r, px, pz, 0.019);
+
+  // front + side wall art (reverse / wide views)
+  addPicture(art, M, { builder: b, kind: 'deco', w: 0.98, h: 1.12, x: -4.4, y: 2.3, z: D / 2 - 0.075, ry: Math.PI, frameMat: P.gold, matMat: P.matBoard, glow: 0.13 });
+  addPicture(art, M, { builder: b, kind: 'sunset', w: 1.06, h: 1.24, x: 0, y: 2.3, z: D / 2 - 0.075, ry: Math.PI, frameMat: P.gold, matMat: P.matBoard, glow: 0.14 });
+  addPicture(art, M, { builder: b, kind: 'flowers', w: 0.92, h: 1.14, x: 4.4, y: 2.3, z: D / 2 - 0.075, ry: Math.PI, frameMat: P.gold, matMat: P.matBoard, glow: 0.13 });
+  addPicture(art, M, { builder: b, kind: 'city', w: 1.0, h: 1.22, x: -W / 2 + 0.075, y: 2.3, z: 0.75, ry: Math.PI / 2, frameMat: P.gold, matMat: P.matBoard, glow: 0.13 });
+  addPicture(art, M, { builder: b, kind: 'poker', w: 0.94, h: 1.2, x: W / 2 - 0.075, y: 2.3, z: 0.75, ry: -Math.PI / 2, frameMat: P.gold, matMat: P.matBoard, glow: 0.16 });
+
+  // -------------------------------------------------------------- lighting ---
+  const hemi = new THREE.HemisphereLight('#fff8ec', '#cdb58f', 0.95); root.add(hemi);
+  const key = keySpot(root, '#fff4e4', 30, [-0.2, 3.95, 1.15], [0, 0.8, -0.1], opts);
+  const fill = fillSpot(root, '#fff2de', 12, [1.4, 5.4, 4.2], [0, 0.9, 0]);
+  const frontFill = pLight(root, '#fff3e2', 5.4, 15, 0, 3.5, 2.4, 1.5);
+  const chL1 = pLight(root, '#ffdca6', 5.2, 12, 0, 3.55, -2.05, 1.6);
+  const chL2 = pLight(root, '#ffdca6', 3.2, 10, -3.7, 3.62, -3.05, 1.6);
+  const backFill = pLight(root, '#fff0d8', 4.2, 12, 0, 3.0, -4.7, 1.5);
+  const sideL = pLight(root, '#ffe6c4', 2.4, 9, -5.5, 2.7, 0.6, 1.7);
+  const sideR = pLight(root, '#ffe6c4', 2.4, 9, 5.5, 2.7, 0.6, 1.7);
+  const lights = [key, fill, frontFill, chL1, chL2, backFill, sideL, sideR];
+  return finish(root, b, lights, key, () => {
+    const t = performance.now() * 0.001;
+    chL1.intensity = 5.2 + Math.sin(t * 1.3) * 0.1;
+    chL2.intensity = 3.2 + Math.sin(t * 1.7 + 1.1) * 0.08;
+    frontFill.intensity = 5.4 + Math.sin(t * 1.1) * 0.08;
+  });
+}
+
 // ----------------------------------------------------------------- export ----
 export function buildRoom(roomId, opts = {}) {
   let r;
   if (roomId === 'apartment') r = buildApartment(opts);
   else if (roomId === 'casino') r = buildCasino(opts);
+  else if (roomId === 'tournament') r = buildTournamentHall(opts);
   else if (roomId === 'wardrobe') r = buildWardrobe(opts);
   else r = buildLounge(opts);
   r.roomId = roomId;

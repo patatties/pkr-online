@@ -7,7 +7,8 @@ import { Table3D, TABLE, seatPos, seatFacing, seatAngle, feltSpotFor, formatChip
 import { Cards3D, CARD_T } from './cards3d.js';
 import { Chips3D, chipBreakdown, CHIP_H } from './chips3d.js';
 import { Avatar } from './avatar.js';
-import { validateAvatarConfig, defaultAvatarConfig, EMOTE_BY_ID } from './avatarData.js';
+import { validateAvatarConfig, defaultAvatarConfig, EMOTE_BY_ID, botPersonaLook, lookSignature } from './avatarData.js';
+import { BOTS as BOT_ROSTER } from '../engine/botData.js';
 import { ensureAvatarAssets, avatarAssets } from './seat/avatarAssets.js';
 import { reserveSpot, betSpot, holeCardSpot, feltLayout } from './anim/tablefit.js';
 
@@ -103,6 +104,7 @@ function disposeRoomGroup(group) {
 }
 
 const SOCIAL_EMOTES = { applaud: 1, thanks: 1, laugh: 1, shipit: 1, party: 1, GG: 1 };
+const BOT_NAME_SET = new Set((BOT_ROSTER || []).map((b) => b.name));
 
 export class PKRWorld {
   constructor(canvas, audio) {
@@ -111,6 +113,7 @@ export class PKRWorld {
     this.speed = 1;
     this.quality = 'high';
     this.fourColor = false;
+    this._chipFmt = null;             // optional session formatter for every world-drawn amount (setChipFormatter)
     this.mode = 'none';
     this.roomId = null;
     this.seatCount = 0;
@@ -827,9 +830,13 @@ export class PKRWorld {
     this.avatars[i] = null;
   }
 
-  showTable(roomId, seatCount) {
-    if (!this._avatarAssetsReady) return this.ensureAvatarAssets().then(() => this.showTable(roomId, seatCount));
-    roomId = ['apartment', 'lounge', 'casino'].includes(roomId) ? roomId : 'lounge';
+  showTable(roomId, seatCount, opts = {}) {
+    if (!this._avatarAssetsReady) return this.ensureAvatarAssets().then(() => this.showTable(roomId, seatCount, opts));
+    // Tournament / Sit & Go tables play in the bright tournament hall by default (G20); an explicit room still wins
+    // unless the caller passes { kind } — the lobby/tableSession can also pass roomId 'tournament' directly.
+    const kind = String((opts && opts.kind) || '').toLowerCase();
+    if (kind === 'mtt' || kind === 'sng' || roomId === 'mtt' || roomId === 'sng') roomId = 'tournament';
+    roomId = ['apartment', 'lounge', 'casino', 'tournament'].includes(roomId) ? roomId : 'lounge';
     const n = Number(seatCount) > 6 ? 10 : 6;
     this._viewKey = '';
     if (this.mode === 'table' || this.table) this._clearTable();
@@ -954,6 +961,7 @@ export class PKRWorld {
     if (!this.table) return Promise.resolve();
     if (!this._avatarAssetsReady) return this.ensureAvatarAssets().then(() => this.setSeats(seats));
     const n = this.seatCount;
+    const usedSigs = [];
     for (let i = 0; i < n; i++) {
       const info = seats && seats[i] ? seats[i] : null;
       const prev = this.seats[i];
@@ -966,7 +974,13 @@ export class PKRWorld {
         if (this.reserves && this.reserves[i]) { const rg = this.reserves[i].group; if (rg && rg.parent) rg.parent.remove(rg); this.reserves[i] = null; }
         continue;
       }
-      const cfg = validateAvatarConfig(info.avatarConfig || info.avatar || (prev && prev._cfg) || defaultAvatarConfig());
+      // Bot personas (G22): every engine bot gets a stable, recognisable look (balanced bm04/fp02, hair, glasses,
+      // headwear, outfit tint) and no two seats at the table repeat the same look. Humans keep their own avatar.
+      const isBot = !info.isHero && BOT_NAME_SET.has(String(info.name || ''));
+      const cfg = isBot
+        ? botPersonaLook(info.name, usedSigs)
+        : validateAvatarConfig(info.avatarConfig || info.avatar || (prev && prev._cfg) || defaultAvatarConfig());
+      usedSigs.push(lookSignature(cfg));
       info._cfg = cfg;
       const key = JSON.stringify(cfg);
       const prevKey = prev && prev._cfg ? JSON.stringify(prev._cfg) : null;
@@ -989,13 +1003,27 @@ export class PKRWorld {
     return Promise.resolve(true);
   }
 
+  /** Session hook (G7): format every world-drawn amount (pot label, bet labels, seat-plate stacks). null restores
+   *  the default cash formatter. Re-renders the visible labels immediately when called on a live table. */
+  setChipFormatter(fn) {
+    this._chipFmt = typeof fn === 'function' ? fn : null;
+    if (!this.table) return;
+    if (this.potAmount > 0.0001) this.table.setPotLabel('Pot ' + this._fmtChips(this.potAmount));
+    if (this.stacks && this.stacks.length) this.setStacks(this.stacks);
+    for (let i = 0; i < this.seatCount; i++) {
+      const b = this.bets && this.bets[i];
+      if (b && b.amount > 0.0001) this.table.setBetLabel(i, this._fmtChips(b.amount));
+    }
+  }
+  _fmtChips(v) { return this._chipFmt ? this._chipFmt(v) : formatChips(v); }
+
   setStacks(stacks) {
     this.stacks = Array.isArray(stacks) ? stacks.slice() : [];
     if (!this.table) return;
     const list = [];
     for (let i = 0; i < this.seatCount; i++) {
       const v = this.stacks[i];
-      list.push(v === null || v === undefined ? '' : formatChips(v));
+      list.push(v === null || v === undefined ? '' : this._fmtChips(v));
     }
     this.table.setStacksFormatted(list);
     if (this.reserves) this._syncReserves();
@@ -1460,7 +1488,7 @@ export class PKRWorld {
       }
       this.chips.group.add(g);
       this.potStack = g;
-      this.table.setPotLabel('Pot ' + formatChips(this.potAmount));
+      this.table.setPotLabel('Pot ' + this._fmtChips(this.potAmount));
     } else {
       this.table.setPotLabel(null);
     }
@@ -1524,7 +1552,7 @@ export class PKRWorld {
         avb.playAction(fresh ? 'betpush' : 'post', Object.assign({ pushT: tg.pushT, pushDir: tg.pushDir, mode }, fresh ? {} : { pickT: null }));
       } catch (e) { this._warnOnce('betpush', e); }
     }
-    if (add <= 0.0001) { if (this.bets[i]) this.table.setBetLabel(i, formatChips(amt)); return; }
+    if (add <= 0.0001) { if (this.bets[i]) this.table.setBetLabel(i, this._fmtChips(amt)); return; }
     // chips leave the visible reserve in the same motion: the taken chips rest ON TOP of the remaining reserve
     // during the hand's push lead-in (no overlap), then fly to the bet spot and land on the previous bet stack.
     const curRes = this.reserves[i] ? this.reserves[i].amount : 0;
@@ -1563,13 +1591,13 @@ export class PKRWorld {
       this.chips.group.add(merged);
       if (this.bets[i] && (this.bets[i].stack === gAdd || this.bets[i].stack === old)) {
         this.bets[i] = { stack: merged, amount: amt };
-        if (merged.parent) this.table.setBetLabel(i, formatChips(amt));
+        if (merged.parent) this.table.setBetLabel(i, this._fmtChips(amt));
       }
     } else {
       gAdd.position.set(bp.x, y1, bp.z);
       if (this.bets[i] && this.bets[i].stack === gAdd) {
         this.bets[i] = { stack: gAdd, amount: amt };
-        if (gAdd.parent) this.table.setBetLabel(i, formatChips(amt));
+        if (gAdd.parent) this.table.setBetLabel(i, this._fmtChips(amt));
       }
     }
   }
