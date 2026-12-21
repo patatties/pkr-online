@@ -14,6 +14,7 @@ import { fitGlasses } from './seat/Glasses.mjs';
 import { drawBubble, contactShadowTexture } from './textures.js';
 import { GestureEngine } from './anim/engine.js';
 import { StandController, STAND } from './anim/stand.js';
+import { computeRestLayout } from './anim/tablefit.js';
 
 // Placement of the seated GLB relative to the seat anchor (floor point under the chair).
 // Reference table of the package (INTEGRATIE.md): felt y=0.750, rail top y=0.769 at z=-0.22, feet on floor.
@@ -91,6 +92,8 @@ export class Avatar {
     this.opts = opts || {};
     this.isDealer = !!this.opts.dealer;
     this.seatIndex = Number.isFinite(+this.opts.seatIndex) ? +this.opts.seatIndex : -1;
+    this.seatCount = +this.opts.seatCount || 0;
+    this._layout = null;
     this.poseName = this.opts.pose || 'sit';
     this._detail = this.opts.detail || POSE_DEFAULT.detail;
     this._hairShadows = this.opts.hairShadows !== false;
@@ -130,6 +133,7 @@ export class Avatar {
     this.onCue = null;
     this.engine.onCue = (name, cue) => { if (typeof this.onCue === 'function') { try { this.onCue(name, cue); } catch (e) { this._warnOnce('cue', e); } } };
     if (this.standing) this._enableStanding();
+    else if (this.opts.layout && this.seatCount) this.layoutSeat();
     this.slots = {};             // slot -> active item id (or null)
     this._hair = null; this._hairState = null;
     this._glasses = null; this._glassesMesh = { lens: null, frame: null }; this._glassesKey = ''; this._glassesItem = null;
@@ -138,6 +142,25 @@ export class Avatar {
     this._tmpV = new THREE.Vector3(); this._tmpV2 = new THREE.Vector3(); this._fx = null; this._headEuler = new THREE.Euler(); this._headQuat = new THREE.Quaternion();
     this._applySlots(cfg.slots, true);
     this.setExpression('neutral');
+  }
+
+  /** Seated rest layout (collision-aware): call after root.position / rotation are set. Fits the sitter in the
+   *  chair (forward), chooses the rail rest targets and the lean needed for this seat/model, and hands it to the engine. */
+  layoutSeat() {
+    if (this.standing || !this.seatCount) return false;
+    const E = this.engine, sides = E.ik.sides;
+    if (!sides || !sides.L || !sides.R) return false;
+    const tmp = new THREE.Vector3();
+    const arm = (s) => ({ sh: this._ikMap.toRoot(s.S0, tmp).slice(), reach: s.L1 + s.L2 - 0.01 });
+    const arms = { L: arm(sides.L), R: arm(sides.R) };
+    const p = this.root.position, ry = this.root.rotation.y;
+    const seed = (this.seatIndex >= 0 ? this.seatIndex + 1 : 7) + (this.isDealer ? 0.5 : 0);
+    const rest = computeRestLayout({ px: p.x, pz: p.z, ry, n: this.seatCount, arms, dealer: this.isDealer, seed });
+    this._layout = rest;
+    this._fit.forward = rest.forward;
+    this.sway.position.set(0, this._fit.raise, rest.forward);
+    E.setRest(rest);
+    return true;
   }
 
   // -------------------------------------------------------------- slots -----

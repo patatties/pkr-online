@@ -122,6 +122,7 @@ function thanksPose(t, ctx, P) {
   // right hand: flat ON the chest (hand in front of the torso, palm toward it) → then a big open-hand give-back toward the sender
   const rW = ctx.restW('R');
   mix3(T0, rW, C_HEART, hand * (1 - give));
+  T0[2] += 0.17 * bow * (1 - give); T0[1] -= 0.07 * bow * (1 - give);     // the hand stays on the chest while bowing
   reach3(T1, 'R', yw + 0.16, 0.56, 1.11);
   mix3(T2, T0, T1, give);
   // fingers point up-left across the heart; rolled so the palm faces the chest. Give-back: palm open toward the receiver.
@@ -153,7 +154,7 @@ function laughPose(t, ctx, P) {
   setB(P, 'Bip01 Neck', 0.06 * gasp + 0.12 * back - 0.06 * fwd + 0.02 * shake, 0, 0, 0);
   setB(P, 'Bip01 Head', 0.10 * gasp + 0.26 * back - 0.16 * fwd + 0.03 * shake * 1.6, 0.06 * shake, 0.04 * back, 0);
   const rW = ctx.restW('R'), lW = ctx.restW('L');
-  mix3(T0, rW, C_BELLY, grab); ctx.ik(P, 'R', T0, [-0.6, -0.5, 0.0]);
+  mix3(T0, rW, C_BELLY, grab); T0[2] += (0.11 * fwd - 0.05 * back) * grab; T0[1] += (-0.04 * fwd + 0.02 * back) * grab; ctx.ik(P, 'R', T0, [-0.6, -0.3, 0.0]);
   fingers(P, 'R', 0.32 * grab + 0.10, 0.15 * grab, 0.25 * grab);
   { const slap = Math.max(BUMP(t, 0.98, 1.14), 0.6 * BUMP(t, 1.5, 1.66)); set3(T1, lW[0] + 0.03, lW[1] + 0.075 * slap, lW[2] - 0.05 * slap); mix3(T2, lW, T1, 1); ctx.ik(P, 'L', slap > 0.02 ? T1 : null, POLE_L); }
   fingers(P, 'L', 0.15, 0.3 * gasp, 0.15);
@@ -174,15 +175,15 @@ function checkPose(t, ctx, P) {
   const tap1 = PULSE(t, 0.36, 0.085), tap2 = PULSE(t, 0.50, 0.085);
   const tap = Math.max(tap1, tap2);
   const liftW = BUMP(t, 0.0, 0.32);
-  P.r[2] += 0.03 * liftW;
-  setB(P, 'Bip01 Spine2', -0.05 * liftW - 0.03 * tap, 0.05 * liftW, 0, 0);
-  setB(P, 'Bip01 Spine', -0.08 * liftW, 0, 0, 0);
+  P.r[2] += 0.022 * liftW;
+  setB(P, 'Bip01 Spine2', -0.035 * liftW - 0.02 * tap, 0.05 * liftW, 0, 0);
+  setB(P, 'Bip01 Spine', -0.05 * liftW, 0, 0, 0);
   setB(P, 'Bip01 Head', -0.10 * lift * 0.8 - 0.03 * tap, 0.05 * liftW, 0, 0);
-  // right forearm lifts off the rail, wrist finds support, two decided finger taps on the felt
+  // right hand lifts a little off the rail, wrist stays supported, two decided finger taps on the padded rail
   const rW = ctx.restW('R');
-  set3(T0, rW[0] * 0.72, rW[1] + 0.150 * lift - 0.060 * tap, rW[2] - 0.11 * lift + 0.02 * tap);
+  set3(T0, rW[0] * 0.94, rW[1] + 0.034 * lift - 0.020 * tap, rW[2] + 0.030 * lift + 0.012 * tap);
   mix3(T1, rW, T0, Math.max(lift, tap * 0.9));
-  ctx.ik(P, 'R', T1, [-0.55, -0.5, 0.1]);
+  ctx.ik(P, 'R', T1, [-0.55, -0.35, 0.05]);
   // index + middle extended and tapping, others curled
   fingers(P, 'R', 0.78, 0.06, 0.65);
   const ext = 1 - 0.85 * tap;
@@ -199,15 +200,15 @@ function chipPushPose(t, ctx, P, mode) {
   const toStack = SAT(t, 0.0, 0.20), pick = BUMP(t, 0.14, 0.40), hold = SAT(t, 0.30, 0.44);
   ctx.pushMode = mode;
   const cy = clamp(ctx.chipYaw || 0, -1.0, 1.0);
-  const lean = toStack * 0.75 + hold * 0.25;
+  const lean = toStack * 0.65 + hold * 0.35;                      // small weight transfer; engine reach-assist adds the rest
   const eyes = SAT(t, 0.0, 0.11) * (1 - SAT(t, 0.34, 0.44));      // eyes first: brow lift + yaw lead
   const chin = SAT(t, 0.07, 0.24) * (1 - SAT(t, 0.36, 0.44));     // then the chin / head pitch follows
   const turn = clamp(cy * 0.5 * toStack, -0.45, 0.45);
-  P.r[2] += 0.035 * toStack;                  // root shift <= 0.04: the hips stay on the chair, the torso leans over the rail
-  setB(P, 'Bip01 Spine', -0.44 * lean, turn * 0.20, 0, 0);
-  setB(P, 'Bip01 Spine1', -0.26 * lean, turn * 0.34, 0, 0);
-  setB(P, 'Bip01 Spine2', -0.11 * lean, turn * 0.40, 0, 0);
-  clavR(P, 0.85 * toStack + 0.25 * hold);
+  P.r[2] += 0.030 * toStack;                  // root shift <= 0.04: the hips stay on the chair, the torso leans over the rail
+  setB(P, 'Bip01 Spine', -0.42 * 0.11 * lean, turn * 0.20, 0, 0);
+  setB(P, 'Bip01 Spine1', -0.34 * 0.11 * lean, turn * 0.34, 0, 0);
+  setB(P, 'Bip01 Spine2', -0.22 * 0.11 * lean, turn * 0.40, 0, 0);
+  clavR(P, 0.72 * toStack + 0.22 * hold);
   setB(P, 'Bip01 Neck', -(0.05 + 0.06 * toStack) * chin, cy * 0.22 * SAT(t, 0.03, 0.20), 0, 0);
   setB(P, 'Bip01 Head', -(0.07 + 0.10 * toStack) * chin, cy * 0.42 * SAT(t, 0.0, 0.14), 0, 0);
   addLR(P, 'BrowInnerUp', 0.16 * eyes + 0.05 * hold);
@@ -234,17 +235,16 @@ function betPushPose(t, ctx, P) {   // second half of ONE continuous chip action
   const allin = mode === 'allin', call = mode === 'call';
   const push = SAT(t, 0.10, 0.44), rel = SAT(t, 0.44, 0.58), backStart = call ? 0.50 : 0.56, back = SAT(t, backStart, call ? 0.86 : 0.95);
   const by = clamp(ctx.betYaw || 0, -0.9, 0.9);
-  const forward = push * (1 - 0.8 * back);
-  const lean = call ? 0.06 : (allin ? 0.16 : 0.12);
-  // starts EXACTLY at the chipPush hold pose (lw = 1, clavicle 1.10, root 0.035) so the hand continues without a jump,
-  // then straightens a little while pushing and returns with the arc back
+  const hd = (1 - back) * (0.62 + 0.38 * push);                  // head look-down, continuous from the pick pose
+  // starts EXACTLY at the chipPush hold pose (lw = 1, clavicle 0.94, head 0.11/0.17, root 0.030) so the hand continues
+  // without a jump, then straightens a little while pushing and returns with the arc back
   const lw = (1 - (call ? 0.10 : 0.22) * push) * (1 - back);
-  setB(P, 'Bip01 Spine', -0.44 * lw, 0, 0, 0);
-  setB(P, 'Bip01 Spine1', -0.26 * lw, 0, 0, 0);
-  setB(P, 'Bip01 Spine2', -0.11 * lw, 0, 0, 0);
-  clavR(P, (1.10 - 0.25 * push) * (1 - back));
-  setB(P, 'Bip01 Neck', -0.05 * forward, 0, 0, 0); setB(P, 'Bip01 Head', -0.11 * forward, 0, 0, 0);
-  P.r[2] += 0.035 * (1 - back);
+  setB(P, 'Bip01 Spine', -0.42 * 0.11 * lw, 0, 0, 0);
+  setB(P, 'Bip01 Spine1', -0.34 * 0.11 * lw, 0, 0, 0);
+  setB(P, 'Bip01 Spine2', -0.22 * 0.11 * lw, 0, 0, 0);
+  clavR(P, (0.94 - 0.25 * push) * (1 - back));
+  setB(P, 'Bip01 Neck', -0.11 * hd, 0, 0, 0); setB(P, 'Bip01 Head', -0.17 * hd, 0, 0, 0);
+  P.r[2] += 0.030 * (1 - back);
   const rW = ctx.restW('R');
   if (ctx.pickT && ctx.pushT) {
     mix3(T0, ctx.pickT, ctx.pushT, push);
@@ -252,10 +252,10 @@ function betPushPose(t, ctx, P) {   // second half of ONE continuous chip action
     if (call) { T0[2] += 0.03 * Math.sin(Math.PI * push); T0[1] += 0.05 * Math.sin(Math.PI * back); }
     mix3(T1, T0, rW, back * back);
   } else {
-    reach3(T0, 'R', by, 0.56, 0.82);
+    if (ctx.pushT) set3(T0, ctx.pushT[0], ctx.pushT[1], ctx.pushT[2]); else reach3(T0, 'R', by, 0.56, 0.82);
     mix3(T1, rW, T0, push * (1 - 0.8 * back) + back * 0.15);
   }
-  ctx.ik(P, 'R', T1, [-0.6, -0.5, 0.05], [0.05, -0.35 + 0.3 * back, 0.94], 0.0);
+  ctx.ik(P, 'R', T1, [-0.6, -0.35, 0.05], [0.05, -0.35 + 0.3 * back, 0.94], 0.0);
   fingers(P, 'R', 0.30 + 0.25 * (1 - rel) - 0.2 * rel + 0.15 * back, 0.10 + 0.30 * rel, 0.30);
   if (allin) {
     const lW = ctx.restW('L');
@@ -266,17 +266,17 @@ function betPushPose(t, ctx, P) {   // second half of ONE continuous chip action
 
 function foldPose(t, ctx, P) {
   const gather = SAT(t, 0.0, 0.30), push = SAT(t, 0.32, 0.68), release = SAT(t, 0.66, 0.82), settle = SAT(t, 0.72, 1.0);
-  P.r[2] += 0.035 * gather * (1 - 0.8 * settle);
-  setB(P, 'Bip01 Spine', -0.34 * gather - 0.14 * push + 0.20 * settle, 0, 0, 0);
-  setB(P, 'Bip01 Spine1', -0.04 * gather - 0.09 * push + 0.09 * settle, 0, 0, 0);
-  setB(P, 'Bip01 Spine2', -0.03 * gather - 0.06 * push + 0.08 * settle, 0.06 * push * (1 - settle), 0, 0);
-  setB(P, 'Bip01 Head', -0.08 * gather - 0.03 * push + 0.09 * settle, 0.05 * push * (1 - settle), 0, 0);
+  P.r[2] += 0.028 * gather * (1 - 0.8 * settle);
+  setB(P, 'Bip01 Spine', -0.12 * gather - 0.06 * push + 0.09 * settle, 0, 0, 0);
+  setB(P, 'Bip01 Spine1', -0.10 * gather - 0.05 * push + 0.06 * settle, 0, 0, 0);
+  setB(P, 'Bip01 Spine2', -0.06 * gather - 0.03 * push + 0.04 * settle, 0.06 * push * (1 - settle), 0, 0);
+  setB(P, 'Bip01 Head', -0.10 * gather - 0.04 * push + 0.10 * settle, 0.05 * push * (1 - settle), 0, 0);
   const rW = ctx.restW('R');
-  set3(T0, -0.07, 0.86, 0.42);                     // fingers gather the cards
-  set3(T1, -0.02, 0.82, 0.60);                     // one generous push toward the dealer
+  set3(T0, rW[0] * 0.66, rW[1] - 0.006, rW[2] + 0.11);   // fingers gather the cards just inside the rail
+  set3(T1, rW[0] * 0.80, rW[1] - 0.010, rW[2] + 0.21);   // one generous push toward the dealer
   mix3(T2, rW, T0, gather * (1 - 0.8 * settle));
   mix3(T3, T2, T1, push * (1 - 0.85 * settle));
-  ctx.ik(P, 'R', T3, [-0.5, -0.55, 0.1]);
+  ctx.ik(P, 'R', T3, [-0.5, -0.35, 0.1]);
   fingers(P, 'R', 0.18 + 0.55 * gather + 0.35 * push * (1 - release) - 0.7 * release, 0.10 + 0.45 * release, 0.2 * gather + 0.3 * push);
   addLR(P, 'BrowDown', 0.2 * gather + 0.15 * push);
   addM(P, 'MouthFrownLeft', 0.25 * (gather + push) * (1 - 0.6 * settle)); addM(P, 'MouthFrownRight', 0.25 * (gather + push) * (1 - 0.6 * settle));
@@ -352,9 +352,36 @@ function tiltPose(t, ctx, P) { const e = BUMP(t, 0, ctx.dur || 1.2); setB(P, 'Bi
 function wavePose(t, ctx, P) { const e = BUMP(t, 0, ctx.dur || 1.0); const s = Math.sin(t * 10) * e; setB(P, 'Bip01 Head', 0.05 * e, 0, 0.12 * e, 0); const rW = ctx.restW('R'); set3(T0, rW[0] + 0.10 + 0.10 * s, rW[1] + 0.28, rW[2] - 0.22); mix3(T1, rW, T0, e); ctx.ik(P, 'R', T1, POLE_R); fingers(P, 'R', 0.08, 0.5 * e, 0.1); }
 function leanbackPose(t, ctx, P) { const e = BUMP(t, 0, ctx.dur || 1.0); setB(P, 'Bip01 Spine', 0.10 * e, 0, 0, 0); setB(P, 'Bip01 Spine1', 0.08 * e, 0, 0, 0); setB(P, 'Bip01 Head', 0.06 * e, 0.10 * e, 0, 0); addLR(P, 'MouthSmile', 0.25 * e); }
 function sleepPose(t, ctx, P) { const e = BUMP(t, 0, ctx.dur || 1.6); setB(P, 'Bip01 Head', -0.20 * e, 0, 0.22 * e, 0); setB(P, 'Bip01 Neck', -0.06 * e, 0, 0.10 * e, 0); setB(P, 'Bip01 Spine2', -0.04 * e, 0, 0.04 * e, 0); const lW = ctx.restW('L'); mix3(T0, lW, [0.10, 1.18, 0.20], e); ctx.ik(P, 'L', T0, POLE_L); fingers(P, 'L', 0.35 * e + 0.1, 0.1, 0.2 * e); }
-function dealPose(t, ctx, P) { const e = BUMP(t, 0, ctx.dur || 0.55); setB(P, 'Bip01 Spine1', -0.05 * e, 0, 0, 0); arm(P, 'R', [0.18 * e, 0.12 * e, 0.06 * e], [0.18 * e, 0.12 * e, 0, 0], [-0.2 * e, 0, 0, 0]); fingers(P, 'R', 0.15, 0.35 * e, 0.15 * e); }
-function pullPose(t, ctx, P) { const e = BUMP(t, 0, ctx.dur || 0.85); setB(P, 'Bip01 Spine1', -0.06 * e, 0, 0, 0); setB(P, 'Bip01 Head', -0.10 * e, 0, 0, 0); arm(P, 'R', [0.05 * e, 0.22 * e, 0.12 * e], [0.20 * e, 0.42 * e, 0.1 * e, 0], [-0.25 * e, 0.1 * e, 0, 0]); fingers(P, 'R', 0.45 * e + 0.1, 0.1, 0.35 * e); arm(P, 'L', [0.05 * e, 0.22 * e, 0.12 * e], [0.20 * e, 0.42 * e, 0.1 * e, 0], [-0.25 * e, 0.1 * e, 0, 0]); fingers(P, 'L', 0.45 * e + 0.1, 0.1, 0.35 * e); }
-function pushPose(t, ctx, P) { const e = BUMP(t, 0, ctx.dur || 1.0); setB(P, 'Bip01 Spine1', -0.07 * e, 0, 0, 0); setB(P, 'Bip01 Spine2', -0.05 * e, 0, 0, 0); arm(P, 'R', [0.24 * e, 0.12 * e, 0.10 * e], [0.26 * e, 0.10 * e, 0, 0], [-0.25 * e, 0, 0, 0]); fingers(P, 'R', 0.25 * e + 0.1, 0.25 * e, 0.15); setB(P, 'Bip01 Head', -0.06 * e, 0, 0, 0); }
+function dealPose(t, ctx, P) {   // dealer/player tosses a card: right hand lifts off the rail and snaps forward a little
+  const e = BUMP(t, 0, ctx.dur || 0.55);
+  setB(P, 'Bip01 Spine1', -0.04 * e, 0, 0, 0); setB(P, 'Bip01 Head', -0.05 * e, 0, 0, 0);
+  const rW = ctx.restW('R');
+  set3(T0, rW[0] - 0.03, rW[1] + 0.11 * e, rW[2] + 0.07 * e);
+  mix3(T1, rW, T0, 1);
+  ctx.ik(P, 'R', T1, [-0.6, -0.4, 0.05], [0.05, -0.45, 0.9], 0.2 * e);
+  fingers(P, 'R', 0.15 + 0.25 * e, 0.35 * e, 0.15 * e);
+}
+function pullPose(t, ctx, P) {   // pulls the pot/cards in: both hands slide forward along the rail, fingers open
+  const e = BUMP(t, 0, ctx.dur || 0.85);
+  setB(P, 'Bip01 Spine1', -0.05 * e, 0, 0, 0); setB(P, 'Bip01 Head', -0.10 * e, 0, 0, 0);
+  for (const side of ['L', 'R']) {
+    const rW = ctx.restW(side), sg = side === 'L' ? 1 : -1;
+    set3(T0, rW[0] * 0.86, rW[1] + 0.012, rW[2] + 0.15 * e);
+    mix3(T1, rW, T0, e);
+    ctx.ik(P, side, T1, [sg * 0.6, -0.35, 0.05], [-0.08 * sg, -0.25, 0.95], 0.0);
+    fingers(P, side, 0.42 * e + 0.10, 0.10, 0.30 * e);
+  }
+}
+function pushPose(t, ctx, P) {   // pushes a pile toward the player: right hand glides forward over the rail
+  const e = BUMP(t, 0, ctx.dur || 1.0);
+  setB(P, 'Bip01 Spine1', -0.05 * e, 0, 0, 0); setB(P, 'Bip01 Spine2', -0.035 * e, 0, 0, 0);
+  setB(P, 'Bip01 Head', -0.07 * e, 0, 0, 0);
+  const rW = ctx.restW('R');
+  set3(T0, rW[0] * 0.80, rW[1] + 0.02, rW[2] + 0.24 * e);
+  mix3(T1, rW, T0, e);
+  ctx.ik(P, 'R', T1, [-0.6, -0.32, 0.05], [0.06, -0.28, 0.95], 0.0);
+  fingers(P, 'R', 0.25 * e + 0.1, 0.25 * e, 0.15);
+}
 
 // ---------------------------------------------------- remaining emotes (16) ----
 function goodhandPose(t, ctx, P) {   // two-finger salute from the temple, flick open toward the receiver, small bow along
@@ -439,10 +466,10 @@ function shipitPose(t, ctx, P) {   // open low and wide, scoop the imaginary pot
   setB(P, 'Bip01 Head', -0.12 * open + 0.06 * lean, 0, 0, 0);
   const rW = ctx.restW('R'), lW = ctx.restW('L');
   const w = Math.max(open, scoop);
-  set3(T0, -0.36, 0.96, 0.42); set3(T1, -0.13, 1.09, 0.16);
-  mix3(T2, T0, T1, scoop); mix3(T3, rW, T2, w); ctx.ik(P, 'R', T3, [-0.65, -0.5, 0.05]); fingers(P, 'R', 0.10 + 0.45 * scoop, 0.5 * open + 0.1 * scoop, 0.15 + 0.25 * scoop);
-  set3(T0, 0.36, 0.96, 0.42); set3(T1, 0.13, 1.09, 0.16);
-  mix3(T2, T0, T1, scoop); mix3(T3, lW, T2, w); ctx.ik(P, 'L', T3, [0.65, -0.5, 0.05]); fingers(P, 'L', 0.10 + 0.45 * scoop, 0.5 * open + 0.1 * scoop, 0.15 + 0.25 * scoop);
+  set3(T0, -0.36, 0.96, 0.42); set3(T1, -0.15, 0.99, 0.25 - 0.09 * lean);
+  mix3(T2, T0, T1, scoop); mix3(T3, rW, T2, w); ctx.ik(P, 'R', T3, [-0.65, -0.3, 0.05]); fingers(P, 'R', 0.10 + 0.45 * scoop, 0.5 * open + 0.1 * scoop, 0.15 + 0.25 * scoop);
+  set3(T0, 0.36, 0.96, 0.42); set3(T1, 0.15, 0.99, 0.25 - 0.09 * lean);
+  mix3(T2, T0, T1, scoop); mix3(T3, lW, T2, w); ctx.ik(P, 'L', T3, [0.65, -0.3, 0.05]); fingers(P, 'L', 0.10 + 0.45 * scoop, 0.5 * open + 0.1 * scoop, 0.15 + 0.25 * scoop);
   addLR(P, 'MouthSmile', 0.45 * (open + scoop)); addM(P, 'JawOpen', 0.28 * scoop + 0.15 * open); addLR(P, 'EyeWide', 0.30 * open); addLR(P, 'CheekSquint', 0.3 * scoop); addLR(P, 'BrowOuterUp', 0.35 * scoop);
 }
 function tiltEmotePose(t, ctx, P) {   // grab the sides of the head with both hands, elbows wide, collapse back, tension drains

@@ -87,7 +87,7 @@ export class RigSpace {
       }
       const info = {
         name, bone, wp, wpInv, dir, index: BI[name],
-        base: bone.quaternion.clone(), written: bone.quaternion.clone(),
+        base: bone.quaternion.clone(), snapBase: bone.quaternion.clone(), written: bone.quaternion.clone(),
         qx: new THREE.Quaternion(), qy: new THREE.Quaternion(), qz: new THREE.Quaternion(), qw: new THREE.Quaternion(),
         qChar: new THREE.Quaternion(), qOff: new THREE.Quaternion(), qId: new THREE.Quaternion(),
       };
@@ -126,37 +126,42 @@ export class RigSpace {
 
   /** capture the current bone rotations as new base (used when switching base layer, e.g. seated<->standing) */
   snapshot() {
-    for (const info of this.list) { info.base.copy(info.bone.quaternion); info.written.copy(info.bone.quaternion); }
+    for (const info of this.list) { info.base.copy(info.bone.quaternion); info.snapBase.copy(info.bone.quaternion); info.written.copy(info.bone.quaternion); }
   }
+  /** add the permanent posture fix (tiny spine roll so the head sits over the pelvis) to the pose buffer itself,
+   *  so the IK torso compensation sees the same torso that is applied */
+  addFix(P) { for (let k = 0; k < this.fixIdx.length; k++) { const fi = this.fixIdx[k]; P.b[fi[0]] += fi[1]; } }
   /** write a pose to the rig: bones (base-tracked additive), morph adds, nothing allocated per call besides quats in info */
-  apply(P, dt) {
+  apply(P, dt, fixApplied = false, freeze = false) {
     const list = this.list;
-    for (let k = 0; k < this.fixIdx.length; k++) { const fi = this.fixIdx[k]; P.b[fi[0]] += fi[1]; }
+    if (!fixApplied) for (let k = 0; k < this.fixIdx.length; k++) { const fi = this.fixIdx[k]; P.b[fi[0]] += fi[1]; }
     for (let k = 0; k < list.length; k++) {
       const info = list[k], i = info.index * 4;
       const rx = P.b[i], ry = P.b[i + 1], rz = P.b[i + 2], tw = P.b[i + 3];
       const q = info.bone.quaternion;
       if (P.qf[info.index]) {
-        if (q.w !== info.written.w || q.x !== info.written.x || q.y !== info.written.y || q.z !== info.written.z) info.base.copy(q);
+        // character-space quaternion channel: ALWAYS applied on the snapshot base (the pose the IK calibrated on), not
+        // on whatever the Idle mixer wrote this frame — otherwise the moving clip base corrupts the solved arm pose.
         const qs = P.q, o = info.index * 4; const len = Math.hypot(qs[o], qs[o + 1], qs[o + 2], qs[o + 3]) || 1;
         info.qChar.set(qs[o] / len, qs[o + 1] / len, qs[o + 2] / len, qs[o + 3] / len);
         // compose any euler channels of this bone (e.g. the standing avatar's hanging-arm layer) instead of dropping them
         if (rx !== 0 || ry !== 0 || rz !== 0) { info.qx.setFromAxisAngle(AX, rx); info.qy.setFromAxisAngle(AY, ry); info.qz.setFromAxisAngle(AZ, rz); info.qw.copy(info.qz).multiply(info.qx).multiply(info.qy); info.qChar.premultiply(info.qw); }
         info.qOff.copy(info.wpInv).multiply(info.qChar).multiply(info.wp);
-        q.copy(info.qOff).multiply(info.base);
-        info.written.copy(q);
+        q.copy(info.qOff).multiply(info.snapBase);
+        info.base.copy(info.snapBase); info.written.copy(q);
         continue;
       }
       // did the mixer write this bone since our last write? if yes, it is the new base.
-      if (q.w !== info.written.w || q.x !== info.written.x || q.y !== info.written.y || q.z !== info.written.z) info.base.copy(q);
+      if (!freeze && (q.w !== info.written.w || q.x !== info.written.x || q.y !== info.written.y || q.z !== info.written.z)) info.base.copy(q);
+      const bb = freeze ? info.snapBase : info.base;
       if (rx === 0 && ry === 0 && rz === 0 && tw === 0) {
-        if (q.w !== info.base.w || q.x !== info.base.x || q.y !== info.base.y || q.z !== info.base.z) q.copy(info.base);
+        if (q.w !== bb.w || q.x !== bb.x || q.y !== bb.y || q.z !== bb.z) q.copy(bb);
       } else {
         info.qx.setFromAxisAngle(AX, rx); info.qy.setFromAxisAngle(AY, ry); info.qz.setFromAxisAngle(AZ, rz);
         info.qChar.copy(info.qz).multiply(info.qx).multiply(info.qy);
         if (tw !== 0 && info.dir) { info.qw.setFromAxisAngle(info.dir, tw); info.qChar.premultiply(info.qw); }
         info.qOff.copy(info.wpInv).multiply(info.qChar).multiply(info.wp);
-        q.copy(info.qOff).multiply(info.base);
+        q.copy(info.qOff).multiply(bb);
       }
       info.written.copy(q);
     }
