@@ -14,6 +14,8 @@ import { mulberry32, VARIANT_INFO, makeBlindSchedule, skillLabel } from './ui/lo
 import { dealerVoice, playerVoice, stopVoices, heroVoice, botVoiceFor, EMOTE_VOICE, ensureVoicesLoaded } from './ui/voice.js';
 import { trackStreetBet, drawUnique } from './ui/sessionGuards.js';
 
+const escHtml = (x) => String(x == null ? '' : x).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
 const HERO = 0;
 const HERO_TIME_MS = 30000;
 const LAN_TURN_MS = 45000;
@@ -281,6 +283,7 @@ export class TableSession {
     hud.onShowChoice = (show) => this.answerShowChoice(show);
     hud.onPreAction = (pre) => this.setPreAction(pre);
     hud.onSitOut = (want) => this.setSitOut(want);
+    hud.onSkipBreak = () => this.skipBreak();
     hud.onChat = (text) => this.heroChat(text);
     hud.onEmote = (id, target) => this.heroEmote(id, target);
     hud.onLeave = () => this.requestLeave();
@@ -411,6 +414,14 @@ export class TableSession {
 
   // ── helpers ──────────────────────────────────────────────────────────────
   bb() { return (this.blinds && this.blinds.bb) || 1; }
+  /** F3: round a chip amount to the table's chip unit (whole chips in tournaments, cents in cash games). */
+  roundChipAmount(v) {
+    const x = Number(v);
+    if (!Number.isFinite(x)) return x;
+    const step = (this.table && Number(this.table.chipStep)) || 0.01;
+    if (step >= 1) return Math.round(x);
+    return Math.round(Math.round(x / step) * step * 100) / 100;
+  }
   // ── fidelity: voices ─────────────────────────────────────────────────────
   voiceOf(seat) {
     const v = this.seatVoice.get(seat);
@@ -438,7 +449,35 @@ export class TableSession {
     } catch (e) { /* ignore */ }
     return null;
   }
+  /** Screen position (CSS px) of the pot label on the felt, used by the HUD to keep seat panels off it. */
+  potScreenPos() {
+    try {
+      const w = store.world;
+      if (!store.worldAvailable || !w || !w.camera || !w.table) return null;
+      const pl = w.table.potLabel;
+      const sp = pl && (pl.sprite || pl);
+      if (!sp || typeof sp.getWorldPosition !== 'function' || !sp.position) return null;
+      const V = sp.position.constructor;
+      const v = new V();
+      sp.getWorldPosition(v);
+      v.project(w.camera);
+      if (!Number.isFinite(v.x) || !Number.isFinite(v.y) || !(v.z < 1)) return null;
+      const c = w.canvas;
+      const rect = (c && c.getBoundingClientRect) ? c.getBoundingClientRect() : null;
+      const wd = (rect && rect.width) || (typeof window !== 'undefined' ? window.innerWidth : 1280) || 1280;
+      const ht = (rect && rect.height) || (typeof window !== 'undefined' ? window.innerHeight : 800) || 800;
+      return { x: (rect ? rect.left : 0) + (v.x * 0.5 + 0.5) * wd, y: (rect ? rect.top : 0) + (-v.y * 0.5 + 0.5) * ht };
+    } catch (e) { return null; }
+  }
   seatAct(seat, text, opts) { if (this.hud && typeof this.hud.seatAction === 'function') this.hud.seatAction(seat, text, opts); }
+  /** F3: only real AI bots may show a won hand automatically — never the hero, never a human LAN guest. */
+  isBotSeat(seat) {
+    const i = Number(seat);
+    if (!(i > 0)) return false;
+    if (this.clientBySeat && this.clientBySeat.has(i)) return false;
+    const b = this.bots && this.bots.get(i);
+    return !!(b && b.bot);
+  }
 
   // ── G15: preselected actions (Check/Fold · Call any · Call X) ──
   heroCallAmount() {
@@ -447,13 +486,17 @@ export class TableSession {
     if (!hero) return 0;
     const cur = Number(st.currentBet) || 0;
     const bet = Number(hero.bet) || 0;
-    return Math.max(0, Math.round((cur - bet) * 100) / 100);
+    const due = Math.max(0, Math.round((cur - bet) * 100) / 100);
+    const stack = Math.max(0, Number(hero.stack) || 0);
+    return Math.min(due, Math.round(stack * 100) / 100);   // a short stack can only call what it has (all-in)
   }
   preInfo() {
     const st = this.state || {};
     const hero = st.seats ? st.seats[HERO] : null;
     const live = !!(st && st.street && st.street !== 'idle' && !st.handOver && hero && !hero.folded && hero.out !== true && hero.status !== 'out' && hero.inHand !== false);
-    return { canPre: !!live && !this.closed, callAmount: live ? this.heroCallAmount() : 0 };
+    // F3: a hero with no chips behind (all-in) or a finished hand cannot preselect anything
+    const hasChips = !!hero && !hero.allIn && hero.status !== 'allin' && (Number(hero.stack) || 0) > 0;
+    return { canPre: !!live && hasChips && !this.closed, callAmount: (live && hasChips) ? this.heroCallAmount() : 0 };
   }
   setPreAction(pre) {
     if (!pre || !pre.kind || !['checkfold', 'callany', 'call', 'fold'].includes(pre.kind)) { this.preAction = null; return; }
@@ -464,7 +507,7 @@ export class TableSession {
     const pre = this.preAction;
     this.preAction = null;
     if (!pre || !legal) return null;
-    const call = Number(legal.callAmount) || 0;
+    const call = this.heroCallAmount();       // the real (possibly all-in) call amount for this turn
     let d = null;
     if (pre.kind === 'checkfold') d = legal.canCheck ? { action: 'check' } : (legal.canFold ? { action: 'fold' } : null);
     else if (pre.kind === 'callany') d = legal.canCheck ? { action: 'check' } : (legal.canCall ? { action: 'call' } : (legal.canFold ? { action: 'fold' } : null));
@@ -593,7 +636,10 @@ export class TableSession {
     this.mttBreakTimer = setTimeout(() => { if (!this.closed) this.endBreak(); }, secs * 1000 + 20);
     this.hud.chatLine('sys', '', `Break — ${fmtCountdown(secs)} (after level ${p.afterLevel}).`);
     this.hud.handHistoryLine(`<b>Break</b> after level ${p.afterLevel} (${fmtCountdown(secs)})`);
-    this.hud.showBetween({ sitOut: false, text: `Break · ${fmtCountdown(secs)} — the next hand starts when the break ends.` });
+    // F3: the break panel takes over from the result panel (never hidden behind it) and offers Skip break
+    if (typeof this.hud.hideResult === 'function') this.hud.hideResult();
+    if (typeof this.hud.showBreak === 'function') this.hud.showBreak({ secs, afterLevel: p.afterLevel });
+    else this.hud.showBetween({ sitOut: false, text: `Break · ${fmtCountdown(secs)} — the next hand starts when the break ends.` });
     this._mttSig = '';
     this.refreshMttInfo(true);
   }
@@ -764,7 +810,14 @@ export class TableSession {
 
   startNextHand() {
     if (this.closed || this.finished) return;
-    if (this.sitOut) { this.hud.showBetween({ sitOut: true }); return; }
+    if (this.sitOut) {
+      // F3: the result presentation is over → between-hand controls take over (visible "I'm back")
+      if (this.hud && typeof this.hud.hideResult === 'function') this.hud.hideResult();
+      if (this.hud && typeof this.hud.seatEquity === 'function') this.hud.seatEquity({});
+      if (this.hud && typeof this.hud.setSitOut === 'function') this.hud.setSitOut(true);
+      this.hud.showBetween({ sitOut: true });
+      return;
+    }
     if (store.session !== this) return;
     // G18: a break that came due runs between hands — the running hand has just finished; no new deal
     if (this.kind === 'mtt' && this.mtt) {
@@ -852,6 +905,9 @@ export class TableSession {
     if (this.hud) {
       if (typeof this.hud.hideResult === 'function') this.hud.hideResult();
       if (typeof this.hud.clearSeatPanels === 'function') this.hud.clearSeatPanels();
+      // F3: the between-hand controls ("Sit out") must be gone the moment the next deal starts
+      if (typeof this.hud.clearAction === 'function') this.hud.clearAction();
+      if (typeof this.hud.setSitOut === 'function') this.hud.setSitOut(this.sitOut);
     }
     // G13 (world part, coord-to-world W3): clear a board highlight from the previous result if the world supports it
     try { if (store.worldAvailable && store.world && typeof store.world.highlightBoard === 'function') store.world.highlightBoard(null); } catch (e) { /* ignore */ }
@@ -911,6 +967,11 @@ export class TableSession {
     await this.w('setStacks', st.seats.map((s) => (s ? s.stack : null)));
     this.hud.setPlayers(this.playerRows(-1));
     this.updateHeroPanel();
+    // F3: blinds + antes are part of the Actions history
+    if (posts.length) {
+      const parts = posts.filter((x) => x && x.seat != null).map((x) => `${escHtml(this.playerAt(x.seat).name)} ${x.kind === 'ante' ? 'posts ante' : (x.kind === 'sb' ? 'posts small blind' : (x.kind === 'bb' ? 'posts big blind' : 'posts ' + String(x.kind)))} ${this.chipStr(Number(x.amount) || 0)}`);
+      if (parts.length) this.hud.handHistoryLine(`<b>Blinds</b> ${parts.join(', ')}`);
+    }
   }
 
   async onHole(p, snap) {
@@ -1045,9 +1106,11 @@ export class TableSession {
       const min = Number(legal.minRaiseTo), max = Number(legal.maxRaiseTo);
       if (!Number.isFinite(amt)) amt = min;
       if (!Number.isFinite(min) || !Number.isFinite(max)) { out.action = legal.canCall ? 'call' : (legal.canCheck ? 'check' : 'fold'); return out; }
+      // F3: bots compute pot fractions — round to the chip unit first so no cents leak into a whole-chip game
+      amt = this.roundChipAmount(clamp(amt, min, Math.max(min, max)));
       amt = clamp(amt, min, Math.max(min, max));
       if (legal.raiseUnit) amt = min + Math.round((amt - min) / legal.raiseUnit) * legal.raiseUnit;
-      out.amount = Math.round(clamp(amt, min, max) * 100) / 100;
+      out.amount = this.roundChipAmount(clamp(amt, min, max));
     }
     return out;
   }
@@ -1194,13 +1257,43 @@ export class TableSession {
     } else text = String(p.action || '');
     this.hud.chatLine('act', name, text);
     this.handHistory.push(`${name} ${text}`);
+    // F3: the Actions tab gets the complete betting history (blinds, every action, board, showdown, result)
+    this.hud.handHistoryLine(`<b>${escHtml(this.playerAt(p.seat).name)}</b> ${escHtml(text)}`);
+  }
+
+  /**
+   * G1: when a street closes, the engine has already refunded an unmatched excess (a short all-in call against a
+   * bigger raise): the pot only grew by the matched part, while the highest bet in front of a seat still shows
+   * the full raise. Pull THAT seat's world bet back to the matched amount BEFORE collecting, so collectBets only
+   * sweeps the real pot (230 instead of 1,130). No refund → nothing to do (pot growth == sum of street bets).
+   */
+  async refundExcessBeforeCollect(st) {
+    let betSum = 0;
+    for (const v of this.streetBets.values()) betSum += Number(v) || 0;
+    betSum = Math.round(betSum * 100) / 100;
+    const potNow = Math.round((Number(st && st.pot) || 0) * 100) / 100;
+    const increase = Math.round((potNow - (Number(this.potCollected) || 0)) * 100) / 100;
+    const excess = Math.round((betSum - increase) * 100) / 100;
+    if (excess <= 0.004) return 0;
+    let topSeat = null, topAmt = -1, tied = false;
+    for (const [seat, v] of this.streetBets) {
+      const a = Number(v) || 0;
+      if (a > topAmt + 1e-9) { topAmt = a; topSeat = seat; tied = false; }
+      else if (Math.abs(a - topAmt) <= 1e-9) tied = true;
+    }
+    if (topSeat == null || tied) return 0;
+    const matched = Math.round((topAmt - excess) * 100) / 100;
+    this.streetBets.set(topSeat, matched);
+    try { await this.w('bet', topSeat, matched); } catch (e) { /* ignore */ }
+    return excess;
   }
 
   async onStreet(p, snap) {
-    await this.w('collectBets');
-    this.streetBets.clear();
     const st = snap || this.table.getState();
     this.state = st;
+    await this.refundExcessBeforeCollect(st);
+    await this.w('collectBets');
+    this.streetBets.clear();
     this.board = ((p.board || st.board || [])).slice();
     await this.w('dealBoard', this.board);
     // dealer announces each new board card, then the street
@@ -1216,7 +1309,7 @@ export class TableSession {
     const boardTxt = this.board.map((c) => cardText(c)).join(' ');
     // G16: "Dealing Flop / Turn / River" with mini cards for only the NEW cards (3, then 1, then 1)
     this.hud.chatLine('sys', '', `Dealing ${nmNice}`, newCards);
-    this.hud.handHistoryLine(`<b>${nm}</b> ${boardTxt}`);
+    this.hud.handHistoryLine(`<b>${escHtml(nm)}</b> ${boardTxt}`);
     this.preAction = null;             // G15: a new street cancels a preselection
     if ((this.publicReveals || []).length >= 2) this.computePublicEquity();   // G12: exact from the flop on
     this.hud.setPlayers(this.playerRows(-1));
@@ -1277,11 +1370,13 @@ export class TableSession {
     this.potCollected = Math.round((this.potCollected + Math.round(betSum * 100) / 100) * 100) / 100;
     this.streetBets.clear();
     // G13: keep the pot breakdown + the winning five cards of every revealed hand
+    // F3: exact per-winner payouts from the engine (odd chips: no recomputation, no rounding up twice)
     this.showdownPots = (p.pots || []).map((x) => ({
       amount: Number(x.amount) || 0,
       winners: (x.winners || []).slice(),
-      hi: x.hi ? { winners: (x.hi.winners || []).slice(), name: x.hi.name || '', cards: (x.hi.cards || []).slice() } : null,
-      lo: x.lo ? { winners: (x.lo.winners || []).slice(), name: x.lo.name || '', cards: (x.lo.cards || []).slice() } : null,
+      hi: x.hi ? { winners: (x.hi.winners || []).slice(), amounts: Array.isArray(x.hi.amounts) ? x.hi.amounts.slice() : null, name: x.hi.name || '', cards: (x.hi.cards || []).slice() } : null,
+      lo: x.lo ? { winners: (x.lo.winners || []).slice(), amounts: Array.isArray(x.lo.amounts) ? x.lo.amounts.slice() : null, name: x.lo.name || '', cards: (x.lo.cards || []).slice() } : null,
+      payouts: Array.isArray(x.payouts) ? x.payouts.map((q) => ({ seat: Number(q.seat), amount: Number(q.amount) || 0 })) : null,
     }));
     this.reveals = reveals.map((r) => ({
       seat: r.seat,
@@ -1301,7 +1396,7 @@ export class TableSession {
     }
     for (const r of this.reveals) {
       const nm = r.seat === HERO ? 'You' : this.playerAt(r.seat).name;
-      this.hud.handHistoryLine(`<b>Showdown</b> ${nm}: ${r.cards.map(cardText).join(' ')}${r.handName ? ' — ' + r.handName : ''}`);
+      this.hud.handHistoryLine(`<b>Showdown</b> ${escHtml(nm)}: ${r.cards.map(cardText).join(' ')}${r.handName ? ' — ' + escHtml(r.handName) : ''}`);
     }
     this.hud.showBanner({ text: 'Showdown', sub: '', kind: 'info', hands: this.revealHandsForBanner(null), duration: 2400 });
     this.updateHeroStrength();
@@ -1419,14 +1514,13 @@ export class TableSession {
     if (foldOut && !heroWon) {
       const seat = winSeats[0];
       const cards = (this.botHoles.get(seat) || []).slice();
-      const show = cards.length > 0 && this.rngSocial() < this.botShowChance;
-      botShown = { seat, show, cards };
-      if (show) {
-        model.winCards = cards.slice();
-        model.lines.push({ text: `${this.playerAt(seat).name} shows`, cls: 'show' });
-      } else {
-        model.lines.push({ text: `${this.playerAt(seat).name} doesn't show`, cls: 'show' });
-      }
+      // F3 BLOCKER (LAN card privacy): the automatic 30% show is for REAL AI BOTS only. A human LAN guest
+      // who wins without showdown is mucked by default: no cards in the result, no reveal to anyone.
+      const show = this.isBotSeat(seat) && cards.length > 0 && this.rngSocial() < this.botShowChance;
+      botShown = { seat, show, cards: show ? cards : [] };
+      model.lines.push({ text: `${this.playerAt(seat).name} ${show ? 'shows' : "doesn't show"}`, cls: 'show' });
+      if (show) model.winCards = cards.slice();
+      if (!this.isBotSeat(seat)) botShown.cards = [];
     } else if (heroWonFoldOut) {
       model.showChoice = true;
       model.lines.push({ key: 'show', text: '', cls: 'show' });
@@ -1439,7 +1533,7 @@ export class TableSession {
     this.lastResult = model;
     if (typeof this.hud.showResult === 'function') this.hud.showResult(model);
     else this.hud.showBanner({ text, sub: model.summary ? String(model.summary).slice(0, 140) : '', kind, hands, duration: 4200 });
-    this.hud.handHistoryLine(`<b>${text}</b>` + (model.lines || []).filter((l) => l.text).map((l) => ` · ${l.text}`).join(''));
+    this.hud.handHistoryLine(`<b>${escHtml(text)}</b>` + (model.lines || []).filter((l) => l.text).map((l) => ` · ${escHtml(l.text)}`).join(''));
     for (const w of winners) this.seatAct(w.seat, `Wins ${this.chipStr(w.amount)}`, { kind: 'win', sticky: true });
     if (this.hud && typeof this.hud.seatEquity === 'function') this.hud.seatEquity({});
     // G13 (world part, coord-to-world W3): highlight the winning board cards on the felt when the world can
@@ -1462,7 +1556,9 @@ export class TableSession {
     stats.handsPlayed = (stats.handsPlayed || 0) + 1;
     if (heroWon) {
       stats.handsWon = (stats.handsWon || 0) + 1;
-      stats.biggestPot = Math.max(Number(stats.biggestPot) || 0, Math.round((heroPotWon || totalWin) * 100) / 100);
+      // F3: cash pots are money ($), tournament pots are chips — never mix the two in one statistic
+      if (this.cashLike) stats.biggestPot = Math.max(Number(stats.biggestPot) || 0, Math.round((heroPotWon || totalWin) * 100) / 100);
+      else stats.biggestPotChips = Math.max(Number(stats.biggestPotChips) || 0, Math.round(heroPotWon || totalWin));
       if (wentToShowdown) {
         stats.showdownsWon = (stats.showdownsWon || 0) + 1;
         if (heroHandName) stats.bestHand = heroHandName;
@@ -1472,9 +1568,11 @@ export class TableSession {
 
     const result = this.heroFolded ? 'folded' : (delta > 0.004 ? 'won' : (delta < -0.004 ? 'lost' : 'even'));
     const entry = {
-      ts: Date.now(), table: this.tableName, variant: this.variant, stakes: this.stakesLabel || '',
+      ts: Date.now(), table: this.tableName, variant: this.variant,
+      stakes: this.cashLike ? (this.stakesLabel || '') : this.blindsStr(),
+      mode: this.cashLike ? 'cash' : 'chips',
       heroDelta: delta, result, heroCards: this.heroCards.slice(), board: this.board.slice(),
-      summary: p.summary || text,
+      summary: this.tourneyText(p.summary || text),
     };
     appendHand(entry).catch((e) => log('appendHand: ' + (e && e.message)));
     this.lastHand = { handNo: this.handNo, delta, text, result, hands, wentToShowdown, heroCards: this.heroCards.slice(), board: this.board.slice(), shown: this.shownSeats.has(HERO), resultModel: model };
@@ -1505,7 +1603,16 @@ export class TableSession {
       const hiW = pot.hi ? pot.hi.winners : pot.winners;
       const loW = pot.lo ? pot.lo.winners : [];
       const per = {};
-      if (loW.length) {
+      // F3: use the EXACT engine payout amounts per winner (odd chips, hi/lo halves); never pot / n again
+      const exact = pot.payouts && pot.payouts.length ? pot.payouts : null;
+      if (exact) {
+        for (const q of exact) per[q.seat] = Math.round(((per[q.seat] || 0) + (Number(q.amount) || 0)) * 10000) / 10000;
+      } else if (pot.hi && Array.isArray(pot.hi.amounts) && !loW.length) {
+        for (const sd of hiW) { const k = pot.hi.winners.indexOf(sd); per[sd] = Math.round(((per[sd] || 0) + (Number(pot.hi.amounts[k]) || 0)) * 10000) / 10000; }
+      } else if (pot.hi && pot.lo && Array.isArray(pot.hi.amounts) && Array.isArray(pot.lo.amounts)) {
+        for (const sd of pot.hi.winners) { const k = pot.hi.winners.indexOf(sd); per[sd] = Math.round(((per[sd] || 0) + (Number(pot.hi.amounts[k]) || 0)) * 10000) / 10000; }
+        for (const sd of pot.lo.winners) { const k = pot.lo.winners.indexOf(sd); per[sd] = Math.round(((per[sd] || 0) + (Number(pot.lo.amounts[k]) || 0)) * 10000) / 10000; }
+      } else if (loW.length) {
         const cents = Math.round(pot.amount * 100);
         const loAmt = Math.floor(cents / 2) / 100, hiAmt = cents / 100 - loAmt;
         for (const sd of hiW) per[sd] = (per[sd] || 0) + hiAmt / Math.max(1, hiW.length);
@@ -1513,14 +1620,14 @@ export class TableSession {
       } else {
         for (const sd of hiW) per[sd] = (per[sd] || 0) + pot.amount / Math.max(1, hiW.length);
       }
-      const ws = Object.keys(per).map(Number).filter((sd) => (per[sd] || 0) > 0.004);
+      const ws = Object.keys(per).map(Number).filter((sd) => (per[sd] || 0) > 0.0001);
       const heroIn = ws.includes(HERO);
       const others = ws.filter((sd) => sd !== HERO);
       const lab = label(pot.idx);
       if (heroIn) lines.push({ text: `from the ${lab}`, cls: 'pot' });
-      // every winner gets a line (side pots, split pots, hi/lo halves)
+      // every winner gets a line (side pots, split pots, hi/lo halves) with the exact engine amount
       for (const sd of (heroIn ? others : ws)) lines.push({ text: `${nameOf(sd)} wins ${chips(per[sd])} from the ${lab}`, cls: 'pot' });
-      potInfo.push({ label: lab, amount: pot.amount, winners: ws.map((sd) => ({ seat: sd, name: nameOf(sd), amount: Math.round((per[sd] || 0) * 100) / 100 })) });
+      potInfo.push({ label: lab, amount: pot.amount, winners: ws.map((sd) => ({ seat: sd, name: nameOf(sd), amount: per[sd] })) });
     }
     // winning hand + the winning five cards (showdown only)
     let handName = '';
@@ -1581,11 +1688,12 @@ export class TableSession {
     if (show && cards.length) {
       this.shownSeats.add(HERO);
       await this.w('revealHole', HERO, cards);
+      // F3: after Show the cards are shown ONCE in the result panel (Your hand row) and on the felt — no
+      // extra mini-card copies on the show line, the hero seat panel or a card row in the chat.
       if (this.hud && typeof this.hud.resolveShowChoice === 'function') this.hud.resolveShowChoice(true, cards);
-      this.hud.chatLine('sys', '', `${this.heroName()} shows`, cards);
+      this.hud.chatLine('sys', '', `${this.heroName()} shows`);
       this.handHistory.push(`${this.heroName()} shows ${cards.map(cardText).join(' ')}`);
-      if (typeof this.hud.seatCards === 'function') this.hud.seatCards(HERO, cards);
-      this.seatAct(HERO, 'Show', { kind: 'show', sticky: true });
+      this.hud.handHistoryLine(`<b>${this.heroName()}</b> shows ${cards.map(cardText).join(' ')}`);
       if (this.isLanHost) this.lanEmitEvent('reveal', { reason: 'show', seats: [{ seat: HERO, cards: cards.slice() }] });
     } else {
       if (this.hud && typeof this.hud.resolveShowChoice === 'function') this.hud.resolveShowChoice(false);
@@ -1632,6 +1740,7 @@ export class TableSession {
       this.mttCheckBreakDue();
       if (this.mttBreakPending) { this.beginBreak(); return; }
     }
+    if (this.sitOut) { this.scheduleNextHand(this.pace(3200 + Math.floor(this.rngPace() * 800))); return; }
     this.hud.showBetween({ sitOut: false });
     this.scheduleNextHand(this.pace(3200 + Math.floor(this.rngPace() * 800)));
   }
@@ -1715,8 +1824,8 @@ export class TableSession {
     if (action === 'raise' && !legal.canRaise) return false;
     if (action === 'raise') {
       const min = Number(legal.minRaiseTo), max = Number(legal.maxRaiseTo);
-      amount = clamp(Number(amount) || min, min, Math.max(min, max));
-      amount = Math.round(amount * 100) / 100;
+      amount = clamp(this.roundChipAmount(clamp(Number(amount) || min, min, Math.max(min, max))), min, Math.max(min, max));
+      amount = this.roundChipAmount(amount);
     } else {
       amount = undefined;
     }
@@ -1740,17 +1849,40 @@ export class TableSession {
     return true;
   }
 
+  /** True while a hand is being dealt or played (street != idle / not over). */
+  handRunning() {
+    const st = safe(() => this.table.getState()) || this.state || {};
+    return !!(st && st.street && st.street !== 'idle' && st.handOver !== true);
+  }
+
+  /**
+   * F3 BLOCKER (sit-out): the hero's sit-out state may change at any moment, but it must never leave the
+   * table without a visible way back:
+   *  - inside a hand the action panel is left alone (the hero still has to act / fold this hand);
+   *  - between hands the result panel is dismissed and the between panel with "I'm back" is shown;
+   *  - the HUD keeps a persistent "I'm back" control (#hud-sitback) that sits above the result panel,
+   *    so returning is always visible and clickable even while the result is on screen.
+   */
   setSitOut(want) {
     if (this.closed || this.finished) return;
-    this.sitOut = !!want;
+    const w = !!want;
+    const inHand = this.handRunning();
+    if (w === this.sitOut) { if (this.hud && this.hud.setSitOut) this.hud.setSitOut(this.sitOut); return; }
+    this.sitOut = w;
     try { this.table.setSittingOut(HERO, this.sitOut); } catch (e) { this.err('setSittingOut', e); }
     this.hud.chatLine('sys', '', this.sitOut ? 'You are sitting out.' : "You're back — next hand is yours.");
+    if (this.hud && typeof this.hud.setSitOut === 'function') this.hud.setSitOut(this.sitOut);
     if (this.sitOut) {
       clearTimeout(this.nextHandTimer);
-      this.hud.showBetween({ sitOut: true });
+      if (!inHand) {
+        if (this.hud && typeof this.hud.hideResult === 'function') this.hud.hideResult();
+        this.hud.showBetween({ sitOut: true });
+      }
     } else {
-      this.scheduleNextHand(700);
+      if (inHand) return;                       // the hand in progress continues; the next hand is yours anyway
+      if (this.hud && typeof this.hud.hideResult === 'function') this.hud.hideResult();
       this.hud.showWaiting('the next hand');
+      this.scheduleNextHand(700);
     }
   }
 
@@ -2150,9 +2282,10 @@ export class TableSession {
       if (!Number.isFinite(min) || !Number.isFinite(max)) {
         a = legal.canCall ? 'call' : (legal.canCheck ? 'check' : 'fold');
       } else {
-        amt = clamp(Number(amount) || min, min, Math.max(min, max));
+        amt = this.roundChipAmount(clamp(Number(amount) || min, min, Math.max(min, max)));
+        amt = clamp(amt, min, Math.max(min, max));
         if (legal.raiseUnit) amt = min + Math.round((amt - min) / legal.raiseUnit) * legal.raiseUnit;
-        amt = Math.round(clamp(amt, min, max) * 100) / 100;
+        amt = this.roundChipAmount(clamp(amt, min, max));
       }
     }
     this.remoteWait = null;
@@ -2366,6 +2499,14 @@ export class TableSession {
   syncSeatsWithState(withHud = true) {
     this.refreshSeatsInWorld();
     if (!withHud) return;
+    // F3: temporary seat panels of busted / emptied seats must leave with the player (no ghost labels)
+    try {
+      if (this.hud && typeof this.hud.pruneSeatPanels === 'function') {
+        const st = safe(() => this.table.getState()) || {};
+        const live = (st.seats || []).map((s2) => !!(s2 && s2.empty !== true && !s2.out && s2.status !== 'out' && s2.name));
+        this.hud.pruneSeatPanels(live);
+      }
+    } catch (e) { /* ignore */ }
     this.hud.setPlayers(this.playerRows(-1));
     this.updateHeroPanel();
     this.refreshMttInfo(true);
@@ -2373,6 +2514,18 @@ export class TableSession {
 
   // ── vaults: tournaments ──────────────────────────────────────────────────
   /** External busts since the last call (each processed once: identity, place, prize, origin 'outside'). */
+  /** F3: every player in the field gets a unique name (local seats, refills and outsiders never collide). */
+  mttUsedNames() {
+    if (!this._usedNames) this._usedNames = new Set();
+    try {
+      const st = this.table.getState();
+      for (const s of (st.seats || [])) if (s && s.name) this._usedNames.add(String(s.name));
+    } catch (e) { /* ignore */ }
+    const fm = this.mttFieldModel;
+    if (fm) for (const rec of fm.local.values()) if (rec && rec.name) this._usedNames.add(String(rec.name));
+    for (const e of (this.mttElims || [])) if (e && e.name) this._usedNames.add(String(e.name));
+    return this._usedNames;
+  }
   mttOutsideBusts() {
     if (!this.mtt) return 0;
     const fm = this.mttFieldModel;
@@ -2415,7 +2568,7 @@ export class TableSession {
       this.mttElims.push(e);
       const prizeTxt = e.prize > 0 ? ` — ${fmtMoney2(e.prize)}` : '';
       this.hud.chatLine('sys', '', `${e.name} finished ${ordinal(e.place)}${prizeTxt}`);
-      this.hud.handHistoryLine(`<b>${e.name}</b> finished ${ordinal(e.place)}${prizeTxt}`);
+      this.hud.handHistoryLine(`<b>${escHtml(e.name)}</b> finished ${ordinal(e.place)}${prizeTxt}`);
     }
     this.mttRemaining = fm.outsiders;
     return list.length;
@@ -2426,10 +2579,29 @@ export class TableSession {
     if (!this._outNames) this._outNames = bots.map((b) => ({ name: String(b.name || 'Player'), flag: b.flag || 'gb' }));
     return this._outNames.length ? this._outNames : [{ name: 'Outsider', flag: 'gb' }];
   }
+  /**
+   * F3: unique outsider name. Starts from the bot persona pool (never a name already at the table, refilled
+   * or eliminated) and falls back to numbered variants when the pool is exhausted, so no name can finish twice.
+   */
   nextOutsiderName() {
     const list = this.outsiderNames();
-    const idx = Math.floor(((this._outIdx = (this._outIdx == null ? Math.floor(this.rngPace() * list.length) : this._outIdx + 1)) % list.length));
-    return list[idx].name;
+    const used = this.mttUsedNames();
+    const n = list.length;
+    if (this._outIdx == null) this._outIdx = Math.floor(this.rngPace() * n);
+    for (let k = 0; k < n; k++) {
+      const cand = list[(this._outIdx + k) % n].name;
+      if (!used.has(cand)) { this._outIdx = (this._outIdx + k + 1) % n; used.add(cand); return cand; }
+    }
+    // pool exhausted: numbered variants ("Name 2", "Name 3", ...) that are themselves unused
+    for (let round = 2; round < 100; round++) {
+      for (let k = 0; k < n; k++) {
+        const cand = `${list[(this._outIdx + k) % n].name} ${round}`;
+        if (!used.has(cand)) { this._outIdx = (this._outIdx + k + 1) % n; used.add(cand); return cand; }
+      }
+    }
+    const nm = 'Player ' + ((this.mttElims ? this.mttElims.length : 0) + 1);
+    used.add(nm);
+    return nm;
   }
 
   /**
@@ -2451,16 +2623,23 @@ export class TableSession {
       if (outsidersLeft() <= 0) break;
       const nm = this.nextOutsiderName();
       const persona = bots[Math.floor(this.rngPace() * bots.length)] || {};
+      const persona2 = (this.outsiderNames().find((p) => p.name === nm) || persona);
       let bot = null;
       try { if (ENG && ENG.Bot) bot = new ENG.Bot(persona, nm); } catch (e) { log('Bot ctor: ' + (e && e.message)); }
       const avatar = persona.avatar ? normalizeAvatar(persona.avatar) : null;
-      const ok = this.replaceSeat(i, { name: nm, stack: this.startStack, avatar, flag: persona.flag || 'gb' });
+      const flag2 = persona2.flag || persona.flag || 'gb';
+      // F3 (chip conservation): a refilling outsider brings THEIR stack: the pooled chips of the remaining
+      // outsiders divided over them (after external busts the pool per outsider is bigger than the start stack)
+      const pool = fm ? (Number(fm.outChips) || 0) : 0;
+      const outs = fm ? fm.outsiders : 0;
+      const refillStack = fm ? (outs <= 1 ? pool : Math.round(pool / Math.max(1, outs))) : this.startStack;
+      const ok = this.replaceSeat(i, { name: nm, stack: refillStack, avatar, flag: flag2 });
       if (!ok) break;
-      if (fm) fm.refill(i, { name: nm, stack: this.startStack });
+      if (fm) fm.refill(i, { name: nm, stack: refillStack });
       this.mttRemaining = fm ? fm.outsiders : Math.max(0, this.mttRemaining - 1);
       this.refills += 1;
-      this.bots.set(i, { bot, persona, name: nm, flag: persona.flag || 'gb', avatar });
-      this.seatFlags[i] = persona.flag || 'gb';
+      this.bots.set(i, { bot, persona, name: nm, flag: flag2, avatar });
+      this.seatFlags[i] = flag2;
       this.seatNames[i] = nm;
       if (this.bustSpoken) this.bustSpoken.delete(i);
       if (this.seatVoice) this.seatVoice.set(i, botVoiceFor(i, persona));
@@ -2693,11 +2872,25 @@ export class TableSession {
     }
   }
 
+  /**
+   * Average stack: the chips in the pot count and players with 0 chips behind (all-in) are still in the
+   * field. For MTTs the whole field is included when the field model knows the outsiders' chips.
+   */
   avgStack() {
     const st = this.state || {};
-    const seats = (st.seats || []).filter((s) => s && !s.out && s.status !== 'out' && (Number(s.stack) || 0) > 0);
+    const fm = this.mttFieldModel;
+    if (this.kind === 'mtt' && fm && typeof fm.totalChips === 'function') {
+      const n = fm.totalRemaining();
+      if (n <= 0) return 0;
+      const live = (st.seats || []).filter((s) => s && s.empty !== true && !s.out && s.status !== 'out');
+      let sum = live.reduce((a, s) => a + (Number(s.stack) || 0), 0);
+      sum += Number(st.pot) || 0;
+      return (sum + fm.totalChips()) / n;
+    }
+    const seats = (st.seats || []).filter((s) => s && s.empty !== true && !s.out && s.status !== 'out');
     if (!seats.length) return 0;
-    return seats.reduce((a, s) => a + (Number(s.stack) || 0), 0) / seats.length;
+    const total = seats.reduce((a, s) => a + (Number(s.stack) || 0), 0) + (Number(st.pot) || 0);
+    return total / seats.length;
   }
 
   /** "Next Level" cell: countdown + next level number, "Pending (N)" while the clock is past the active level. */
@@ -3057,6 +3250,7 @@ export async function startTableSession(cfg) {
   // ── engine table ─────────────────────────────────────────────────────────
   const table = new eng.PokerTable({
     variant, seats: engineSeats, blinds, ante, maxSeats, rng: mulberry32(seed + 2024),
+    chipStep: (kind === 'cash' || kind === 'lan') ? 0.01 : 1,     // F3: tournament chips are whole numbers
   });
 
   // ── world ────────────────────────────────────────────────────────────────

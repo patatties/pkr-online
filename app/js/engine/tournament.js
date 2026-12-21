@@ -443,9 +443,16 @@ export class MttField {
     this.prizeFor = typeof prizeFor === 'function' ? prizeFor : () => 0;
     this.local = new Map();           // seat → { name, stack, alive, place, prize }
     this.outsiders = Math.max(0, n - cap);
+    // F3 (chip conservation): all chips are tracked. The outsiders' chips are one pool: when an outsider
+    // busts, their chips stay with the remaining outsiders; when an outsider takes a local seat (refill),
+    // their starting stack leaves the pool. So localChips + outChips == entrants × startStack, always.
+    this.outChips = this.outsiders * (Number(startStack) || 0);
     this.eliminations = [];           // [{ origin, seat?, name, place, prize }]
     this._outSeq = 0;
   }
+
+  /** Total chips held by the players outside the hero table (invariant: constant minus refills taken). */
+  totalChips() { return Number(this.outChips) || 0; }
 
   /** Register / replace a local seat with a live player (start or refill). */
   setLocal(seat, { name = '', stack = this.startStack } = {}) {
@@ -525,11 +532,13 @@ export class MttField {
     return out;
   }
 
-  /** An outsider takes a vacated local seat (total survivors unchanged). */
+  /** An outsider takes a vacated local seat (total survivors unchanged; their stack leaves the outsider pool). */
   refill(seat, { name = '', stack = this.startStack } = {}) {
     if (this.outsiders <= 0) return false;
+    const st = Number(stack) || 0;
     this.outsiders -= 1;
-    this.setLocal(seat, { name, stack });
+    this.outChips = Math.max(0, (Number(this.outChips) || 0) - st);
+    this.setLocal(seat, { name, stack: st });
     return true;
   }
 

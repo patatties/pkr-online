@@ -111,7 +111,7 @@ test('G17: production lobby templates use the fixed schedules (normal / turbo / 
     assert.ok(t.blindSchedule.some((lv) => lv.ante > 0), `${t.name}: antes`);
     // G18: break schedule present + offline skip
     assert.ok(t.breakEveryLevels >= 2 && t.breakSecs > 0, `${t.name}: break config`);
-    assert.equal(t.breakSkip, true, `${t.name}: offline skips breaks`);
+    assert.equal(t.breakSkip, false, `${t.name}: breaks are not skipped silently (manual Skip break in the overlay)`);
   }
   const kinds = new Set(lobby.mtts.map((t) => t.structure));
   assert.deepEqual([...kinds].sort(), ['deepstack', 'normal', 'turbo']);

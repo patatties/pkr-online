@@ -227,7 +227,8 @@ const MTT_TEMPLATES = [
   { name: '$10K Weekend Warm-Up', variant: 'NLHE', buyIn: 33, entrants: 512, seats: 10, startStack: 5000, levelSecs: 240, structure: 'normal', status: 'Registering' },
 ];
 
-// G18: breaks are configurable per tournament; offline play skips a break automatically (breakSkip).
+// G18: breaks are configurable per tournament; offline play takes the break too (breakSkip: false) and the
+// break overlay offers a manual "Skip break" button (F3: breaks are no longer skipped silently).
 const MTT_BREAK_EVERY_LEVELS = 4;
 const MTT_BREAK_SECS = 300;
 
@@ -251,7 +252,7 @@ function buildMtts() {
       blindSchedule: makeBlindSchedule(t.startStack, t.structure, t.levelSecs),
       breakEveryLevels: MTT_BREAK_EVERY_LEVELS,
       breakSecs: MTT_BREAK_SECS,
-      breakSkip: true,
+      breakSkip: false,
       status: t.status,
       statusKind: t.status === 'Late reg' ? 'soon' : '',
       room: 'tournament',
