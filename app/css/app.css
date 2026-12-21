@@ -867,6 +867,9 @@ body[data-screen="table"] #table-root{ display:block; }
 .act-timer{ height:.26rem; border-radius:.2rem; background:rgba(255,255,255,.08); overflow:hidden; margin-top:-.15rem; }
 .act-timer-bar{ height:100%; width:100%; background:linear-gradient(90deg,#39c9d8,#8df2fa); border-radius:.2rem; transform-origin:left center; transition:background .3s; }
 .act-timer-bar.low{ background:linear-gradient(90deg,#e0503f,#ff9c6e); }
+/* G3: "Time (30)" above the action buttons, like the original panel */
+.act-time-row{ display:flex; justify-content:center; margin-bottom:-.2rem; }
+.act-time{ font-size:.68rem; font-weight:700; letter-spacing:.08em; color:var(--muted); font-variant-numeric:tabular-nums; }
 .act-between{ display:flex; align-items:center; justify-content:space-between; gap:.8rem; padding:.3rem .15rem; }
 .act-between .ab-txt{ font-size:.86rem; color:var(--muted); }
 .act-between .ab-txt b{ color:var(--text); }
@@ -963,6 +966,16 @@ body[data-screen="table"] #table-root{ display:block; }
 .hud-banner.win .bn-title{ color:#a9f0b3; }
 .hud-banner.lose .bn-title{ color:#ffb4a6; }
 .hud-banner.info .bn-title{ color:#ffe6ad; }
+/* G5/G8: one-line transient notice (eliminations, level changes, breaks) — calm, above the action panel */
+.hud-notice{
+  position:absolute; left:50%; bottom:12.4rem; transform:translate(-50%, .4rem); z-index:7;
+  max-width:34rem; padding:.34rem .9rem; border-radius:.6rem; text-align:center;
+  background:rgba(4,24,31,.9); border:1px solid var(--line-soft); color:var(--text);
+  font-size:.74rem; letter-spacing:.03em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+  opacity:0; pointer-events:none; transition:opacity .25s ease, transform .25s ease;
+}
+.hud-notice.show{ opacity:1; transform:translate(-50%, 0); }
+.hud-notice.gold{ color:var(--gold); border-color:rgba(230,187,92,.45); }
 .hud-banner .bn-sub{ font-size:.74rem; color:var(--muted); margin-top:.15rem; }
 .banner-hands{ display:flex; flex-wrap:wrap; justify-content:center; gap:.4rem .9rem; margin-top:.5rem; }
 .bhand{ display:flex; align-items:center; gap:.3rem; padding:.25rem .45rem; border-radius:.45rem; background:rgba(2,15,20,.6); border:1px solid var(--line-soft); }

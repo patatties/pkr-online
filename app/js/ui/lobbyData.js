@@ -1,6 +1,8 @@
 // PKR — lobby data: stable pseudorandom cash tables, Sit & Go's and tournaments.
 // Player usernames / flags / avatars come from engine/botData.js (BOTS) when present.
 import { log } from '../store.js';
+import { buildBlindSchedule, MTT_STRUCTURES } from '../engine/tournament.js';
+export { MTT_STRUCTURES };
 
 // ── seeded PRNG (stable) ─────────────────────────────────────────────────────
 export function mulberry32(seed) {
@@ -205,36 +207,29 @@ function buildSnGs() {
 }
 
 // ── Multi-table tournaments ──────────────────────────────────────────────────
-export function makeBlindSchedule(startStack) {
-  // start with a sensible level-1 big blind, then grow ~1.4× per level, rounded to nice numbers
-  const nice = (x) => {
-    if (x <= 0) return 1;
-    const mag = Math.pow(10, Math.floor(Math.log10(x)) - 1);
-    return Math.max(1, Math.round(x / (mag * 5)) * (mag * 5));
-  };
-  let bb = startStack >= 5000 ? 100 : startStack >= 4000 ? 50 : startStack >= 3000 ? 50 : 40;
-  if (startStack <= 2000) bb = 20;
-  const out = [];
-  let sb = Math.round(bb / 2);
-  for (let level = 1; level <= 22; level++) {
-    const ante = level >= 5 ? nice(bb / 8) : 0;
-    out.push({ level, sb, bb, ante });
-    sb = nice(bb * 1.5); bb = sb * 2;
-    if (bb > startStack * 200) break;
-  }
-  return out;
+// G17: the lobby uses the explicit engine structures (tournament.js): standard / turbo / deepstack.
+// Every level has an ante (10% of the BB from the structure's ante level) and a duration, and the
+// big blind grows ~25-50% per level (never the old 50 -> 150 -> 500 -> ... -> 500,000 explosion).
+// `makeBlindSchedule(startStack, structure, levelSecs)` stays the lobby-facing entry point.
+export function makeBlindSchedule(startStack, structure = 'normal', levelSecs = null) {
+  void startStack; // structure is explicit now; a bigger start stack simply plays deeper (more BB)
+  return buildBlindSchedule(structure, levelSecs);
 }
 
 const MTT_TEMPLATES = [
-  { name: '$5,000 GTD Grand Prix', variant: 'NLHE', buyIn: 11, entrants: 512, seats: 10, startStack: 3000, levelSecs: 180, status: 'Registering' },
-  { name: '$100K PKR Masters', variant: 'NLHE', buyIn: 55, entrants: 2048, seats: 10, startStack: 5000, levelSecs: 240, status: 'Registering' },
-  { name: 'Daily Freeroll', variant: 'NLHE', buyIn: 0, entrants: 1024, seats: 10, startStack: 2000, levelSecs: 120, status: 'Open' },
-  { name: '$2,500 Sunday Slam', variant: 'NLHE', buyIn: 22, entrants: 256, seats: 10, startStack: 3000, levelSecs: 180, status: 'Registering' },
-  { name: '$1,000 Nightly Deepstack', variant: 'NLHE', buyIn: 5.50, entrants: 256, seats: 10, startStack: 4000, levelSecs: 180, status: 'Registering' },
-  { name: '$500 Turbo Knockout', variant: 'NLHE', buyIn: 3.30, entrants: 192, seats: 10, startStack: 3000, levelSecs: 90, status: 'Late reg' },
-  { name: '$250 Omaha Masters', variant: 'PLO', buyIn: 11, entrants: 128, seats: 6, startStack: 3000, levelSecs: 180, status: 'Registering' },
-  { name: '$10K Weekend Warm-Up', variant: 'NLHE', buyIn: 33, entrants: 512, seats: 10, startStack: 5000, levelSecs: 240, status: 'Registering' },
+  { name: '$5,000 GTD Grand Prix', variant: 'NLHE', buyIn: 11, entrants: 512, seats: 10, startStack: 3000, levelSecs: 180, structure: 'normal', status: 'Registering' },
+  { name: '$100K PKR Masters', variant: 'NLHE', buyIn: 55, entrants: 2048, seats: 10, startStack: 5000, levelSecs: 240, structure: 'normal', status: 'Registering' },
+  { name: 'Daily Freeroll', variant: 'NLHE', buyIn: 0, entrants: 1024, seats: 10, startStack: 2000, levelSecs: 120, structure: 'turbo', status: 'Open' },
+  { name: '$2,500 Sunday Slam', variant: 'NLHE', buyIn: 22, entrants: 256, seats: 10, startStack: 3000, levelSecs: 180, structure: 'normal', status: 'Registering' },
+  { name: '$1,000 Nightly Deepstack', variant: 'NLHE', buyIn: 5.50, entrants: 256, seats: 10, startStack: 4000, levelSecs: 180, structure: 'deepstack', status: 'Registering' },
+  { name: '$500 Turbo Knockout', variant: 'NLHE', buyIn: 3.30, entrants: 192, seats: 10, startStack: 3000, levelSecs: 90, structure: 'turbo', status: 'Late reg' },
+  { name: '$250 Omaha Masters', variant: 'PLO', buyIn: 11, entrants: 128, seats: 6, startStack: 3000, levelSecs: 180, structure: 'normal', status: 'Registering' },
+  { name: '$10K Weekend Warm-Up', variant: 'NLHE', buyIn: 33, entrants: 512, seats: 10, startStack: 5000, levelSecs: 240, structure: 'normal', status: 'Registering' },
 ];
+
+// G18: breaks are configurable per tournament; offline play skips a break automatically (breakSkip).
+const MTT_BREAK_EVERY_LEVELS = 4;
+const MTT_BREAK_SECS = 300;
 
 function buildMtts() {
   return MTT_TEMPLATES.map((t, i) => {
@@ -252,7 +247,11 @@ function buildMtts() {
       seats: t.seats,
       startStack: t.startStack,
       levelSecs: t.levelSecs,
-      blindSchedule: makeBlindSchedule(t.startStack),
+      structure: t.structure,
+      blindSchedule: makeBlindSchedule(t.startStack, t.structure, t.levelSecs),
+      breakEveryLevels: MTT_BREAK_EVERY_LEVELS,
+      breakSecs: MTT_BREAK_SECS,
+      breakSkip: true,
       status: t.status,
       statusKind: t.status === 'Late reg' ? 'soon' : '',
       room: i === 1 ? 'casino' : (i % 2 === 0 ? 'lounge' : 'apartment'),

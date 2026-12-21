@@ -56,6 +56,22 @@ export function fmtSigned(n) {
 export function fmtChips(n) {
   return Math.round(Number(n) || 0).toLocaleString('en-US');
 }
+/** Tournament chip shorthand for blinds/antes: 10000 -> "10K", 12500 -> "12.5K", 2500 -> "2.5K", 500 -> "500". */
+export function fmtChipsShort(n) {
+  const v = Math.round(Number(n) || 0);
+  const a = Math.abs(v);
+  if (a >= 1000000) return (Math.round(v / 100000) / 10) + 'M';
+  if (a >= 1000) return (Math.round(v / 100) / 10) + 'K';
+  return String(v);
+}
+/** Clock countdown: 32 -> "32s", 317 -> "5m 17s", 298 -> "4m 58s". */
+export function fmtCountdown(sec) {
+  const s = Math.max(0, Math.ceil(Number(sec) || 0));
+  if (s < 60) return s + 's';
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return m + 'm ' + String(r).padStart(2, '0') + 's';
+}
 export function fmtNum(n) {
   return (Number(n) || 0).toLocaleString('en-US');
 }
