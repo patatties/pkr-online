@@ -149,6 +149,7 @@ export class PokerTable {
     this._actionLog = [];
     this._listeners = new Map();
     this.lastSummary = '';
+    this._revealedEarly = false;
   }
 
   // ---------------------------------------------------------------- events
@@ -392,6 +393,7 @@ export class PokerTable {
     this._actionLog = [];
     this.lastSummary = '';
     this.deck = [];
+    this._revealedEarly = false;
 
     if (eligible.length < 2) {
       this.street = 'idle';
@@ -674,6 +676,18 @@ export class PokerTable {
     for (const s of this.seats) {
       s.bet = 0;
       s.hasActed = false;
+    }
+    // G11: once no further betting decision is possible (everyone still in the hand is all-in, or
+    // only one player has chips left), the live hands become public BEFORE the next board cards.
+    // Emitted once; carries cards only (no evaluation, no winner).
+    const liveNow = this.seats.filter((s) => s.inHand && !s.folded);
+    if (!this._revealedEarly && liveNow.length >= 2 && liveNow.filter((s) => !s.allIn).length <= 1) {
+      this._revealedEarly = true;
+      for (const s of liveNow) s.revealed = true;
+      this._emit('reveal', {
+        reason: 'allin',
+        seats: liveNow.map((s) => ({ seat: s.index, cards: (s.hole || []).slice() })),
+      });
     }
     if (this.street === 'river') {
       this._goShowdown();

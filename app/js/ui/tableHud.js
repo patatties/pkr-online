@@ -1,7 +1,7 @@
 // PKR — in-table HUD (DOM overlay on the 3D table): header, info panel, player list, hero cards,
 // action panel, chat + hand history + emotes, banners, bottom strip, interface/camera popovers.
 import { store } from '../store.js';
-import { $, $$, h, esc, fmtMoney, fmtMoney2, fmtChips, fmtNum, fmtStakes, flagBadge, cardEl, clamp } from './widgets.js';
+import { $, $$, h, esc, fmtMoney, fmtMoney2, fmtChips, fmtChipsShort, fmtNum, fmtStakes, fmtCountdown, flagBadge, cardEl, clamp } from './widgets.js';
 
 export const EMOTES = [
   { id: 'applaud', emoji: '👏', label: 'Applaud' },
@@ -116,6 +116,8 @@ export class TableHud {
         <div class="bn-sub" id="bn-sub"></div>
         <div class="banner-hands" id="banner-hands"></div>
       </div>
+
+      <div class="hud-notice" id="hud-notice"></div>
 
       <div class="hud-strip">
         <button class="strip-btn" id="hud-interface-btn">Interface <span class="caret">▲</span></button>
@@ -306,7 +308,7 @@ export class TableHud {
     el.innerHTML = '';
     const buttons = h('div', { class: 'act-buttons' });
     const foldBtn = h('button', { class: 'act-btn fold', id: 'act-fold' }, 'Fold', h('small', { text: 'F' }));
-    const ccLabel = canCheck ? 'Check' : (canCall ? `Call ${fmtMoney2(callAmt)}` : 'Check');
+    const ccLabel = canCheck ? 'Check' : (canCall ? `Call ${this.money(callAmt)}` : 'Check');
     const ccBtn = h('button', { class: 'act-btn check', id: 'act-check' }, ccLabel, h('small', { text: 'C' }));
     const raiseBtn = h('button', { class: 'act-btn raise', id: 'act-raise' });
     buttons.append(foldBtn, ccBtn, raiseBtn);
@@ -319,7 +321,7 @@ export class TableHud {
       const init = this.roundTo(clamp(minTo, minTo, maxTo), step, minTo, maxTo);
       row = h('div', { class: 'act-slider-row' });
       slider = h('input', { type: 'range', id: 'act-slider', min: String(minTo), max: String(maxTo), step: String(step), value: String(init) });
-      sliderVal = h('div', { class: 'act-slider-val', id: 'act-slider-val', text: fmtMoney2(init) });
+      sliderVal = h('div', { class: 'act-slider-val', id: 'act-slider-val', text: this.money(init) });
       row.append(slider, sliderVal);
       presetsEl = h('div', { class: 'act-presets' });
       const presets = [
@@ -348,6 +350,9 @@ export class TableHud {
     if (slider) el.append(row);
     if (presetsEl) el.append(presetsEl);
     if (canRaiseUsable) this.updateRaise();
+    // G3: the running clock above the buttons — "Time (30)" like the original action panel.
+    const secs = this.session && this.session.heroDeadline ? Math.max(1, Math.ceil((this.session.heroDeadline - Date.now()) / 1000)) : 30;
+    el.append(h('div', { class: 'act-time-row' }, h('div', { class: 'act-time', id: 'act-time', text: `Time (${Math.min(30, secs)})` })));
     el.append(h('div', { class: 'act-timer' }, h('div', { class: 'act-timer-bar', id: 'act-timer-bar' })));
     el.append(h('div', { class: 'act-kbd', html: '<b>F</b> fold &middot; <b>C</b> check / call &middot; <b>R</b> raise &middot; <b>Enter</b> confirm' }));
   }
@@ -382,11 +387,11 @@ export class TableHud {
     if (!Number.isFinite(v)) v = a.minTo;
     v = clamp(v, a.minTo, a.maxTo);
     const allIn = Math.abs(v - a.maxTo) < 1e-6;
-    if (valEl) valEl.textContent = fmtMoney2(v);
+    if (valEl) valEl.textContent = this.money(v);
     if (raiseBtn) {
       raiseBtn.innerHTML = '';
       const isBet = !(Number(a.curBet) > 0);          // no outstanding bet on this street → "Bet", otherwise "Raise to"
-      const lbl = allIn ? `All in ${fmtMoney2(v)}` : (isBet ? `Bet ${fmtMoney2(v)}` : `Raise to ${fmtMoney2(v)}`);
+      const lbl = allIn ? `All in ${this.money(v)}` : (isBet ? `Bet ${this.money(v)}` : `Raise to ${this.money(v)}`);
       raiseBtn.append(document.createTextNode(lbl), h('small', { text: 'R' }));
     }
   }
@@ -403,12 +408,27 @@ export class TableHud {
     if (this.onAction) this.onAction(action, amount);
   }
 
-  setTimer(frac, low) {
+  setTimer(frac, low, secs = null) {
     const bar = $('#act-timer-bar', this.root);
     if (bar) {
       bar.style.transform = `scaleX(${clamp(frac, 0, 1)})`;
       bar.classList.toggle('low', !!low);
     }
+    if (secs != null) {
+      const el = $('#act-time', this.root);
+      if (el) el.textContent = `Time (${Math.max(0, Math.round(Number(secs) || 0))})`;
+    }
+  }
+
+  /** Transient one-line notice above the action panel (eliminations, level changes, breaks). */
+  showNotice(text, kind = 'info', ms = 3200) {
+    const el = $('#hud-notice', this.root);
+    if (!el) return;
+    el.className = 'hud-notice ' + (kind || 'info');
+    el.textContent = String(text || '');
+    el.classList.add('show');
+    clearTimeout(this.noticeTimer);
+    this.noticeTimer = setTimeout(() => { try { el.classList.remove('show'); } catch (e) { /* ignore */ } }, Math.max(400, ms));
   }
 
   handleKey(e) {

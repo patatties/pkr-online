@@ -239,6 +239,134 @@ function collectSessionErrors(sess, errors) {
   return list;
 }
 
+// ── MTT test helpers: deterministic deck, seat-sync probe (G6), elimination accounting (G5) ─────
+// Card ids: rank = c >> 2 (0..12 = 2..A), suit = c & 3 (0=c 1=d 2=h 3=s) — same as engine/cards.js.
+function mttCard(str) {
+  const ranks = '23456789TJQKA', suits = 'cdhs';
+  const r = ranks.indexOf(String(str[0]).toUpperCase());
+  const s = suits.indexOf(String(str[1]).toLowerCase());
+  if (r < 0 || s < 0) throw new Error('bad card ' + str);
+  return r * 4 + s;
+}
+/**
+ * Fisher-Yates inversion: an RNG that makes PokerTable.startHand() shuffle to the desired draw order.
+ * `pops` = card ids in the order deck.pop() is called: hole round 1 (in deal order), hole round 2, then
+ * flop x3, turn, river. Unused cards fill the rest of the deck.
+ */
+function mttShuffleRng(pops) {
+  const used = new Set(pops);
+  const rest = [];
+  for (let c = 0; c < 52; c++) if (!used.has(c)) rest.push(c);
+  const desired = rest.concat(pops.slice().reverse());   // pop() takes from the end
+  const a = Array.from({ length: 52 }, (_, i) => i);
+  const draws = [];
+  for (let i = 51; i > 0; i--) {
+    const p = a.indexOf(desired[i]);
+    if (p < 0 || p > i) throw new Error('mttShuffleRng: impossible desired deck');
+    draws.push([i, p]);
+    const t = a[i]; a[i] = a[p]; a[p] = t;
+  }
+  let k = 0;
+  const fb = mulberry32(0xC0FFEE);          // after the scripted shuffle: ordinary random suits (extra hands)
+  return () => { if (k >= draws.length) return fb(); const [i, j] = draws[k++]; return (j + 0.5) / (i + 1); };
+}
+
+/** Per-seat view of the engine, the world (avatars / plates / stacks) and the HUD list. */
+function mttSeatSyncSnap(app, sess) {
+  const w = app.store.world || {};
+  const tbl = w.table || {};
+  const plates = tbl._platesData || [];
+  const platesVis = (tbl.plates || []).map((p) => !!(p && p.sprite && p.sprite.visible));
+  let eng = [];
+  try { eng = sess.table.getState().seats || []; } catch (e) { eng = []; }
+  const hudRows = (sess.hud && sess.hud.players) || [];
+  const out = [];
+  for (let i = 0; i < (sess.maxSeats || eng.length); i++) {
+    const e = eng[i] || {};
+    const ws = w.seats ? w.seats[i] : null;
+    const p = plates[i] || {};
+    const hr = hudRows[i] || {};
+    const engineLive = !e.empty && e.out !== true && e.status !== 'out' && !!e.name;
+    out.push({
+      seat: i, engineName: e.name || '', engineStack: Number(e.stack) || 0, engineLive, status: e.status || '',
+      worldName: ws ? String(ws.name || '') : null,
+      worldStack: (w.stacks && w.stacks[i] != null) ? Number(w.stacks[i]) : null,
+      avatar: !!(w.avatars && w.avatars[i]),
+      plateName: String(p.name || ''), plateVisible: !!platesVis[i],
+      hudName: hr.name || '', hudStack: hr.stack == null ? null : Number(hr.stack), hudOut: !!hr.out,
+      hudLive: !!hr.name && hr.name !== 'Player' && !hr.out && hr.stack > 0,
+    });
+  }
+  return out;
+}
+
+/** Problems between engine / world / HUD for one snapshot. `strict` also compares stack values;
+ *  `ghosts` checks seats the engine already marked out (valid once the result presentation is done). */
+function mttSeatSyncProblems(snap, strict, ghosts = true) {
+  const bad = [];
+  for (const s of snap) {
+    if (s.engineLive) {
+      if (s.worldName !== s.engineName) bad.push(`seat ${s.seat}: world "${s.worldName}" != engine "${s.engineName}"`);
+      if (!s.avatar) bad.push(`seat ${s.seat}: no avatar for ${s.engineName}`);
+      // NB: the world hides a seat's nameplate on purpose while it acts / shows cards (_dynPlate) and the
+      // hero's own 3D plate is always hidden, so only the plate DATA is compared here.
+      if (s.seat !== 0 && s.plateName !== s.engineName) bad.push(`seat ${s.seat}: plate "${s.plateName}" != engine "${s.engineName}"`);
+      if (s.hudName !== s.engineName) bad.push(`seat ${s.seat}: HUD "${s.hudName}" != engine "${s.engineName}"`);
+      if (strict) {
+        if (s.worldStack != null && Math.abs(s.worldStack - s.engineStack) > 1) bad.push(`seat ${s.seat}: world stack ${s.worldStack} != engine ${s.engineStack}`);
+        if (s.hudStack != null && Math.abs(s.hudStack - s.engineStack) > 1) bad.push(`seat ${s.seat}: HUD stack ${s.hudStack} != engine ${s.engineStack}`);
+      }
+    } else if (s.seat !== 0 && ghosts) {   // seat 0 = the hero's own seat (avatar stays for the finish modal)
+      if (s.avatar) bad.push(`seat ${s.seat}: ghost avatar for eliminated/empty seat`);
+      if (s.plateVisible && s.plateName) bad.push(`seat ${s.seat}: ghost nameplate "${s.plateName}" for eliminated seat`);
+      if (s.hudLive) bad.push(`seat ${s.seat}: HUD list shows "${s.hudName}" live although the engine seat is out`);
+    }
+  }
+  return bad;
+}
+
+/** Elimination accounting from the session debug state + chat lines. */
+function mttElimAudit(sess, sysLines, entrants) {
+  const dbg = sess.getDebugState ? sess.getDebugState() : {};
+  const elims = (dbg.eliminations || []).slice();
+  const lines = (sysLines || []).filter((l) => !/^You finished/.test(l) && / finished \d+(st|nd|rd|th)/.test(l));
+  const botElims = elims.filter((e) => !(e.origin === 'local' && e.seat === 0));
+  const places = elims.map((e) => e.place);
+  const uniq = new Set(places);
+  let descending = true;
+  for (let i = 1; i < places.length; i++) if (places[i] >= places[i - 1]) descending = false;
+  const firstOk = elims.length ? elims[0].place === entrants : true;
+  const bad = [];
+  if (lines.length !== botElims.length) bad.push(`${lines.length} finish chat lines for ${botElims.length} bot eliminations`);
+  if (uniq.size !== places.length) bad.push('duplicate finish places');
+  if (!descending) bad.push('finish places not in descending order: ' + places.slice(0, 8).join(','));
+  if (!firstOk) bad.push(`first elimination place ${elims.length ? elims[0].place : '-'} != ${entrants}`);
+  for (const e of elims) {
+    if (!e.name) bad.push('elimination without identity');
+    if (e.origin !== 'local' && e.origin !== 'outside') bad.push('elimination without origin: ' + e.origin);
+    if (typeof e.prize !== 'number' || e.prize < 0) bad.push('elimination without prize: ' + e.name);
+  }
+  return { elims, lines, bad, places, dbg };
+}
+
+/** Save/restore the world seats for the deterministic video hands (harness only). */
+function mttPuts(sess, patches) {
+  // patches: [{ seat, stack }] — adjust the engine seat stacks + the field model together
+  for (const p of patches) {
+    try {
+      sess.table.seats[p.seat].stack = p.stack;
+      if (p.name) sess.table.seats[p.seat].name = p.name;
+      if (sess.mttFieldModel && sess.mttFieldModel.localAt(p.seat)) {
+        const rec = sess.mttFieldModel.localAt(p.seat);
+        rec.stack = p.stack; if (p.name) rec.name = p.name;
+      }
+      if (p.name) { sess.seatNames[p.seat] = p.name; }
+    } catch (e) { /* ignore */ }
+  }
+  try { if (typeof store.world.setStacks === 'function') store.world.setStacks(sess.table.getState().seats.map((s) => (s && s.empty !== true ? s.stack : null))); } catch (e) { /* ignore */ }
+  try { sess.hud.setPlayers(sess.playerRows(-1)); sess.updateHeroPanel(); } catch (e) { /* ignore */ }
+}
+
 // ── scripts ──────────────────────────────────────────────────────────────────
 async function runSmoke(ctx) {
   const { app, shot, waitFor, errors, pending } = ctx;
@@ -746,9 +874,11 @@ async function runHud(ctx) {
   return info;
 }
 
-/** Small MTT (16 entrants) to exercise refills / final table / finish modal quickly. */
+/** Small MTT (16 entrants) to exercise refills / final table / finish modal quickly.
+ *  G6: verifies engine↔world↔HUD seat synchronisation after every seat change WITHOUT a manual
+ *  world rebuild; G5: checks the elimination places / announcements. */
 async function runMttMini(ctx) {
-  const { app, shot, waitFor, pending } = ctx;
+  const { app, shot, waitFor, pending, errors } = ctx;
   app.dismissSplash();
   await delay(200);
   await ensureProfile(ctx);
@@ -761,21 +891,74 @@ async function runMttMini(ctx) {
   await app.enterTable({ kind: 'mtt', entry });
   await waitFor(() => { const s = app.getState().session; return s && !s.closed; }, 25000, 'mtt mini session');
   const sess = app.store.session;
-  sess.heroAuto = makeHeroPolicy(app.info.seed);
-  sess.heroAutoDelay = 80;
-  sess.setTurbo(true);
+  sess.heroAuto = makeSurvivalHeroPolicy();
+  sess.heroAutoDelay = 40;
+  sess.setFastForward(0.02, 3);
+  sess.clockPerHand = (entry.levelSecs || 180) / 2;   // harness clock: one level every two hands (production ladder)
+  const sysLines = [];
+  { const origChat = sess.hud.chatLine.bind(sess.hud); sess.hud.chatLine = (kind, who, text) => { if (kind === 'sys') sysLines.push(String(text)); return origChat(kind, who, text); }; }
+  const sync = { samples: 0, problems: [], refills: [], identities: [] };
+  let lastSig = '';
+  let lastRefills = 0;
   let capRefill = 0;
+  const audit = (force, mode = 'poll') => {
+    let handOver = false;
+    try { handOver = !!sess.table.getState().handOver; } catch (e) { handOver = false; }
+    const snap = mttSeatSyncSnap(app, sess);
+    const sig = snap.map((x) => `${x.seat}:${x.engineName}:${x.engineLive ? 1 : 0}:${x.hudName}:${x.worldName}:${x.avatar ? 1 : 0}:${x.plateVisible ? 1 : 0}`).join('|');
+    sync.samples += 1;
+    const quiet = !sess.pumping && sess.q.length === 0;
+    // mid-hand the engine can already be out while the result is still being presented → ghost checks
+    // only after onHandEnd resolved ('after') or when the session is completely idle ('poll' + quiet)
+    const ghosts = mode === 'after' || quiet;
+    const strict = mode === 'after' || (handOver && quiet);
+    const probs = mttSeatSyncProblems(snap, strict, ghosts);
+    if (probs.length) {
+      const key = probs.join(' ; ');
+      if (!sync.problems.some((p) => p.key === key)) sync.problems.push({ key, at: `h${sess.handNo}`, refills: sess.refills, list: probs.slice(0, 6) });
+    }
+    if (force || sig !== lastSig) {
+      lastSig = sig;
+      if (force) sync.identities.push({ at: `h${sess.handNo}`, refills: sess.refills, seats: snap.map((x) => `${x.seat}:${x.engineName}${x.engineLive ? '=' + x.engineStack : '(out)'}`).join(' ') });
+    }
+  };
+  { // G6: the moment the hand's result presentation is done (onHandEnd resolved → afterHand → sync) is the
+    // authoritative check that eliminated avatars / nameplates and HUD rows are gone before the next hand
+    const origEnd = sess.handlers.handEnd;
+    sync.afterHand = 0;
+    sess.handlers.handEnd = async (p, s, pre) => { const r = await origEnd(p, s, pre); sync.afterHand += 1; audit(false, 'after'); return r; };
+  }
   const t0 = Date.now();
   while (Date.now() - t0 < 170000) {
     const s = app.getState().session;
     if (!s || s.closed) break;
-    if (s.mttRemaining < 6 && capRefill === 0) { await shot('mttmini-refill', 80); capRefill = 1; }
+    audit(false);
+    if (s.refills !== lastRefills) {
+      lastRefills = s.refills;
+      await delay(160);
+      audit(true, 'after');
+      sync.refills.push({ at: `h${s.handNo}`, refills: s.refills, mttRemaining: s.mttRemaining });
+      if (capRefill === 0) { capRefill = 1; await shot('mttmini-refill', 80); }
+    }
     if (s.finished) break;
     await delay(100);
   }
+  audit(true);
   let st = app.getState().session || {};
   if (st.finished) { await shot('mttmini-finished', 320); st = app.getState().session || st; }
-  const out = { handsPlayed: st.handNo || 0, place: st.place || null, mttRemaining: st.mttRemaining, finished: !!st.finished, bankroll: app.getState().bankroll, refillCaptured: capRefill };
+  const ea = mttElimAudit(sess, sysLines, entry.entrants);
+  for (const b of ea.bad) errors.push('mttmini elim: ' + b);
+  for (const p of sync.problems) errors.push(`mttmini seat sync (${p.at}): ${p.key}`);
+  if (!sync.refills.length) errors.push('mttmini: no refill / seat change was observed');
+  if (!st.finished) errors.push('mttmini: tournament did not finish in budget');
+  const heroElim = ea.elims.find((e) => e.origin === 'local' && e.seat === 0);
+  if (heroElim && st.place && heroElim.place !== st.place) errors.push(`mttmini: hero place ${st.place} != elimination record ${heroElim.place}`);
+  const out = {
+    handsPlayed: st.handNo || 0, place: st.place || null, mttRemaining: st.mttRemaining, finished: !!st.finished,
+    bankroll: app.getState().bankroll, refillCaptured: capRefill, refills: st.refills || 0,
+    outsiderBusts: st.outsiderBusts || 0, finalTable: !!st.finalTable, eliminations: ea.elims.length, places: ea.places.slice(0, 20),
+    seatSync: { samples: sync.samples, afterHand: sync.afterHand || 0, problems: sync.problems.slice(0, 4), refills: sync.refills.slice(0, 6), identities: sync.identities.slice(0, 8) },
+  };
   await leaveTableFully(ctx);
   return out;
 }
@@ -899,32 +1082,39 @@ async function runMttDeep(ctx) {
   let maxHands = 0;
   const handTimes = [];
   let lastHand = -1;
+  const sync = { samples: 0, problems: [], final: null };
+  const auditSync = (forceFinal, mode = 'poll') => {
+    const snap = mttSeatSyncSnap(app, sess);
+    sync.samples += 1;
+    const quiet = !sess.pumping && sess.q.length === 0;
+    const ghosts = mode === 'after' || quiet;
+    const strict = mode === 'after' || (quiet && (() => { try { return !!sess.table.getState().handOver; } catch (e) { return false; } })());
+    const probs = mttSeatSyncProblems(snap, strict, ghosts);
+    for (const pr of probs) {
+      const key = pr + (strict ? ' [strict]' : '');
+      if (!sync.problems.some((x) => x.key === key)) sync.problems.push({ key, at: `h${sess.handNo}`, refills: sess.refills });
+    }
+    if (forceFinal) sync.final = snap.map((x) => `${x.seat}:${x.engineName}${x.engineLive ? '=' + x.engineStack : '(out)'};world=${x.worldName};hud=${x.hudName};av=${x.avatar ? 1 : 0};plate=${x.plateVisible ? 1 : 0}`);
+  };
+  { // G6: after every hand's result presentation the eliminated seats must be clean (no ghost avatar/plate/row)
+    const origEnd = sess.handlers.handEnd;
+    sess.handlers.handEnd = async (p, s, pre) => { const r = await origEnd(p, s, pre); sync.afterHand = (sync.afterHand || 0) + 1; auditSync(false, 'after'); return r; };
+  }
   const t0 = Date.now();
   while (Date.now() - t0 < 270000) {
     const s = app.getState().session;
     if (!s || s.closed) break;
     if (s.handNo !== lastHand) { lastHand = s.handNo; handTimes.push(Date.now() - t0); }
     if (s.handNo > maxHands) maxHands = s.handNo;
+    auditSync(false);
     if (s.finalTable && capFinal === 0) {
-      // slow the world down briefly, rebuild the table view cleanly, then capture the final table
-      sess.wTimeout = 1600; sess.paceScale = 0.4;
-      await delay(700);
-      try {
-        const w = app.store.world;
-        const gs = sess.table.getState();
-        if (w && typeof w.showTable === 'function') {
-          w.showTable(sess.room, sess.maxSeats);
-          w.setSeats(gs.seats.map((x, i) => (x && x.empty === false ? { name: x.name, avatarConfig: x.avatar || app.store.profile.avatar, flag: x.flag || 'gb', isHero: i === 0 } : null)));
-          w.setStacks(gs.seats.map((x) => (x && x.empty === false ? x.stack : null)));
-          w.setDealer(gs.button);
-          w.setActive(-1);
-          w.setSpeed(4);
-          if (typeof w.setPot === 'function') w.setPot(Number(gs.pot) || 0);
-        }
-      } catch (e) { /* capture still useful without the rebuild */ }
-      await delay(900);
-      await shot('mtt-final-table', 260);
       capFinal = 1;
+      // G6: NO manual world rebuild — the product itself must sync engine↔world↔HUD after every
+      // bust/refill. Verify at the final-table moment and capture the table as it really is.
+      sess.wTimeout = 1600; sess.paceScale = 0.4;
+      await delay(120);
+      auditSync(true);
+      await shot('mtt-final-table', 260);
       sess.setFastForward(0.02, 3);
     }
     if (s.finished) break;
@@ -940,15 +1130,23 @@ async function runMttDeep(ctx) {
     prizeTable: tour && tour.prizes ? tour.prizes.slice() : [], capFinal,
     msPerHand: handTimes.length > 1 ? Math.round((handTimes[handTimes.length - 1] - handTimes[0]) / (handTimes.length - 1)) : null,
   };
-  out.elimMessages = sysLines.filter((l) => !/^You finished/.test(l) && / finished \d+(st|nd|rd|th)/.test(l));
+  // G5: every elimination (external AND local bot) is processed once with identity / place / prize / origin
+  const ea = mttElimAudit(sess, sysLines, ENTRANTS);
+  out.elimMessages = ea.lines;
+  out.eliminations = ea.elims.length;
+  out.places = ea.places.slice(0, 30);
+  out.elimBad = ea.bad;
   out.joinMessages = sysLines.filter((l) => / joins the table\./.test(l));
   out.finalLine = sysLines.find((l) => /^Final table!/.test(l)) || null;
   out.sysTail = sysLines.slice(-5);
-  if (out.elimMessages.length !== out.outsiderBusts) errors.push(`mttdeep: ${out.elimMessages.length} elimination messages for ${out.outsiderBusts} outsider busts`);
+  out.seatSync = { samples: sync.samples, problems: sync.problems.slice(0, 6), final: sync.final };
+  for (const b of ea.bad) errors.push('mttdeep elim: ' + b);
+  for (const pr of sync.problems) errors.push(`mttdeep seat sync (${pr.at}): ${pr.key}`);
   if (out.joinMessages.length !== out.refills) errors.push(`mttdeep: ${out.joinMessages.length} join messages for ${out.refills} refills`);
   if (out.outsiderBusts === 0) errors.push('mttdeep: no outsider eliminations happened');
   if (out.refills === 0) errors.push('mttdeep: hero table was never refilled');
   if (!out.finalTable) errors.push('mttdeep: final table was not reached within ' + out.hands + ' hands');
+  if (out.finalTable && !sync.final) errors.push('mttdeep: no final-table seat snapshot was taken');
   if (!st.finished) {
     errors.push('mttdeep: hero did not finish within ' + out.hands + ' hands (place so far ' + (st.place || 'n/a') + ')');
     await leaveTableFully(ctx);
@@ -960,6 +1158,11 @@ async function runMttDeep(ctx) {
   out.place = st.place;
   out.placeLabel = (document.querySelector('.result-big .rb-place') || {}).textContent || null;
   out.prizeExpected = Math.round(((tour && tour.prizeFor(out.place)) || 0) * 100) / 100;
+  const heroElim = ea.elims.find((e) => e.origin === 'local' && e.seat === 0);
+  out.heroElimPlace = heroElim ? heroElim.place : null;
+  if (heroElim && heroElim.place !== out.place) errors.push(`mttdeep: hero place ${out.place} != elimination record ${heroElim.place}`);
+  if (!heroElim && out.place !== 1) errors.push(`mttdeep: hero finished ${out.place} without an elimination record`);
+  if (heroElim && Math.abs(heroElim.prize - out.prizeExpected) > 0.005) errors.push(`mttdeep: hero elimination prize ${heroElim.prize} != ${out.prizeExpected}`);
   const after = app.getState();
   out.bankAfter = after.bankroll;
   out.prizeReceived = Math.round((after.bankroll - (bank0 - entry.buyIn)) * 100) / 100;
@@ -988,6 +1191,385 @@ async function runMttDeep(ctx) {
     out.leftViaModal = true;
   } else { await leaveTableFully(ctx); out.leftViaModal = false; }
   out.bankFinal = app.getState().bankroll;
+  return out;
+}
+
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 'mttvideo' — Astra gap report §7 scenarios A–D against the real product (Electron, real world +
+// HUD + session). Deterministic decks via a Fisher-Yates inversion RNG so the video hands replay
+// exactly: A preflop all-in (10♦A♠ vs A♣3♣, pot 183,768), B royal flush (507,384 incl. 12.5K/25K,
+// ante 2.5K), C level change during a hand + win without showdown (75,000 → 554,884), D elimination
+// / refill + final table without any manual world rebuild.
+// ═════════════════════════════════════════════════════════════════════════════
+function mttVideoEntry(o) {
+  return {
+    id: 'mtt-video-' + (o.tag || 'x'), name: o.name || 'Video Test', variant: 'NLHE', variantName: "No Limit Hold'em",
+    buyIn: 0, entrants: o.entrants, seats: o.seats, startStack: o.startStack, levelSecs: o.levelSecs || 300,
+    blindSchedule: o.blindSchedule, structure: o.structure || 'normal', breakEveryLevels: o.breakEveryLevels || 0,
+    breakSecs: o.breakSecs || 300, breakSkip: o.breakSkip !== false, prizePool: 0, status: 'Test',
+  };
+}
+
+async function mttVideoStart(ctx, entry) {
+  const { app, waitFor } = ctx;
+  if (app.store.session && !app.store.session.closed) { try { await app.store.session.leave('switch'); } catch (e) { /* ignore */ } await delay(150); }
+  await app.enterTable({ kind: 'mtt', entry });
+  await waitFor(() => { const s = app.getState().session; return s && !s.closed; }, 25000, 'mttvideo session');
+  const sess = app.store.session;
+  sess.setTurbo(true);
+  sess.botThinkScale = 0.02;
+  clearTimeout(sess.nextHandTimer);
+  await delay(250);
+  return sess;
+}
+
+async function mttVideoWaitHand(ctx, sess, label = 'hand done') {
+  await ctx.waitFor(() => { let ov = false; try { ov = sess.table.getState().handOver; } catch (e) { ov = false; } return ov && !sess.pumping && sess.q.length === 0; }, 12000, label);
+  clearTimeout(sess.nextHandTimer);
+}
+
+async function runMttVideo(ctx) {
+  const { app, shot, waitFor, errors } = ctx;
+  app.dismissSplash();
+  await delay(200);
+  await ensureProfile(ctx);
+  const ec = await app.engineCheck();
+  if (!ec.ok || !ec.tournament) { errors.push('mttvideo: engine/tournament not available'); return {}; }
+  const out = { A: {}, B: {}, C: {}, D: {} };
+  const base = findMtt('mtt-1');
+  const sysOf = (sess) => { const lines = []; const o = sess.hud.chatLine.bind(sess.hud); sess.hud.chatLine = (k, w, t) => { if (k === 'sys') lines.push(String(t)); return o(k, w, t); }; return lines; };
+
+  // ── Scenario A: preflop all-in — 10♦A♠ vs A♣3♣, board J♣ J♠ 3♥ 6♦ 8♦, pot 183,768 ───────────
+  try {
+    const entry = mttVideoEntry({ tag: 'A', name: 'Video A', entrants: 5, seats: 5, startStack: 91884, levelSecs: 300,
+      blindSchedule: [{ level: 1, sb: 1, bb: 2, ante: 0, secs: 300 }] });
+    const sess = await mttVideoStart(ctx, entry);
+    const sysLines = sysOf(sess);
+    mttPuts(sess, [{ seat: 0, stack: 300000 }, { seat: 1, stack: 91884 }, { seat: 2, stack: 91884 }, { seat: 3, stack: 300000 }, { seat: 4, stack: 300000 }]);
+    const w = app.store.world;
+    const rec = hr2Recorder(w); rec.install(); rec.on = true;
+    const pops = [mttCard('Td'), mttCard('Ac'), mttCard('2c'), mttCard('7d'), mttCard('9h'),
+      mttCard('As'), mttCard('3c'), mttCard('2d'), mttCard('7h'), mttCard('9s'),
+      mttCard('Jc'), mttCard('Js'), mttCard('3h'), mttCard('6d'), mttCard('8d')];
+    sess.table.rng = mttShuffleRng(pops);
+    // bots: seat 3/4 fold, seat 1 (SB) shoves, seat 2 (BB) calls all-in; hero (button, first after 3/4) folds
+    sess.bots.get(1).bot.decide = (st, legal) => (legal.canRaise ? { action: 'raise', amount: legal.maxRaiseTo } : legal.canCall ? { action: 'call' } : { action: 'fold' });
+    sess.bots.get(2).bot.decide = (st, legal) => (legal.canCall ? { action: 'call' } : { action: 'fold' });
+    for (const s of [3, 4]) sess.bots.get(s).bot.decide = () => ({ action: 'fold' });
+    sess.heroAuto = () => ({ action: 'fold' });
+    sess.heroAutoDelay = 30;
+    let revealInfo = null, showdownInfo = null;
+    const origReveal = sess.handlers.reveal;
+    sess.handlers.reveal = async (p, s, pre) => {
+      const r = await origReveal(p, s, pre);
+      revealInfo = { publicReveals: (sess.publicReveals || []).length, board: (sess.board || []).length, banners: (sess.lastBanner ? 1 : 0), field: sess.mttFieldModel ? sess.mttFieldModel.totalRemaining() : null, seats: (p.seats || []).map((x) => `${x.seat}:${(x.cards || []).length}`), payloadKeys: Object.keys(p || {}).sort(), seatKeys: Object.keys((p.seats && p.seats[0]) || {}).sort() };
+      await shot('mttvideo-A-reveal', 120);
+      return r;
+    };
+    const origSd = sess.handlers.showdown;
+    sess.handlers.showdown = async (p, s, pre) => { const r = await origSd(p, s, pre); showdownInfo = { reveals: (sess.reveals || []).map((x) => `${x.seat}:${x.handName}`), banners: sess.lastBanner ? sess.lastBanner.text : null }; await shot('mttvideo-A-showdown', 80); return r; };
+    sess.startNextHand();
+    await mttVideoWaitHand(ctx, sess, 'A hand done');
+    rec.on = false; rec.uninstall();
+    const st = sess.table.getState();
+    const ops = rec.ops.slice();
+    const iReveal = ops.findIndex((o) => o.m === 'revealHole');
+    const iFlop = ops.findIndex((o) => o.m === 'dealBoard' && Array.isArray(o.args[0]) && o.args[0].length === 3);
+    const iAward = ops.findIndex((o) => o.m === 'awardPot');
+    const revealsBeforeFlop = ops.slice(0, iFlop < 0 ? ops.length : iFlop).filter((o) => o.m === 'revealHole').map((o) => o.args[0]).sort();
+    await shot('mttvideo-A-result', 260);
+    out.A = {
+      winInfo: w.winInfo, revealInfo, showdownInfo, revealsBeforeFlop, iReveal, iFlop, iAward,
+      finalStacks: st.seats.map((x) => x.stack), payouts: (ops.filter((o) => o.m === 'awardPot').map((o) => o.args)),
+      chatTail: sysLines.slice(-8), banner: sess.lastBanner ? sess.lastBanner.text : null,
+    };
+    if (!(w.winInfo && Math.round(w.winInfo.amount * 100) === 18376800)) errors.push(`mttvideo A: payout ${w.winInfo && w.winInfo.amount} != 183,768`);
+    if (!(w.winInfo && w.winInfo.winners && w.winInfo.winners.length === 1 && w.winInfo.winners[0] === 2)) errors.push(`mttvideo A: winner ${w.winInfo && w.winInfo.winners} != seat 2 (A♣3♣)`);
+    if (st.seats[2].stack !== 183768) errors.push(`mttvideo A: winner stack ${st.seats[2].stack} != 183,768`);
+    if (st.seats[1].stack !== 0) errors.push(`mttvideo A: loser stack ${st.seats[1].stack} != 0`);
+    if (!(revealInfo && revealInfo.board === 0)) errors.push('mttvideo A: cards were not public before the flop');
+    if (!(revealInfo && revealInfo.seats.length === 2)) errors.push('mttvideo A: reveal payload must carry the two live hands');
+    if (!(revealInfo && revealInfo.publicReveals === 2)) errors.push('mttvideo A: publicReveals not set on reveal');
+    if (!(revealInfo && revealInfo.field === 5)) errors.push(`mttvideo A: all-in player dropped from the field during the hand (${revealInfo && revealInfo.field})`);
+    if (!(iFlop >= 0 && iAward > iFlop)) errors.push('mttvideo A: payout not after the board');
+    if (revealsBeforeFlop.length !== 2) errors.push(`mttvideo A: ${revealsBeforeFlop.length} revealHole calls before the flop, expected 2 (${revealsBeforeFlop})`);
+    if (!/wins 183,768/.test(String(sess.lastBanner && sess.lastBanner.text))) errors.push(`mttvideo A: banner "${sess.lastBanner && sess.lastBanner.text}"`);
+    if (!(showdownInfo && showdownInfo.reveals.some((x) => /Two Pair/i.test(x)))) errors.push(`mttvideo A: showdown hand name missing (${showdownInfo && showdownInfo.reveals})`);
+    collectSessionErrors(sess, ctx.errors);
+    await leaveTableFully(ctx);
+    await delay(250);
+  } catch (e) { errors.push('mttvideo A: ' + ((e && e.stack) || e)); }
+
+  // ── Scenario B: royal flush — hero 240,692 → 507,384, opp 1,251,698 → 1,011,006 ──────────────
+  try {
+    const schedB = [{ level: 29, sb: 10000, bb: 20000, ante: 2000, secs: 300 }, { level: 30, sb: 12500, bb: 25000, ante: 2500, secs: 300 }];
+    const entry = mttVideoEntry({ tag: 'B', name: 'Video B', entrants: 5, seats: 5, startStack: 300000, levelSecs: 300, blindSchedule: schedB });
+    const sess = await mttVideoStart(ctx, entry);
+    const sysLines = sysOf(sess);
+    mttPuts(sess, [{ seat: 0, stack: 240692 }, { seat: 1, stack: 1251698 }, { seat: 2, stack: 181768 }, { seat: 3, stack: 134948 }, { seat: 4, stack: 64894 }]);
+    const w = app.store.world;
+    const rec = hr2Recorder(w); rec.install(); rec.on = true;
+    const pops = [mttCard('3c'), mttCard('2c'), mttCard('5d'), mttCard('6h'), mttCard('Ts'),
+      mttCard('Kd'), mttCard('2d'), mttCard('5h'), mttCard('6s'), mttCard('As'),
+      mttCard('4s'), mttCard('Ks'), mttCard('3h'), mttCard('Js'), mttCard('Qs')];
+    sess.table.rng = mttShuffleRng(pops);
+    for (const s of [2, 3, 4]) sess.bots.get(s).bot.decide = () => ({ action: 'fold' });
+    // opponent (seat 1, SB): calls preflop, check-calls flop, checks turn, bets 110,000 on the river, calls the all-in
+    sess.bots.get(1).bot.decide = (st, legal) => {
+      const street = (st && st.street) || '';
+      if (street === 'preflop') return legal.canCall ? { action: 'call' } : { action: legal.canCheck ? 'check' : 'fold' };
+      if (street === 'flop') return legal.canCheck ? { action: 'check' } : legal.canCall ? { action: 'call' } : { action: 'fold' };
+      if (street === 'turn') return { action: 'check' };
+      if (street === 'river') {
+        if (legal.canRaise && !(Number(st.currentBet) > 0)) return { action: 'raise', amount: 110000 };
+        return legal.canCall ? { action: 'call' } : { action: 'check' };
+      }
+      return { action: legal.canCheck ? 'check' : 'fold' };
+    };
+    sess.heroAuto = (legal, st) => {
+      const street = (st && st.street) || '';
+      if (street === 'preflop') return legal.canRaise ? { action: 'raise', amount: 40000 } : { action: legal.canCheck ? 'check' : 'fold' };
+      if (street === 'flop') return legal.canRaise ? { action: 'raise', amount: 55000 } : { action: legal.canCheck ? 'check' : 'fold' };
+      if (street === 'turn') return { action: legal.canCheck ? 'check' : 'fold' };
+      if (street === 'river') return legal.canRaise ? { action: 'raise', amount: Number(legal.maxRaiseTo) } : { action: legal.canCall ? 'call' : 'check' };
+      return { action: legal.canCheck ? 'check' : 'fold' };
+    };
+    sess.heroAutoDelay = 30;
+    const shown = [];
+    const snapHud = (at) => shown.push({ at, label: sess.hud.hero && sess.hud.hero.seatLabel, row: sess.hud.players && sess.hud.players[0] ? sess.hud.players[0].stack : null, result: sess.lastBanner ? sess.lastBanner.text : null });
+    for (const ev of ['turn', 'acted', 'street', 'reveal', 'showdown']) {
+      const orig = sess.handlers[ev];
+      sess.handlers[ev] = async (p, s, pre) => { const r = await orig(p, s, pre); snapHud(ev); if (ev === 'street' && s && s.street === 'turn' && !out.B._shotTurn) { out.B._shotTurn = 1; await shot('mttvideo-B-turn', 80); } if (ev === 'showdown') await shot('mttvideo-B-showdown', 90); return r; };
+    }
+    sess.startNextHand();
+    await mttVideoWaitHand(ctx, sess, 'B hand done');
+    rec.on = false; rec.uninstall();
+    const st = sess.table.getState();
+    const ops = rec.ops.slice();
+    const avg = ops.filter((o) => o.m === 'awardPot').map((o) => o.args[1] || o.args[0]);
+    const any97500 = ops.some((o) => o.m === 'awardPot' && Array.isArray(o.args[1]) && o.args[1].some((v) => Math.abs(Number(v) - 97500) < 1));
+    await shot('mttvideo-B-result', 300);
+    const beforeEnd = shown.filter((x) => !x.result);
+    out.B = {
+      winInfo: w.winInfo, finalStacks: st.seats.map((x) => x.stack), banner: sess.lastBanner ? sess.lastBanner.text : null,
+      heroCards: (sess.lastHand && sess.lastHand.heroCards || []).map(cardText), showdownHands: (sess.reveals || []).map((r) => `${r.seat}:${r.handName}`),
+      awards: avg, any97500, labelsBeforeEnd: beforeEnd.map((x) => `${x.at}:${x.row}`), labelAfter: sess.hud.hero && sess.hud.hero.seatLabel,
+      chatTail: sysLines.slice(-10),
+    };
+    if (!(w.winInfo && Math.round(w.winInfo.amount * 100) === 50738400)) errors.push(`mttvideo B: payout ${w.winInfo && w.winInfo.amount} != 507,384`);
+    if (!(w.winInfo && w.winInfo.winners && w.winInfo.winners.length === 1 && w.winInfo.winners[0] === 0)) errors.push(`mttvideo B: winner ${w.winInfo && w.winInfo.winners} != hero`);
+    if (st.seats[0].stack !== 507384) errors.push(`mttvideo B: hero final stack ${st.seats[0].stack} != 507,384`);
+    if (st.seats[1].stack !== 1011006) errors.push(`mttvideo B: opponent final stack ${st.seats[1].stack} != 1,011,006`);
+    if (any97500) errors.push('mttvideo B: a 97,500 payout animation happened (old ante+blinds bug)');
+    if (avg.length !== 1) errors.push(`mttvideo B: ${avg.length} awardPot calls, expected 1`);
+    if (!(sess.reveals || []).some((r) => r.seat === 0 && /royal/i.test(r.handName))) errors.push(`mttvideo B: hero hand name "${(sess.reveals || []).map((r) => r.handName)}" is not a royal flush`);
+    if (!/You win 507,384/.test(String(sess.lastBanner && sess.lastBanner.text))) errors.push(`mttvideo B: banner "${sess.lastBanner && sess.lastBanner.text}"`);
+    for (const x of beforeEnd) {
+      if (String(x.label).includes('507,384') || x.row === 507384) errors.push(`mttvideo B: final stack 507,384 was visible before handEnd (${x.at}: ${x.label})`);
+    }
+    if (!beforeEnd.length) errors.push('mttvideo B: no HUD snapshots were taken before handEnd');
+    collectSessionErrors(sess, ctx.errors);
+    await leaveTableFully(ctx);
+    await delay(250);
+  } catch (e) { errors.push('mttvideo B: ' + ((e && e.stack) || e)); }
+
+  // ── Scenario C: level change during a hand + win without showdown (75,000 → 554,884) ─────────
+  try {
+    // video level 30 in force (12.5K/25K +2.5K): raise to 50,000, four folds → 75,000, hero 554,884.
+    // The clock passes into level 31 while the hero is still to act → "Pending (31)".
+    const schedC = [{ level: 30, sb: 12500, bb: 25000, ante: 2500, secs: 300 }, { level: 31, sb: 15000, bb: 30000, ante: 3000, secs: 300 }];
+    const entry = mttVideoEntry({ tag: 'C', name: 'Video C', entrants: 5, seats: 5, startStack: 500000, levelSecs: 300, blindSchedule: schedC });
+    const sess = await mttVideoStart(ctx, entry);
+    const sysLines = sysOf(sess);
+    mttPuts(sess, [{ seat: 0, stack: 507384 }, { seat: 1, stack: 500000 }, { seat: 2, stack: 500000 }, { seat: 3, stack: 500000 }, { seat: 4, stack: 500000 }]);
+    const w = app.store.world;
+    const pops = [mttCard('2c'), mttCard('3c'), mttCard('4d'), mttCard('5h'), mttCard('8c'),
+      mttCard('2d'), mttCard('3d'), mttCard('4h'), mttCard('5s'), mttCard('8h'),
+      mttCard('9c'), mttCard('Tc'), mttCard('9d'), mttCard('Jd'), mttCard('Qd')];
+    sess.table.rng = mttShuffleRng(pops);
+    for (const s of [1, 2, 3, 4]) sess.bots.get(s).bot.decide = () => ({ action: 'fold' });
+    sess.heroAuto = null;
+    sess.pauseMttClock(); sess.mttClockBaseSecs = 280; sess.resumeMttClock();   // 20 s left in level 30
+    sess.refreshMttInfo(true);
+    let levelups = 0;
+    const onLevel = () => { levelups += 1; };
+    window.addEventListener('pkr:levelup', onLevel);
+    sess.startNextHand();
+    await waitFor(() => { const s = app.getState().session; return s && s.heroTurn; }, 15000, 'C hero turn');
+    await delay(120);
+    const panelBefore = (document.getElementById('hud-info-rows') || {}).textContent || '';
+    const timeLabel = (document.getElementById('act-time') || {}).textContent || '';
+    const timerBarWidth = (() => { const b = document.getElementById('act-timer-bar'); return b ? (b.style.transform || '') : null; })();
+    await shot('mttvideo-C-action', 60);
+    // the clock passes the level-30 boundary while the hero is still deciding
+    sess.pauseMttClock(); sess.mttClockBaseSecs = 305; sess.tick();
+    await delay(140);
+    const panelPending = (document.getElementById('hud-info-rows') || {}).textContent || '';
+    const activeMid = sess.mttActiveLevel && sess.mttActiveLevel.level;
+    await shot('mttvideo-C-pending', 80);
+    // hero raises to 50,000 through the real HUD slider + button
+    const slider = document.getElementById('act-slider');
+    if (slider) { slider.value = String(sess.legal.minRaiseTo); slider.dispatchEvent(new Event('input', { bubbles: true })); }
+    const raiseBtn = document.getElementById('act-raise');
+    const raiseLabel = raiseBtn ? (raiseBtn.textContent || '').trim() : '';
+    const sliderVal = slider ? Number(slider.value) : null;
+    if (raiseBtn) raiseBtn.click();
+    await mttVideoWaitHand(ctx, sess, 'C hand done');
+    const st1 = sess.table.getState();
+    const refundAfterHand1 = sess.lastRefund;
+    const winAfterHand1 = w.winInfo ? { amount: w.winInfo.amount, winners: w.winInfo.winners && w.winInfo.winners.slice() } : null;
+    await shot('mttvideo-C-result', 260);
+    const bannerC = sess.lastBanner ? sess.lastBanner.text : null;
+    const levelupsAfterHand1 = levelups;
+    // next hand: level 31 announced once, blinds 15K/30K (+3K)
+    sess.pauseMttClock(); sess.mttClockBaseSecs = 305;
+    sess.startNextHand();
+    await delay(360);
+    const panelAfter = (document.getElementById('hud-info-rows') || {}).textContent || '';
+    const noticeAfter = (document.getElementById('hud-notice') || {}).textContent || '';
+    const hudAfter = { title: (document.getElementById('hud-title') || {}).textContent || '', blinds: sess.blindsStr(), level: sess.mttActiveLevel && sess.mttActiveLevel.level,
+      titleFull: (document.querySelector('.hud-title') || {}).textContent || '' };
+    await shot('mttvideo-C-levelup', 90);
+    window.removeEventListener('pkr:levelup', onLevel);
+    clearTimeout(sess.nextHandTimer);
+    const lvl31Lines = sysLines.filter((l) => /^Level up! Level 31/.test(l));
+    out.C = {
+      winInfo: winAfterHand1, refund: refundAfterHand1, heroStack: st1.seats[0].stack, stacks: st1.seats.map((x) => x.stack),
+      banner: bannerC, panelBefore, panelPending, panelAfter, noticeAfter, hudAfter, timeLabel, timerBarWidth, raiseLabel, sliderVal,
+      levelups, levelupsAfterHand1, lvl31Lines, activeMid, chatTail: sysLines.slice(-8), heroCards: (sess.lastHand && sess.lastHand.heroCards || []).map(cardText),
+    };
+    if (!(winAfterHand1 && Math.round(winAfterHand1.amount * 100) === 7500000)) errors.push(`mttvideo C: payout ${winAfterHand1 && winAfterHand1.amount} != 75,000`);
+    if (refundAfterHand1 !== 25000) errors.push(`mttvideo C: refund ${refundAfterHand1} != 25,000`);
+    if (st1.seats[0].stack !== 554884) errors.push(`mttvideo C: hero stack ${st1.seats[0].stack} != 554,884`);
+    if (!/You win 75,000/.test(String(bannerC))) errors.push(`mttvideo C: banner "${bannerC}"`);
+    if (!/Next Level/.test(panelBefore)) errors.push('mttvideo C: info panel missing Next Level');
+    if (!/12\.5K \/ 25K \(\+2\.5K\)/.test(panelBefore)) errors.push('mttvideo C: active blinds not 12.5K / 25K (+2.5K)');
+    if (!/Pending \(31\)/.test(panelPending)) errors.push(`mttvideo C: "Pending (31)" not shown while the clock passed the level (panel: ${panelPending.slice(0, 160)})`);
+    if (!/12\.5K \/ 25K \(\+2\.5K\)/.test(panelPending)) errors.push('mttvideo C: active blinds changed mid-hand');
+    if (activeMid !== 30) errors.push(`mttvideo C: active level changed mid-hand to ${activeMid}`);
+    if (!/Time \(30\)|Time \(29\)|Time \(28\)/.test(timeLabel)) errors.push(`mttvideo C: clock label "${timeLabel}"`);
+    if (!/scaleX/.test(String(timerBarWidth))) errors.push(`mttvideo C: seat timer bar not updated (${timerBarWidth})`);
+    if (!/Raise to 50,000/.test(raiseLabel)) errors.push(`mttvideo C: raise button label "${raiseLabel}" (no $ on tournament chips)`);
+    if (sliderVal !== 50000) errors.push(`mttvideo C: slider min raise ${sliderVal} != 50000`);
+    if (levelupsAfterHand1 !== 0) errors.push(`mttvideo C: levelup event fired during/after hand 1 (${levelupsAfterHand1})`);
+    if (levelups !== 1) errors.push(`mttvideo C: levelup sound events ${levelups}, expected 1 (next hand only)`);
+    if (lvl31Lines.length !== 1) errors.push(`mttvideo C: ${lvl31Lines.length} level-up chat lines, expected 1`);
+    if (!/15K \/ 30K \(\+3K\)/.test(panelAfter)) errors.push(`mttvideo C: blinds after level-up not 15K / 30K (+3K): ${panelAfter.slice(0, 160)}`);
+    if (!/Level up! Level 31/.test(noticeAfter)) errors.push(`mttvideo C: level-up notice "${noticeAfter}"`);
+    collectSessionErrors(sess, ctx.errors);
+    await leaveTableFully(ctx);
+    await delay(250);
+  } catch (e) { errors.push('mttvideo C: ' + ((e && e.stack) || e)); }
+
+  // ── Scenario D: elimination / refill + final table (16 entrants, 10 seats), no manual rebuild ──
+  try {
+    const schedD = (base.blindSchedule || []).map((lv) => ({ ...lv, secs: 30 }));
+    const entry = mttVideoEntry({ tag: 'D', name: 'Video D', entrants: 16, seats: 10, startStack: 3000, levelSecs: 30, blindSchedule: schedD, structure: 'normal' });
+    const sess = await mttVideoStart(ctx, entry);
+    const sysLines = sysOf(sess);
+    mttPuts(sess, [{ seat: 0, stack: 1000000 }, { seat: 1, stack: 100 }]);
+    const w = app.store.world;
+    // hand 1: hero (AA) busts seat 1 (KK) — deterministic deck; seat 1 is SB (button = hero seat 0)
+    // explicit deal: order left of button = seats 1..9,0; round 1 then round 2
+    const deal = {
+      1: ['Kc', 'Kd'], 0: ['As', 'Ah'], 2: ['3c', '4d'], 3: ['5c', '6d'], 4: ['7c', '8d'], 5: ['9c', 'Tc'], 6: ['2c', '2d'], 7: ['3d', '3h'], 8: ['4c', '4h'], 9: ['5d', '5h'],
+    };
+    const popsD = [];
+    for (let round = 0; round < 2; round++) for (const seat of [1, 2, 3, 4, 5, 6, 7, 8, 9, 0]) popsD.push(mttCard(deal[seat][round]));
+    for (const c of ['6c', '8c', '9d']) popsD.push(mttCard(c));         // flop
+    popsD.push(mttCard('2h'));                                         // turn
+    popsD.push(mttCard('3s'));                                         // river
+    sess.table.rng = mttShuffleRng(popsD);
+    sess.bots.get(1).bot.decide = (st, legal) => (legal.canRaise ? { action: 'raise', amount: legal.maxRaiseTo } : legal.canCall ? { action: 'call' } : { action: 'fold' });
+    for (const s of [2, 3, 4, 5, 6, 7, 8, 9]) sess.bots.get(s).bot.decide = (st, legal) => (legal.canCheck ? { action: 'check' } : legal.canCall && legal.callAmount <= 20 ? { action: 'call' } : { action: 'fold' });
+    let firstCall = true;
+    sess.heroAuto = (legal, st) => {
+      if (firstCall && legal.canRaise) { firstCall = false; return { action: 'raise', amount: 100 }; }
+      if (firstCall && legal.canCall) { firstCall = false; return { action: 'call' }; }
+      return legal.canCall ? { action: 'call' } : legal.canCheck ? { action: 'check' } : { action: 'fold' };
+    };
+    sess.heroAutoDelay = 20;
+    sess.startNextHand();
+    await mttVideoWaitHand(ctx, sess, 'D hand 1 done');
+    const st1 = sess.table.getState();
+    const dbg1 = sess.getDebugState();
+    const snapAfterBust = mttSeatSyncSnap(app, sess);
+    const probsAfterBust = mttSeatSyncProblems(snapAfterBust, true);
+    await delay(150);
+    await shot('mttvideo-D-busted', 100);
+    // hand 2: refill takes the single vacated seat
+    sess.table.rng = mulberry32(4242);
+    sess.heroAuto = () => ({ action: 'fold' });
+    sess.heroAutoDelay = 20;
+    sess.startNextHand();
+    await delay(400);                         // world setSeats is async on first build; give it time
+    const snapRefill = mttSeatSyncSnap(app, sess);
+    const probsRefill = mttSeatSyncProblems(snapRefill, false);
+    const hudName2 = sess.hud.players[1] && sess.hud.players[1].name;
+    const engName2 = (() => { try { return sess.table.getState().seats[1].name; } catch (e) { return null; } })();
+    const worldName2 = snapRefill[1] && snapRefill[1].worldName;
+    if (!hudName2 || hudName2 !== engName2) errors.push(`mttvideo D refill: HUD name "${hudName2}" != engine "${engName2}"`);
+    if (worldName2 !== engName2) errors.push(`mttvideo D refill: world name "${worldName2}" != engine "${engName2}"`);
+    if (hudName2 === st1.seats[1].name) errors.push('mttvideo D refill: HUD still shows the busted player name');
+    await shot('mttvideo-D-refill', 100);
+    // fast-forward the tournament with the clock advancing one level per hand until the final table
+    sess.clockPerHand = 30;
+    sess.heroAuto = () => ({ action: 'fold' });
+    for (const s of [1, 2, 3, 4, 5, 6, 7, 8, 9]) { const b = sess.bots.get(s); if (b && b.bot) b.bot.decide = () => ({ action: 'fold' }); }
+    let hands = 1, finalSnap = null, probsFinal = [], fiveSnap = null, probsFive = [], five = 0;
+    while (hands < 45) {
+      await mttVideoWaitHand(ctx, sess, 'D wait ' + hands);
+      const dbg = sess.getDebugState();
+      if (!finalSnap && dbg.finalTable) {
+        const sn = mttSeatSyncSnap(app, sess);
+        probsFinal = mttSeatSyncProblems(sn, true);
+        finalSnap = sn.map((x) => `${x.seat}:${x.engineName}${x.engineLive ? '=' + x.engineStack : '(out)'};world=${x.worldName};hud=${x.hudName};av=${x.avatar ? 1 : 0};plate=${x.plateVisible ? 1 : 0}`);
+        out.D = out.D || {}; out.D._finalHeader = { sub: (document.getElementById('hud-sub') || {}).textContent || '', title: (document.getElementById('hud-title') || {}).textContent || '', pos: dbg.position };
+        await shot('mttvideo-D-finaltable', 180);
+      }
+      const alive = dbg.field ? dbg.field.localAlive : 0;
+      if (finalSnap && alive <= 5 && !fiveSnap) {
+        five = alive;
+        const sn = mttSeatSyncSnap(app, sess);
+        probsFive = mttSeatSyncProblems(sn, true);
+        fiveSnap = { alive, position: dbg.position, seats: sn.map((x) => `${x.seat}:${x.engineName}${x.engineLive ? '=' + x.engineStack : '(out)'};av=${x.avatar ? 1 : 0};plate=${x.plateVisible ? 1 : 0}`) };
+        await shot('mttvideo-D-five', 180);
+        break;
+      }
+      if (dbg.finished) break;
+      hands += 1;
+      sess.startNextHand();
+      await delay(60);
+    }
+    await mttVideoWaitHand(ctx, sess, 'D end');
+    const dbgD = sess.getDebugState();
+    const eaD = mttElimAudit(sess, sysLines, entry.entrants);
+    const finalHeader = (out.D && out.D._finalHeader) || null;
+    out.D = {
+      finalHeader,
+      hand1: { winner: w.winInfo, stacks: st1.seats.map((x) => x.stack), elims: dbg1.eliminations, probsAfterBust, snapAfterBust: snapAfterBust.map((x) => `${x.seat}:${x.engineName}${x.engineLive ? '' : '(out)'};world=${x.worldName};av=${x.avatar ? 1 : 0};plate=${x.plateVisible ? 1 : 0}`) },
+      refill: { refills: dbg1.refills, hudName2, engName2, worldName2, probsRefill, snapRefill: snapRefill.map((x) => `${x.seat}:${x.engineName}${x.engineLive ? '=' + x.engineStack : '(out)'};world=${x.worldName};hud=${x.hudName};av=${x.avatar ? 1 : 0};plate=${x.plateVisible ? 1 : 0}`) },
+      hands, finalTable: !!finalSnap, finalSnap, probsFinal, five, fiveSnap, probsFive,
+      finalTableLines: sysLines.filter((l) => /^Final table!/.test(l)), elimBad: eaD.bad, places: eaD.places.slice(0, 20),
+      field: dbgD.field, position: dbgD.position, refillsTotal: (dbgD && dbgD.refills) || 0, outsiderBusts: dbgD.outsiderBusts,
+    };
+    for (const p of probsAfterBust) errors.push('mttvideo D after bust: ' + p);
+    for (const p of probsRefill) errors.push('mttvideo D refill: ' + p);
+    for (const p of probsFinal) errors.push('mttvideo D final table: ' + p);
+    for (const p of probsFive) errors.push('mttvideo D five left: ' + p);
+    for (const b of eaD.bad) errors.push('mttvideo D elim: ' + b);
+    if (!(dbg1.eliminations || []).some((e) => e.origin === 'local' && e.seat === 1 && e.place === 16)) errors.push(`mttvideo D: forced local bust not recorded as 16th (${JSON.stringify(dbg1.eliminations)})`);
+    if (!finalSnap) errors.push('mttvideo D: final table was never reached');
+    if (out.D.finalTableLines.length !== 1) errors.push(`mttvideo D: ${out.D.finalTableLines.length} final-table announcements, expected 1`);
+    if (dbgD.outsiderBusts <= 0) errors.push('mttvideo D: no external eliminations occurred');
+    if (out.D.finalTableLines.length === 1 && !(out.D.refillsTotal >= 1)) errors.push('mttvideo D: no refill happened');
+    if (!fiveSnap) errors.push(`mttvideo D: never reached five survivors (alive ${dbgD.field && dbgD.field.localAlive})`);
+    collectSessionErrors(sess, ctx.errors);
+    await leaveTableFully(ctx);
+    await delay(250);
+  } catch (e) { errors.push('mttvideo D: ' + ((e && e.stack) || e)); }
+
   return out;
 }
 
@@ -3747,6 +4329,7 @@ export async function runTest(app) {
     else if (script === 'mttmini') extra = await runMttMini(ctx);
     else if (script === 'sngfinish') extra = await runSngFinish(ctx);
     else if (script === 'mttdeep') extra = await runMttDeep(ctx);
+    else if (script === 'mttvideo') extra = await runMttVideo(ctx);
     else if (script === 'checks') extra = await runChecks(ctx);
     else if (script === 'singleplayer') extra = await runSinglePlayer(ctx);
     else if (script === 'fidelity') extra = await runFidelity(ctx);

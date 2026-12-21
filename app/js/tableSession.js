@@ -5,7 +5,7 @@ import {
   store, emit, saveProfile, saveSettings, appendHand, getBankroll, addBankroll, log, normalizeVoice, normalizeAvatar, avatarGender,
 } from './store.js';
 import {
-  fmtMoney, fmtMoney2, fmtChips, fmtNum, fmtStakes, cardToStr, cardText, delay, clamp, toast, openModal, confirmDialog,
+  fmtMoney, fmtMoney2, fmtChips, fmtChipsShort, fmtCountdown, fmtNum, fmtStakes, cardToStr, cardText, delay, clamp, toast, openModal, confirmDialog,
 } from './ui/widgets.js';
 import { TableHud, EMOTES } from './ui/tableHud.js';
 import { heroStrength, loadEvaluator } from './ui/strength.js';
@@ -23,13 +23,13 @@ const CELEBRATE_EMOTES = new Set(['shipit', 'party', 'laugh']);   // only after 
 let ENG = null;
 export async function loadEngineModules(force = false) {
   if (ENG && !force) return ENG;
-  const res = { PokerTable: null, Bot: null, BOTS: null, SitAndGo: null, Tournament: null, VARIANTS: null, evaluator: null, errors: [] };
+  const res = { PokerTable: null, Bot: null, BOTS: null, SitAndGo: null, Tournament: null, MttField: null, VARIANTS: null, evaluator: null, errors: [] };
   try { const m = await import('./engine/table.js'); res.PokerTable = m.PokerTable || null; if (!res.PokerTable) res.errors.push('table.js: no PokerTable export'); } catch (e) { res.errors.push('table.js: ' + (e && e.message)); }
   try { const m = await import('./engine/bot.js'); res.Bot = m.Bot || null; } catch (e) { res.errors.push('bot.js: ' + (e && e.message)); }
   try { const m = await import('./engine/botData.js'); res.BOTS = Array.isArray(m.BOTS) ? m.BOTS : null; } catch (e) { res.errors.push('botData.js: ' + (e && e.message)); }
   try {
     const m = await import('./engine/tournament.js');
-    res.SitAndGo = m.SitAndGo || null; res.Tournament = m.Tournament || null;
+    res.SitAndGo = m.SitAndGo || null; res.Tournament = m.Tournament || null; res.MttField = m.MttField || null;
     res.payouts = m.payouts || null; res.SNG_SCHEDULE = m.SNG_SCHEDULE || null;
   } catch (e) { res.errors.push('tournament.js: ' + (e && e.message)); }
   try { const m = await import('./engine/variants.js'); res.VARIANTS = m.VARIANTS || null; } catch (e) { res.errors.push('variants.js: ' + (e && e.message)); }
@@ -150,6 +150,37 @@ export class TableSession {
     this.clockPerHand = 0;
     this.outsiderBusts = 0;
     this.refills = 0;
+    // ── G1: pot bookkeeping — chips already collected in the pot vs. chips in front of seats this street ──
+    this.potCollected = 0;        // world pot amount after the last collectBets / setPot
+    this.anteSum = 0;             // antes collected at the start of this hand
+    this.lastWinInfo = null;      // exact engine payout handed to world.awardPot
+    this.lastRefund = 0;          // unmatched raise that went back to a seat at hand end
+    // ── G2/G9: presentation snapshot ── (this.state is ONLY ever set from the event being presented)
+    this.prevHandNo = 0;
+    // ── G3: hero turn clock ──
+    this.heroTurnSeq = 0;
+    // ── G4/G5: tournament field model (entrants / survivors / local / outsiders / eliminations) ──
+    this.mttEntrants = 0;
+    this.mttFieldModel = null;
+    this.mttElims = [];
+    this.mttSettledHand = 0;
+    this.mttFinalTableAtHand = 0;
+    this.preHandStacks = [];
+    this.mttPlace = null;
+    this.lastPosition = null;
+    // ── G8/G18: tournament clock (play time, active hand level vs clock-planned level, breaks) ──
+    this.mttActiveLevel = null;
+    this.mttClockBaseSecs = 0;
+    this.mttClockRunFrom = 0;
+    this.mttBreak = { active: false, afterLevel: null, secs: 0, until: 0, remainingSecs: 0 };
+    this.mttBreakPending = null;
+    this.mttBreaksSeen = new Set();
+    this.mttBreakSkip = !!(cfg.mttEntry && cfg.mttEntry.breakSkip);
+    this.mttBreakTimer = null;
+    this.mttAnnouncedLevel = 0;
+    this._mttSig = '';
+    // ── G11: early public reveal (all-in) ──
+    this.publicReveals = [];
     // ── fidelity: voices + peek ────────────────────────────────────────────
     this.seatVoice = cfg.seatVoices || this.seatVoice || new Map();   // seat → voice id (m1..m8 / f1..f8)
     this.peeked = false;
@@ -164,12 +195,71 @@ export class TableSession {
       turn: (p, s, pre) => this.onTurn(p, s, pre),
       acted: (p, s, pre) => this.onActed(p, s, pre),
       street: (p, s, pre) => this.onStreet(p, s, pre),
+      reveal: (p, s, pre) => this.onReveal(p, s, pre),
       showdown: (p, s, pre) => this.onShowdown(p, s, pre),
       handEnd: (p, s, pre) => this.onHandEnd(p, s, pre),
       notEnoughPlayers: (p, s, pre) => this.onNotEnoughPlayers(p, s, pre),
     };
+    // MTT clock: play time runs from the start (frozen during breaks, see pauseMttClock/resumeMttClock)
+    this.mttClockBaseSecs = 0;
+    this.mttClockRunFrom = Date.now();
+    if (this.kind === 'mtt' && this.mtt) this.initMttField();
     this.bindHud();
     this.bindTable();
+  }
+
+  // ── G4/G5: tournament field ────────────────────────────────────────────────
+  initMttField() {
+    const seats = this.maxSeats;
+    const entrants = Math.max(Number(this.mtt && this.mtt.entrants) || 0, Number(this.mttEntry && this.mttEntry.entrants) || 0, seats, 2);
+    this.mttEntrants = entrants;
+    const FK = ENG && ENG.MttField;
+    if (FK) {
+      this.mttFieldModel = new FK({ entrants, seats, startStack: this.startStack, prizeFor: (place) => safe(() => Number(this.mtt.prizeFor(place)) || 0, 0) });
+    } else {
+      // minimal fallback (should not happen: loadEngineModules exposes MttField)
+      this.mttFieldModel = null;
+    }
+    const st = this.state || {};
+    if (this.mttFieldModel) {
+      this.mttFieldModel.initLocal(st.seats || []);
+      this.mttRemaining = this.mttFieldModel.outsiders;
+      this.mttFinalAnnounced = false;
+    }
+  }
+
+  mttField() {
+    if (this.mttFieldModel) return this.mttFieldModel.totalRemaining();
+    return this.aliveSeats().length + this.mttRemaining;
+  }
+
+  /** { place, of, entrants, estimate, finalTable } for the hero from the settled stacks. */
+  mttPosition() {
+    if (!this.mttFieldModel) return null;
+    const p = this.mttFieldModel.position(HERO);
+    this.lastPosition = p;
+    return p;
+  }
+
+  /** One settle per hand: update settled stacks + process local busts exactly once (G4/G5). */
+  mttSettleHand(handNo = this.handNo) {
+    if (!this.mttFieldModel) return [];
+    if (this.mttSettledHand === handNo) return [];
+    this.mttSettledHand = handNo;
+    const st = safe(() => this.table.getState()) || {};
+    const stacks = (st.seats || []).map((s) => (s && s.empty !== true ? Number(s.stack) || 0 : null));
+    const busts = this.mttFieldModel.settleHand({ stacks, preStacks: this.preHandStacks });
+    for (const e of busts) {
+      this.mttElims.push(e);
+      if (e.seat === HERO) continue;      // the hero's own finish is presented by finishTournament
+      const prizeTxt = e.prize > 0 ? ` — ${fmtMoney2(e.prize)}` : '';
+      const line = `${e.name} finished ${ordinal(e.place)}${prizeTxt}`;
+      this.hud.chatLine('sys', '', line);
+      this.hud.handHistoryLine(`<b>${e.name}</b> finished ${ordinal(e.place)}${prizeTxt}`);
+      if (this.hud.showNotice) this.hud.showNotice(line, 'gold');
+    }
+    this.mttRemaining = this.mttFieldModel.outsiders;
+    return busts;
   }
 
   // ── wiring ────────────────────────────────────────────────────────────────
@@ -211,7 +301,7 @@ export class TableSession {
       this.q.push({ type, p, snap, pre });
       this.pump();
     };
-    for (const ev of ['handStart', 'blinds', 'hole', 'turn', 'acted', 'street', 'showdown', 'handEnd', 'notEnoughPlayers']) {
+    for (const ev of ['handStart', 'blinds', 'hole', 'turn', 'acted', 'street', 'reveal', 'showdown', 'handEnd', 'notEnoughPlayers']) {
       try { t.on(ev, push(ev)); } catch (e) { log('table.on(' + ev + ') failed: ' + e.message); }
     }
   }
@@ -316,10 +406,14 @@ export class TableSession {
   dealer(line) { if (line) dealerVoice(line); }
   sayVoice(seat, base) { if (base) playerVoice(this.voiceOf(seat), base); }
   chipStr(v) { return this.cashLike ? fmtMoney2(v) : fmtChips(v); }
-  /** Hero stack label for the HUD hole-card panel: "Stack $5.00 · Seat 1" / "Stack: 1,500 · Seat 1". */
+  /**
+   * Hero stack label for the HUD hole-card panel: "Stack $5.00 · Seat 1" / "Stack: 1,500 · Seat 1".
+   * G2: reads the snapshot of the event being PRESENTED (this.state) — never the live engine, which may
+   * already be several streets/events ahead (e.g. an all-in run-out with final stacks).
+   */
   heroSeatLabel(withCards) {
-    const st = safe(() => this.table.getState());
-    const hero = st && st.seats ? st.seats[HERO] : null;
+    const st = this.state || {};
+    const hero = st.seats ? st.seats[HERO] : null;
     const stack = hero ? Number(hero.stack) || 0 : 0;
     const s = this.chipStr(stack);
     return (withCards ? `Stack ${s}` : `Stack: ${s}`) + ` · Seat ${HERO + 1}`;
@@ -330,7 +424,12 @@ export class TableSession {
       seatLabel: this.heroSeatLabel(this.heroCards.length > 0),
     });
   }
-  blindsStr(b = this.blinds) { return this.cashLike ? fmtStakes(b.sb, b.bb) : `${fmtChips(b.sb)}/${fmtChips(b.bb)}`; }
+  /** Tournament blinds: "10K / 20K (+2K)" (ante = 10% of BB); cash tables keep their $ stakes. */
+  blindsStr(b = this.blinds) {
+    if (this.cashLike) return fmtStakes(b.sb, b.bb);
+    const ante = Number(this.ante) || 0;
+    return `${fmtChipsShort(b.sb)} / ${fmtChipsShort(b.bb)}${ante > 0 ? ` (+${fmtChipsShort(ante)})` : ''}`;
+  }
   playerAt(seat) {
     const s = (this.state && this.state.seats && this.state.seats[seat]) || null;
     return { index: seat, name: (s && s.name) || this.seatNames[seat] || 'Player', flag: this.seatFlags[seat] || 'gb', stack: s ? s.stack : 0 };
@@ -339,10 +438,119 @@ export class TableSession {
   elapsedSecs() {
     // hand-based clock (tests): deterministic tournament time per hand
     if (this.clockPerHand > 0) return Math.max(0, (this.handNo || 0) * this.clockPerHand);
+    if (this.kind === 'mtt' || this.kind === 'sng') {
+      // G18: play time excludes breaks — the level clock is frozen while the session is on a break
+      const running = this.mttClockRunFrom > 0 && !(this.mttBreak && this.mttBreak.active);
+      const run = running ? ((Date.now() - this.mttClockRunFrom) / 1000) * (this.clockScale > 0 ? this.clockScale : 1) : 0;
+      return Math.max(0, this.mttClockBaseSecs + run);
+    }
     return Math.max(0, (Date.now() - this.t0) / 1000) * (this.clockScale > 0 ? this.clockScale : 1);
+  }
+  pauseMttClock() {
+    if (this.mttClockRunFrom > 0) {
+      this.mttClockBaseSecs += ((Date.now() - this.mttClockRunFrom) / 1000) * (this.clockScale > 0 ? this.clockScale : 1);
+      this.mttClockRunFrom = 0;
+    }
+  }
+  resumeMttClock() {
+    if (this.mttClockRunFrom === 0) this.mttClockRunFrom = Date.now();
+  }
+
+  // ── G8/G18: tournament clock, level pending, breaks ─────────────────────────
+  /** Snapshot of the tournament clock: clock-planned level, active hand level, next break, break state. */
+  mttClockState() {
+    const t = this.elapsedSecs();
+    const planned = this.mtt ? safe(() => this.mtt.currentLevel(t)) : null;
+    const br = this.mtt ? (safe(() => this.mtt.breakInfo(t, this.mttBreaksSeen)) || {}) : {};
+    const active = this.mttActiveLevel || (planned ? { level: planned.level, sb: planned.sb, bb: planned.bb, ante: planned.ante || 0 } : null);
+    const inBreak = !!this.mttBreak.active;
+    return {
+      t, planned, active, inBreak,
+      nextBreakInSecs: br.nextBreakInSecs != null ? br.nextBreakInSecs : null,
+      nextBreakAfterLevel: br.afterLevel != null ? br.afterLevel : null,
+      nextBreakSecs: br.secs || 0,
+      breakDue: br.nextBreakInSecs === 0 && br.afterLevel != null,
+      breakRemainingSecs: inBreak ? Math.max(0, Math.ceil((this.mttBreak.until - Date.now()) / 1000)) : 0,
+      breakAfterLevel: inBreak ? this.mttBreak.afterLevel : null,
+    };
+  }
+
+  /** G18: has the play clock reached a break boundary? Marks it seen; queues a break (or skips offline). */
+  mttCheckBreakDue() {
+    if (this.kind !== 'mtt' || !this.mtt || !Array.isArray(this.mtt.breaks) || !this.mtt.breaks.length) return false;
+    if (this.mttBreak.active || this.mttBreakPending) return false;
+    const cs = this.mttClockState();
+    if (!cs.breakDue || cs.nextBreakAfterLevel == null) return false;
+    const afterLevel = cs.nextBreakAfterLevel;
+    if (this.mttBreaksSeen.has(afterLevel)) return false;
+    this.mttBreaksSeen.add(afterLevel);
+    if (this.mttBreakSkip) {
+      this.hud.chatLine('sys', '', `Break after level ${afterLevel} — offline play continues.`);
+      return false;
+    }
+    this.mttBreakPending = { afterLevel, secs: cs.nextBreakSecs };
+    return true;
+  }
+
+  beginBreak() {
+    const p = this.mttBreakPending;
+    this.mttBreakPending = null;
+    if (!p || this.closed || this.finished) return;
+    const secs = Math.max(1, Math.min(3600, Math.round(Number(p.secs) || 300)));
+    this.pauseMttClock();
+    this.mttBreak = { active: true, afterLevel: p.afterLevel, secs, until: Date.now() + secs * 1000, remainingSecs: secs };
+    clearTimeout(this.nextHandTimer);
+    clearTimeout(this.mttBreakTimer);
+    this.mttBreakTimer = setTimeout(() => { if (!this.closed) this.endBreak(); }, secs * 1000 + 20);
+    this.hud.chatLine('sys', '', `Break — ${fmtCountdown(secs)} (after level ${p.afterLevel}).`);
+    this.hud.handHistoryLine(`<b>Break</b> after level ${p.afterLevel} (${fmtCountdown(secs)})`);
+    this.hud.showBetween({ sitOut: false, text: `Break · ${fmtCountdown(secs)} — the next hand starts when the break ends.` });
+    this._mttSig = '';
+    this.refreshMttInfo(true);
+  }
+
+  endBreak() {
+    if (!this.mttBreak.active) return;
+    clearTimeout(this.mttBreakTimer);
+    this.mttBreakTimer = null;
+    this.mttBreak = { active: false, afterLevel: null, secs: 0, until: 0, remainingSecs: 0 };
+    this.resumeMttClock();
+    this.hud.chatLine('sys', '', 'Break is over — play resumes.');
+    this._mttSig = '';
+    this.refreshMttInfo(true);
+    if (!this.closed && !this.finished && store.session === this) this.scheduleNextHand(this.pace(700));
+  }
+
+  /** Offline / manual: end a running break now (or cancel a pending one). */
+  skipBreak() {
+    if (this.mttBreak.active) { this.hud.chatLine('sys', '', 'Break skipped.'); this.endBreak(); return true; }
+    if (this.mttBreakPending) { this.mttBreakPending = null; return true; }
+    return false;
+  }
+
+  /** Refresh the tournament info panel/header when any clock value changed (called from tick / transitions). */
+  refreshMttInfo(force = false) {
+    if (this.closed || !this.hud) return;
+    if (this.kind === 'mtt' && this.mtt) {
+      const cs = this.mttClockState();
+      if (cs.planned) this.mttLevel = cs.planned;
+      const pos = this.mttPosition();
+      const sig = [cs.planned && cs.planned.level, cs.planned && cs.planned.nextInSecs, cs.nextBreakInSecs, cs.inBreak, cs.breakRemainingSecs,
+        pos && pos.place, pos && pos.of, pos && pos.estimate, this.blinds.sb, this.blinds.bb, this.ante,
+        this.mttActiveLevel && this.mttActiveLevel.level, this.handNo].join('|');
+      if (force || sig !== this._mttSig) {
+        this._mttSig = sig;
+        this.hud.setInfo(this.infoRows());
+        this.updateHeader();
+      }
+    } else if (this.kind === 'sng') {
+      this.hud.setInfo(this.infoRows());
+      this.updateHeader();
+    }
   }
 
   playerRows(activeSeat = -1) {
+    // G2/G9: always built from the presented snapshot (this.state), never from the live engine
     const st = this.state || {};
     const seats = st.seats || [];
     const rows = [];
@@ -366,9 +574,15 @@ export class TableSession {
     return rows;
   }
 
+  /** Seats with a live player, read from the presented snapshot; an all-in player (stack 0, status 'allin') still counts. */
   aliveSeats() {
-    const st = this.table.getState();
-    return (st.seats || []).filter((s) => s && !s.out && s.status !== 'out' && (Number(s.stack) || 0) > 0);
+    const st = this.state || safe(() => this.table.getState()) || {};
+    return (st.seats || []).filter((s) => s && s.empty !== true && !s.out && s.status !== 'out' && ((Number(s.stack) || 0) > 0 || s.status === 'allin'));
+  }
+  /** Local players still in the tournament (field model when present: includes a just-busted player until settled). */
+  localAliveCount() {
+    if (this.mttFieldModel) return this.mttFieldModel.localCount();
+    return this.aliveSeats().length;
   }
   activeOpponents() {
     const st = this.state || {};
@@ -380,6 +594,7 @@ export class TableSession {
     this.updateHeader();
     this.hud.setPlayers(this.playerRows(-1));
     this.hud.setInfo(this.infoRows());
+    if (this.kind === 'mtt' && this.mtt) this.refreshMttInfo(true);
     this.updateHeroPanel();
     this.hud.setHandNo(0);
     this.hud.chatLine('sys', '', `Welcome to ${this.tableName} — ${this.variantName}.`);
@@ -397,6 +612,18 @@ export class TableSession {
     this.nextHandTimer = setTimeout(() => { if (!this.closed) this.startNextHand(); }, Math.max(50, ms));
   }
 
+  /** G8: announce a new blind level once (chat + compact notice + existing levelup sound). */
+  announceLevelUp(lvl) {
+    if (!lvl) return;
+    const ante = Number(lvl.ante) || 0;
+    const bstr = `${fmtChips(Number(lvl.sb) || 0)}, ${fmtChips(Number(lvl.bb) || 0)}`;
+    const anteTxt = ante > 0 ? fmtChips(ante) : '0';
+    this.hud.chatLine('sys', '', `Level up! Level ${lvl.level}: Ante - ${anteTxt} · Blinds - ${bstr}`);
+    this.hud.handHistoryLine(`<b>Level up!</b> Level ${lvl.level}: Ante ${anteTxt}, Blinds ${bstr}`);
+    if (this.hud.showNotice) this.hud.showNotice(`Level up! Level ${lvl.level} · Blinds ${this.blindsStr()}`, 'gold', 3600);
+    emit('levelup');
+  }
+
   applyBlinds() {
     let lvl = null;
     if (this.kind === 'sng' && this.sng) {
@@ -404,28 +631,41 @@ export class TableSession {
       lvl = safe(() => this.sng.levelForHand(nextHand));
       if (lvl) {
         this.sngLevel = lvl;
-        const changed = !this.blinds || lvl.sb !== this.blinds.sb || lvl.bb !== this.blinds.bb;
-        this.blinds = { sb: lvl.sb, bb: lvl.bb };
-        this.ante = lvl.ante || 0;
+        const changed = !this.blinds || lvl.sb !== this.blinds.sb || lvl.bb !== this.blinds.bb || (Number(lvl.ante) || 0) !== (Number(this.ante) || 0);
         if (changed && this.handNo > 0) {
-          try { this.table.setBlinds({ sb: lvl.sb, bb: lvl.bb }, lvl.ante || 0); } catch (e) { this.err('setBlinds', e); }
-          this.hud.chatLine('sys', '', `Blinds are now ${this.blindsStr()}. Level ${lvl.level || ''}`);
-          emit('levelup');
+          this.blinds = { sb: lvl.sb, bb: lvl.bb };
+          this.ante = lvl.ante || 0;
+          try { this.table.setBlinds({ sb: lvl.sb, bb: lvl.bb }, this.ante); } catch (e) { this.err('setBlinds', e); }
+          this.announceLevelUp(lvl);
         } else if (changed && this.handNo === 0) {
-          // first hand uses the table's initial blinds
-          this.blinds = { sb: this.blinds.sb, bb: this.blinds.bb };
+          this.blinds = { sb: lvl.sb, bb: lvl.bb };
+          this.ante = lvl.ante || 0;
         }
       }
     } else if (this.kind === 'mtt' && this.mtt) {
       lvl = safe(() => this.mtt.currentLevel(this.elapsedSecs()));
       if (lvl) {
-        const changed = !this.blinds || lvl.sb !== this.blinds.sb || lvl.bb !== this.blinds.bb;
-        this.blinds = { sb: lvl.sb, bb: lvl.bb };
-        this.ante = lvl.ante || 0;
-        if (changed && this.handNo > 0) {
-          try { this.table.setBlinds({ sb: lvl.sb, bb: lvl.bb }, lvl.ante || 0); } catch (e) { this.err('setBlinds', e); }
-          this.hud.chatLine('sys', '', `Blinds are now ${this.blindsStr()}. Level ${lvl.level}`);
-          emit('levelup');
+        const first = this.handNo === 0 || !this.mttActiveLevel;
+        const newAnte = Number(lvl.ante) || 0;
+        // G8: an ante-only change is a level change too
+        const changed = !this.blinds || lvl.sb !== this.blinds.sb || lvl.bb !== this.blinds.bb || newAnte !== (Number(this.ante) || 0);
+        if (first) {
+          this.blinds = { sb: lvl.sb, bb: lvl.bb };
+          this.ante = newAnte;
+          this.mttActiveLevel = { level: lvl.level, sb: lvl.sb, bb: lvl.bb, ante: newAnte };
+          this.mttAnnouncedLevel = Math.max(this.mttAnnouncedLevel, lvl.level || 1);
+        } else if (changed) {
+          this.blinds = { sb: lvl.sb, bb: lvl.bb };
+          this.ante = newAnte;
+          try { this.table.setBlinds({ sb: lvl.sb, bb: lvl.bb }, this.ante); } catch (e) { this.err('setBlinds', e); }
+          this.mttActiveLevel = { level: lvl.level, sb: lvl.sb, bb: lvl.bb, ante: newAnte };
+          if ((lvl.level || 0) > this.mttAnnouncedLevel) {
+            this.mttAnnouncedLevel = lvl.level || 0;
+            this.announceLevelUp(lvl);
+          }
+        } else {
+          this.mttActiveLevel = { level: lvl.level, sb: lvl.sb, bb: lvl.bb, ante: newAnte };
+          if ((lvl.level || 0) > this.mttAnnouncedLevel) { this.mttAnnouncedLevel = lvl.level || 0; this.announceLevelUp(lvl); }
         }
         this.mttLevel = lvl;
         this.mttLevelIdx = lvl.level;
@@ -437,6 +677,12 @@ export class TableSession {
     if (this.closed || this.finished) return;
     if (this.sitOut) { this.hud.showBetween({ sitOut: true }); return; }
     if (store.session !== this) return;
+    // G18: a break that came due runs between hands — the running hand has just finished; no new deal
+    if (this.kind === 'mtt' && this.mtt) {
+      this.mttCheckBreakDue();
+      if (this.mttBreakPending) { this.beginBreak(); return; }
+      if (this.mttBreak.active) return;
+    }
     this.applyBlinds();
     if (this.cashLike) this.cashTopUpBots();
     if (this.isLanHost) { this.lanPruneGone(); this.lanRefillBots(); this.lanTopUpClients(); }
@@ -446,8 +692,11 @@ export class TableSession {
       this.mttRefillTable();
     }
     const st = safe(() => this.table.getState());
-    const hero = st && st.seats ? st.seats[HERO] : null;
+    const seatsPre = (st && st.seats) || [];
+    const hero = seatsPre[HERO];
     this.preHandHeroStack = hero ? Number(hero.stack) || 0 : 0;
+    // G4/G5: stacks before the blinds of this hand — tie-break basis for simultaneous busts
+    this.preHandStacks = seatsPre.map((s) => (s && s.empty !== true ? Number(s.stack) || 0 : null));
     this.heroFolded = false;
     try {
       this.table.startHand();
@@ -494,11 +743,17 @@ export class TableSession {
     await this.clearHandForNewHand();
     const st = snap || this.table.getState();
     this.state = st;
+    this.prevHandNo = this.handNo;
     this.handNo = p.handNo || this.handNo + 1;
     this.heroStackStart = this.preHandHeroStack;
     // clear any chips that stayed in front of seats (legacy fallback for worlds without clearHand)
     for (const seat of Array.from(this.streetBets.keys())) await this.w('bet', seat, 0);
     this.streetBets.clear();
+    // G1: pot bookkeeping resets with the hand
+    this.potCollected = 0;
+    this.anteSum = 0;
+    this.lastRefund = 0;
+    this.publicReveals = [];
     this.botHoles.clear();
     this.reactUsed = new Map();   // QA issue 3a: bots never repeat a chat line / emote within one hand
     this.board = [];
@@ -522,13 +777,28 @@ export class TableSession {
     this.updateHeroPanel();
   }
 
+  /**
+   * G1: antes are collected into the pot BEFORE the blinds are shown; the street-bet map only ever holds
+   * real street bets (SB / BB / call / raise), never the ante. So the SB seat shows 12,500 (not 15,000)
+   * and the BB seat 25,000 (not 27,500), and the world pot after the antes is the ante total.
+   */
   async onBlinds(p, snap) {
     const posts = (p.posts || []).slice();
-    for (const post of posts) {
+    const antes = posts.filter((x) => x && x.kind === 'ante' && x.seat != null && (Number(x.amount) || 0) > 0);
+    const blinds = posts.filter((x) => x && x.kind !== 'ante' && x.seat != null && x.kind != null);
+    if (antes.length) {
+      // push every ante to the bet spot in parallel, then sweep them into the pot together
+      await Promise.all(antes.map((a) => this.w('bet', a.seat, Number(a.amount) || 0)));
+      await this.w('collectBets');
+      this.anteSum = Math.round(antes.reduce((s, a) => s + (Number(a.amount) || 0), 0) * 100) / 100;
+      this.potCollected = this.anteSum;
+      await this.w('setPot', this.potCollected);
+    }
+    for (const post of blinds) {
       if (this.closed) return;
-      if (post == null || post.seat == null) continue;
-      const prev = this.streetBets.get(post.seat) || 0;
-      const next = Math.round((prev + (Number(post.amount) || 0)) * 100) / 100;
+      const amt = Math.round((Number(post.amount) || 0) * 100) / 100;
+      if (amt <= 0) continue;
+      const next = Math.round(((this.streetBets.get(post.seat) || 0) + amt) * 100) / 100;
       this.streetBets.set(post.seat, next);
       await this.w('bet', post.seat, next);
     }
@@ -577,20 +847,27 @@ export class TableSession {
     if (seat === HERO) {
       this.heroFolded = false;
       if (!this.heroTurnSpoke) { this.heroTurnSpoke = true; this.dealer('d_your_turn'); }
+      // G3: initialise the waiting action BEFORE the clock starts — startHeroTimer ticks immediately and
+      // used to stop itself because waitingHero was still empty. The original deadline is kept so a
+      // rejected action restarts the clock with the SAME deadline.
+      const deadline = Date.now() + HERO_TIME_MS;
+      this.heroDeadline = deadline;
+      this.heroTurnSeq += 1;
+      const turnSeq = this.heroTurnSeq;
+      const waitP = new Promise((res) => { this.waitingHero = res; });
       this.hud.showAction(legal, st);
-      this.heroDeadline = Date.now() + HERO_TIME_MS;
-      this.startHeroTimer(this.heroDeadline);
+      this.startHeroTimer(deadline, turnSeq);
       if (typeof this.heroAuto === 'function' && !this.sitOut) {
         clearTimeout(this.heroAutoTimer);
         this.heroAutoTimer = setTimeout(() => {
-          if (this.closed || !this.waitingHero) return;
+          if (this.closed || !this.waitingHero || this.heroTurnSeq !== turnSeq) return;
           let d = null;
           try { d = this.heroAuto(legal, st); } catch (e) { this.err('heroAuto', e); }
           if (!d) d = { action: legal.canCheck ? 'check' : 'fold' };
           this.heroAct(d.action, d.amount);
         }, Math.max(10, this.heroAutoDelay || 0));
       }
-      await new Promise((res) => { this.waitingHero = res; });
+      await waitP;
       this.actorsTurn = -1;
       clearTimeout(this.heroAutoTimer);
       this.stopHeroTimer();
@@ -815,7 +1092,9 @@ export class TableSession {
     this.prevBoardLen = this.board.length;
     for (const c of newCards) this.dealer('c_' + cardToStr(c));
     this.dealer(p.street === 'flop' ? 'd_flop' : p.street === 'turn' ? 'd_turn' : p.street === 'river' ? 'd_river' : '');
-    await this.w('setPot', Number(st.pot) || 0);
+    const potNow = Number(st.pot) || 0;
+    await this.w('setPot', potNow);
+    this.potCollected = potNow;
     const nm = { flop: 'FLOP', turn: 'TURN', river: 'RIVER' }[p.street] || String(p.street || '').toUpperCase();
     const boardTxt = this.board.map((c) => cardText(c)).join(' ');
     this.hud.chatLine('sys', '', `*** ${nm} *** [${boardTxt}]`);
@@ -838,8 +1117,27 @@ export class TableSession {
     return list;
   }
 
-  async onShowdown(p, snap) {
+  /**
+   * G11: public reveal — the engine emits this once no further betting decision is possible (everyone
+   * still in the hand is all-in, or only one player has chips). Cards go face-up BEFORE the flop;
+   * hand evaluation, winner and payout stay hidden until showdown / handEnd.
+   */
+  async onReveal(p, snap) {
     if (snap) this.state = snap;
+    const seats = (p && p.seats) || [];
+    this.publicReveals = seats.map((r) => ({ seat: Number(r.seat), cards: (r.cards || []).slice() }));
+    for (const r of this.publicReveals) {
+      if (this.closed) return;
+      if (r.seat === HERO) continue;
+      await this.w('revealHole', r.seat, r.cards.slice());
+      this.nowait('act', r.seat, 'show');
+    }
+    this.hud.setPlayers(this.playerRows(-1));
+  }
+
+  async onShowdown(p, snap) {
+    // G2: the engine has already paid the winners in the showdown snapshot. Present from the previous
+    // snapshot (the river that was just shown) and do NOT release final stacks until handEnd.
     const reveals = p.reveals || [];
     this.showdownAt = Date.now();
     this.dealer('d_showdown');
@@ -847,14 +1145,18 @@ export class TableSession {
     // QA issue 1: no size guard — collectBets is a no-op when nothing is out there, and a guarded call can
     // desync from the world (that is exactly how the river bet labels survived into the next hand).
     await this.w('collectBets');
+    let betSum = 0;
+    for (const v of this.streetBets.values()) betSum += Number(v) || 0;
+    this.potCollected = Math.round((this.potCollected + Math.round(betSum * 100) / 100) * 100) / 100;
     this.streetBets.clear();
     this.reveals = reveals.map((r) => ({
       seat: r.seat,
       cards: (r.cards || this.botHoles.get(r.seat) || []).slice(),
       handName: (r.hand && r.hand.name) || '',
     }));
+    const alreadyRevealed = new Set((this.publicReveals || []).map((r) => r.seat));
     for (const r of this.reveals) {
-      if (r.seat === HERO) continue;
+      if (r.seat === HERO || alreadyRevealed.has(r.seat)) continue;   // G11: already turned face-up by the early reveal
       await this.w('revealHole', r.seat, r.cards);
       this.nowait('act', r.seat, 'show');
     }
@@ -901,18 +1203,62 @@ export class TableSession {
 
     // fold-out endings / showdown: the last bets may still be in front of the seats — always collect them
     // (QA issue 1: unconditional; collectBets returns at once when there are no bets).
+    // G1: the payout uses the EXACT engine amounts. The visible pot (collected + street bets still in
+    // front of seats) may be larger than the sum of the winners' amounts when the engine refunded an
+    // unmatched raise (four folds after a raise): animate that refund back, collect, then pin the world
+    // pot to the engine award total so awardPot can only pay what the engine says.
+    let betSum = 0;
+    for (const v of this.streetBets.values()) betSum += Number(v) || 0;
+    betSum = Math.round(betSum * 100) / 100;
+    const visiblePot = Math.round((this.potCollected + betSum) * 100) / 100;
+    const awardTotal = Math.round(winAmounts.reduce((a, b) => a + b, 0) * 100) / 100;
+    const refund = Math.max(0, Math.round((visiblePot - awardTotal) * 100) / 100);
+    this.lastRefund = refund > 0.004 ? refund : 0;
+    if (this.lastRefund > 0) {
+      // unique highest street bet owns the unmatched part
+      let topSeat = null, topAmt = -1, second = 0, tied = false;
+      for (const [seat, v] of this.streetBets) {
+        const a = Number(v) || 0;
+        if (a > topAmt + 1e-9) { second = topAmt < 0 ? 0 : topAmt; topAmt = a; topSeat = seat; tied = false; }
+        else if (Math.abs(a - topAmt) <= 1e-9) { tied = true; }
+        else if (a > second) second = a;
+      }
+      if (topSeat != null && !tied && topAmt > 0) {
+        const matched = Math.max(0, Math.round((topAmt - this.lastRefund) * 100) / 100);
+        const w = store.world;
+        if (store.worldAvailable && w && typeof w.refundBet === 'function') {
+          await this.w('refundBet', topSeat, matched);
+        } else {
+          // older world: at least fix the bet label; collectBets + setPot(awardTotal) below keep the amounts exact
+          await this.w('bet', topSeat, matched);
+        }
+        this.streetBets.set(topSeat, matched);
+      }
+    }
     await this.w('collectBets');
     this.streetBets.clear();
+    this.potCollected = 0;
+    await this.w('setPot', awardTotal);
     // REVIEW (Astra #3): hand the per-winner amounts to the world (side pots, odd chips, uncalled refunds) when the
     // world's awardPot accepts them; older worlds get just the seat list (feature-detect via arity).
     await this.awardPotWithAmounts(winSeats, winAmounts);
+    this.lastWinInfo = { amount: awardTotal, seats: winSeats.slice(), amounts: winAmounts.slice(), refund: this.lastRefund, visiblePot };
     await this.w('setStacks', stacks);
     this.nowait('setActive', -1);
+    // G9: the player list, hero panel, seat stacks and active seat all come from the SAME final hand snapshot
+    // (st: final stacks, bet 0, folded flags) — no stale $3.70 in the list while the seat shows $6.40.
+    this.hud.setPlayers(this.playerRows(-1));
     this.updateHeroPanel();
     for (const s of winSeats) { this.nowait('act', s, 'win'); this.nowait('setStatus', s, 'winner'); }
     for (const s of st.seats) {
       if (!s || winSeats.includes(s.index) || winSeats.includes(st.seats.indexOf(s))) continue;
       if (!s.folded && !s.out && (Number(s.stack) || 0) > 0) this.nowait('act', s.index, 'lose');
+    }
+    // G4/G5: settle the tournament hand (updated settled stacks, busts with exact place/prize) — the
+    // position row and elimination announcements are released with the result.
+    if (this.kind === 'mtt') {
+      this.mttSettleHand(this.handNo);
+      this.refreshMttInfo(true);
     }
 
     const heroNow = Number(stacks[HERO]);
@@ -1003,6 +1349,9 @@ export class TableSession {
       if (this.checkSngEnd()) return;
     } else if (this.kind === 'mtt') {
       if (this.mttAfterHand()) return;
+      // G18: a break that became due runs now that the hand is over (before any next hand is scheduled)
+      this.mttCheckBreakDue();
+      if (this.mttBreakPending) { this.beginBreak(); return; }
     }
     this.hud.showBetween({ sitOut: false });
     this.scheduleNextHand(this.pace(3200 + Math.floor(this.rngPace() * 800)));
@@ -1049,17 +1398,24 @@ export class TableSession {
   }
 
   // ── hero turn / actions ──────────────────────────────────────────────────
-  startHeroTimer(deadline) {
+  /**
+   * G3: the hero's 30 s clock. Ticks immediately (so the bar + "Time (30)" show at once), counts down to
+   * the deadline, then auto-checks when that is free (else folds) EXACTLY once.
+   */
+  startHeroTimer(deadline, turnSeq = this.heroTurnSeq) {
     this.stopHeroTimer();
+    const hd = Number.isFinite(Number(deadline)) ? Number(deadline) : this.heroDeadline;
     const tick = () => {
-      if (this.closed || !this.waitingHero) { this.stopHeroTimer(); return; }
-      const left = deadline - Date.now();
+      if (this.closed || !this.waitingHero || this.heroTurnSeq !== turnSeq) { this.stopHeroTimer(); return; }
+      const left = hd - Date.now();
       const frac = clamp(left / HERO_TIME_MS, 0, 1);
-      this.hud.setTimer(frac, frac < 0.25);
+      this.hud.setTimer(frac, frac < 0.25, Math.max(0, Math.ceil(left / 1000)));
       if (left <= 0) {
         this.stopHeroTimer();
-        const l = this.legal || {};
-        this.heroAct(l.canCheck ? 'check' : 'fold');
+        if (!this.waitingHero || this.heroTurnSeq !== turnSeq) return;
+        const l = this.legal || safe(() => this.table.legalFor(HERO)) || {};
+        const auto = l.canCheck ? 'check' : (l.canFold ? 'fold' : (l.canCall ? 'call' : 'check'));
+        this.heroAct(auto);
       }
     };
     this.heroTimer = setInterval(tick, 100);
@@ -1093,8 +1449,10 @@ export class TableSession {
       this.table.act(HERO, action, amount);
     } catch (e) {
       this.err('heroAct(' + action + ')', e);
-      this.waitingHero = res; // keep waiting; UI will re-enable
+      // G3: rejected action → keep waiting and restart the clock with the ORIGINAL deadline
+      this.waitingHero = res;
       this.hud.showAction(legal, this.state);
+      this.startHeroTimer(this.heroDeadline, this.heroTurnSeq);
       return false;
     }
     this.hud.showWaiting('the table');
@@ -1474,6 +1832,8 @@ export class TableSession {
         payload = { seat: src.seat, action: src.action, amount: src.amount, toAmount: src.toAmount, allIn: !!src.allIn };
       } else if (type === 'street') {
         payload = { street: src.street, board: (src.board || []).slice() };
+      } else if (type === 'reveal') {
+        payload = { reason: src.reason || 'allin', seats: (src.seats || []).map((r) => ({ seat: r.seat, cards: (r.cards || []).slice() })) };
       } else if (type === 'showdown') {
         payload = {
           reveals: (src.reveals || []).map((r) => ({ seat: r.seat, cards: (r.cards || []).slice(), hand: r.hand ? { name: r.hand.name } : undefined })),
@@ -1700,43 +2060,85 @@ export class TableSession {
     try { this.leave('lanEmpty'); } catch (e) { /* ignore */ }
   }
 
+  /**
+   * G6: push the engine seats to the world (avatars, name plates, stacks) and — when asked — refresh the
+   * HUD list/hero panel from the same state. Seats without a live player (empty / out) are passed as null
+   * so the world removes the avatar and hides the name plate (no ghost "$0" above a refilled seat).
+   */
   refreshSeatsInWorld() {
     const st = safe(() => this.table.getState()) || {};
     const seats = st.seats || [];
     const world = store.world;
-    if (!store.worldAvailable || !world || typeof world.setSeats !== 'function') return;
+    if (!store.worldAvailable || !world) return;
     try {
       const prof = store.profile || {};
-      world.setSeats(seats.map((s, i) => (s && s.empty !== true && s.status !== 'out'
-        ? { name: s.name || this.seatNames[i] || '', avatarConfig: s.avatar || (i === HERO ? (prof.avatar || null) : null), flag: this.seatFlags[i] || s.flag || 'gb', isHero: i === HERO }
-        : null)));
-      if (typeof world.setStacks === 'function') world.setStacks(seats.map((s) => (s && s.empty !== true ? Number(s.stack) || 0 : null)));
+      const liveSeat = (s) => !!(s && s.empty !== true && !s.out && s.status !== 'out' && s.name);
+      if (typeof world.setSeats === 'function') {
+        world.setSeats(seats.map((s, i) => (liveSeat(s)
+          ? { name: s.name || this.seatNames[i] || '', avatarConfig: s.avatar || (i === HERO ? (prof.avatar || null) : null), flag: this.seatFlags[i] || s.flag || 'gb', isHero: i === HERO }
+          : null)));
+      }
+      if (typeof world.setStacks === 'function') world.setStacks(seats.map((s) => (liveSeat(s) ? Number(s.stack) || 0 : null)));
     } catch (e) { log('refreshSeatsInWorld: ' + (e && e.message)); }
   }
 
+  /** G6: sync world seats + HUD list + hero panel + info from the current (settled) state. */
+  syncSeatsWithState(withHud = true) {
+    this.refreshSeatsInWorld();
+    if (!withHud) return;
+    this.hud.setPlayers(this.playerRows(-1));
+    this.updateHeroPanel();
+    this.refreshMttInfo(true);
+  }
+
   // ── vaults: tournaments ──────────────────────────────────────────────────
-  /** Returns how many outsiders busted (announces them). Decrements mttRemaining. */
+  /** External busts since the last call (each processed once: identity, place, prize, origin 'outside'). */
   mttOutsideBusts() {
-    if (!this.mtt || this.mttRemaining <= 0) return 0;
+    if (!this.mtt) return 0;
+    const fm = this.mttFieldModel;
+    if (!fm) {
+      // legacy fallback (no field model): old behaviour
+      if (this.mttRemaining <= 0) return 0;
+      let k = 0;
+      try { if (typeof this.mtt.outsideEliminations === 'function') k = Number(this.mtt.outsideEliminations(this.handNo, this.mttRemaining)) || 0; } catch (e) { this.err('outsideEliminations', e); }
+      if (!Number.isFinite(k) || k < 0) k = 0;
+      k = Math.min(k, this.mttRemaining);
+      const paid = Number(this.mtt.paidPlaces) || 0;
+      for (let i = 0; i < k; i++) {
+        const place = this.mttRemaining;
+        this.mttRemaining -= 1;
+        this.outsiderBusts += 1;
+        let prize = 0;
+        if (paid && place <= paid) prize = safe(() => Number(this.mtt.prizeFor(place)) || 0, 0);
+        const nm = this.nextOutsiderName();
+        const prizeTxt = prize > 0 ? ` — ${fmtMoney2(prize)}` : '';
+        this.hud.chatLine('sys', '', `${nm} finished ${ordinal(place)}${prizeTxt}`);
+        this.hud.handHistoryLine(`<b>${nm}</b> finished ${ordinal(place)}${prizeTxt}`);
+      }
+      return k;
+    }
+    // G5: the engine paces external busts against the TOTAL remaining field (hero table included),
+    // never against the outsider counter alone (that was the 30 -> 20th and 16 -> no busts bug).
+    if (fm.outsiders <= 0) return 0;
+    const total = fm.totalRemaining();
+    if (total <= 1) return 0;
     let k = 0;
     try {
-      if (typeof this.mtt.outsideEliminations === 'function') k = Number(this.mtt.outsideEliminations(this.handNo, this.mttRemaining)) || 0;
+      if (typeof this.mtt.outsideEliminations === 'function') k = Number(this.mtt.outsideEliminations(this.handNo, total)) || 0;
     } catch (e) { this.err('outsideEliminations', e); }
     if (!Number.isFinite(k) || k < 0) k = 0;
-    k = Math.min(k, this.mttRemaining);
-    const paid = Number(this.mtt.paidPlaces) || 0;
-    for (let i = 0; i < k; i++) {
-      const place = this.mttRemaining; // busts in order: last place first
-      this.mttRemaining -= 1;
+    k = Math.min(k, fm.outsiders);
+    if (k <= 0) return 0;
+    const list = fm.outsideEliminate(k, () => this.nextOutsiderName());
+    for (const e of list) {
       this.outsiderBusts += 1;
-      let prize = 0;
-      if (paid && place <= paid) prize = safe(() => Number(this.mtt.prizeFor(place)) || 0, 0);
-      const nm = this.nextOutsiderName();
-      const prizeTxt = prize > 0 ? ` — ${fmtMoney2(prize)}` : '';
-      this.hud.chatLine('sys', '', `${nm} finished ${ordinal(place)}${prizeTxt}`);
-      this.hud.handHistoryLine(`<b>${nm}</b> finished ${ordinal(place)}${prizeTxt}`);
+      this.mttElims.push(e);
+      const prizeTxt = e.prize > 0 ? ` — ${fmtMoney2(e.prize)}` : '';
+      this.hud.chatLine('sys', '', `${e.name} finished ${ordinal(e.place)}${prizeTxt}`);
+      this.hud.handHistoryLine(`<b>${e.name}</b> finished ${ordinal(e.place)}${prizeTxt}`);
     }
-    return k;
+    this.mttRemaining = fm.outsiders;
+    return list.length;
   }
 
   outsiderNames() {
@@ -1750,68 +2152,94 @@ export class TableSession {
     return list[idx].name;
   }
 
-  mttField() {
-    return this.aliveSeats().length + this.mttRemaining;
-  }
-
-  /** Refill empty seats at the hero table from remaining outsiders. */
+  /**
+   * Refill empty seats at the hero table from remaining outsiders. G6: after every seat change the world
+   * seats, HUD list, names/flags/voices and player rows are synchronised (no manual world rebuild).
+   */
   mttRefillTable() {
-    if (!this.mtt || this.mttRemaining <= 0) return;
+    if (!this.mtt) return 0;
     const st = safe(() => this.table.getState());
-    if (!st || !st.seats) return;
-    for (let i = 1; i < this.maxSeats && this.mttRemaining > 0; i++) {
+    if (!st || !st.seats) return 0;
+    const fm = this.mttFieldModel;
+    const outsidersLeft = () => (fm ? fm.outsiders : this.mttRemaining);
+    let added = 0;
+    const bots = (ENG && ENG.BOTS) || [];
+    for (let i = 1; i < this.maxSeats; i++) {
       const s = st.seats[i];
-      const busted = !s || s.out || s.status === 'out' || (Number(s.stack) || 0) <= 0;
+      const busted = !s || s.empty === true || s.out || s.status === 'out' || (Number(s.stack) || 0) <= 0;
       if (!busted) continue;
+      if (outsidersLeft() <= 0) break;
       const nm = this.nextOutsiderName();
-      const bots = (ENG && ENG.BOTS) || [];
       const persona = bots[Math.floor(this.rngPace() * bots.length)] || {};
       let bot = null;
       try { if (ENG && ENG.Bot) bot = new ENG.Bot(persona, nm); } catch (e) { log('Bot ctor: ' + (e && e.message)); }
-      const ok = this.replaceSeat(i, { name: nm, stack: this.startStack, avatar: persona.avatar ? normalizeAvatar(persona.avatar) : null, flag: persona.flag || 'gb' });
-      if (ok) {
-        this.mttRemaining -= 1;
-        this.refills += 1;
-        this.bots.set(i, { bot, persona, name: nm, flag: persona.flag || 'gb', avatar: persona.avatar ? normalizeAvatar(persona.avatar) : null });
-        this.seatFlags[i] = persona.flag || 'gb';
-        this.seatNames[i] = nm;
-        this.hud.chatLine('sys', '', `${nm} joins the table.`);
-      } else {
-        break;
-      }
+      const avatar = persona.avatar ? normalizeAvatar(persona.avatar) : null;
+      const ok = this.replaceSeat(i, { name: nm, stack: this.startStack, avatar, flag: persona.flag || 'gb' });
+      if (!ok) break;
+      if (fm) fm.refill(i, { name: nm, stack: this.startStack });
+      this.mttRemaining = fm ? fm.outsiders : Math.max(0, this.mttRemaining - 1);
+      this.refills += 1;
+      this.bots.set(i, { bot, persona, name: nm, flag: persona.flag || 'gb', avatar });
+      this.seatFlags[i] = persona.flag || 'gb';
+      this.seatNames[i] = nm;
+      if (this.bustSpoken) this.bustSpoken.delete(i);
+      if (this.seatVoice) this.seatVoice.set(i, botVoiceFor(i, persona));
+      this.hud.chatLine('sys', '', `${nm} joins the table.`);
+      added += 1;
     }
+    if (added || this._mttSeatsDirty) {
+      this._mttSeatsDirty = false;
+      this.state = safe(() => this.table.getState()) || this.state;
+      this.syncSeatsWithState(true);
+    }
+    return added;
   }
 
   /**
-   * MTT after-hand bookkeeping. Returns true if the session finished (no next hand).
+   * MTT after-hand bookkeeping (called after the hand is presented and again before the next deal; local
+   * busts are settled exactly once). Returns true if the session finished (no next hand).
    */
   mttAfterHand() {
     if (!this.mtt) return false;
-    // outsiders bust in batches
-    this.mttOutsideBusts();
     const st = safe(() => this.table.getState());
     if (st && st.seats) this.state = st;
-    const hero = st && st.seats ? st.seats[HERO] : null;
-    const heroOut = !hero || hero.out || hero.status === 'out' || (Number(hero.stack) || 0) <= 0;
-    const field = this.mttField();
+    // G4/G5: settle this hand's local busts once (stacks + place + prize + identity)
+    this.mttSettleHand(this.handNo);
+    const fm = this.mttFieldModel;
+    const heroRec = fm ? fm.localAt(HERO) : null;
+    let heroOut = false;
+    let heroPlace = null;
+    if (fm) {
+      heroOut = !!(heroRec && !heroRec.alive);
+      if (heroOut) heroPlace = heroRec.place || (fm.totalRemaining() + 1);
+    } else {
+      const hero = st && st.seats ? st.seats[HERO] : null;
+      heroOut = !hero || hero.out || hero.status === 'out' || (Number(hero.stack) || 0) <= 0;
+      if (heroOut) heroPlace = this.mttField() + 1;
+    }
+    // G6: eliminated avatars/nameplates leave the table after the result presentation; HUD list follows
+    this.syncSeatsWithState(true);
     if (heroOut) {
-      // hero just busted: hero placed one after the remaining field
-      const place = field + 1;
-      this.finishTournament(place, 'mtt');
+      this.finishTournament(heroPlace || 1, 'mtt');
       return true;
     }
-    if (field <= 1) {
+    // external tables keep playing — deterministic, paced, each bust processed once
+    this.mttOutsideBusts();
+    const left = this.mttField();
+    if (left <= 1) {
       this.finishTournament(1, 'mtt');
       return true;
     }
-    if (this.mttRemaining <= 0 && !this.mttFinalAnnounced) {
+    if ((fm ? fm.outsiders : this.mttRemaining) <= 0 && !this.mttFinalAnnounced) {
       this.mttFinalAnnounced = true;
-      const tbl = Math.max(1, this.aliveSeats().length);
+      this.mttFinalTableAtHand = this.handNo;
+      const tbl = Math.max(1, fm ? fm.localCount() : this.aliveSeats().length);
       const paid = Number(this.mtt.paidPlaces) || 0;
       const moneyLine = paid && tbl <= paid ? 'everyone left is in the money' : (paid ? `${paid} places paid` : 'play for the win');
       this.hud.chatLine('sys', '', `Final table! ${tbl} players remain — ${moneyLine}.`);
       this.hud.showBanner({ text: 'Final table!', sub: `${tbl} players remain · ${moneyLine}`, kind: 'info', hands: [], duration: 3200 });
     }
+    this.refreshMttInfo(true);
     return false;
   }
 
@@ -1917,6 +2345,8 @@ export class TableSession {
     clearTimeout(this.nextHandTimer);
     clearTimeout(this.heroAutoTimer);
     clearTimeout(this.remoteTimer);
+    clearTimeout(this.mttBreakTimer);
+    this.mttBreakTimer = null;
     this.remoteTimer = null;
     this.stopHeroTimer();
     if (this.waitingHero) { const r = this.waitingHero; this.waitingHero = null; r(); }
@@ -1939,6 +2369,9 @@ export class TableSession {
     try { this.hud.destroy(); } catch (e) { /* ignore */ }
     if (store.audio && store.audioAvailable && typeof store.audio.stopAmbient === 'function') {
       try { store.audio.stopAmbient(); } catch (e) { /* ignore */ }
+    }
+    if (store.worldAvailable && store.world && typeof store.world.setChipFormatter === 'function') {
+      try { store.world.setChipFormatter(null); } catch (e) { /* ignore */ }
     }
     emit('bankroll', getBankroll());
     emit('table-left', { reason, kind: this.kind });
@@ -1968,11 +2401,13 @@ export class TableSession {
         `${this.variantName} &middot; ${this.maxSeats} seats &middot; ${fmtNum(this.startStack)} chips`,
       );
     } else {
-      const lvl = this.mttLevel || {};
-      const place = this.mttPlace || this.mttField();
+      const active = this.mttActiveLevel || {};
+      const pos = this.mttPosition();
+      const left = this.mttFieldModel ? this.mttFieldModel.totalRemaining() : this.mttField();
+      const posTxt = pos ? `${pos.estimate ? 'Est. ' : ''}${pos.place}/${pos.of}` : '—';
       this.hud.setHeader(
-        `<b>${this.tableName}</b> — Blinds ${this.blindsStr(b)} — Level ${lvl.level || 1}`,
-        `${this.variantName} &middot; Place ${place} of ${fmtNum(this.mttEntry.entrants)} &middot; ${fmtNum(this.mttRemaining + this.aliveSeats().length)} left`,
+        `<b>${this.tableName}</b> — Blinds ${this.blindsStr(b)} — Level ${active.level || 1}`,
+        `${this.variantName} &middot; ${posTxt} &middot; ${fmtNum(left)} left of ${fmtNum(this.mttEntrants)}`,
       );
     }
   }
@@ -1982,6 +2417,20 @@ export class TableSession {
     const seats = (st.seats || []).filter((s) => s && !s.out && s.status !== 'out' && (Number(s.stack) || 0) > 0);
     if (!seats.length) return 0;
     return seats.reduce((a, s) => a + (Number(s.stack) || 0), 0) / seats.length;
+  }
+
+  /** "Next Level" cell: countdown + next level number, "Pending (N)" while the clock is past the active level. */
+  mttNextLevelText(cs) {
+    if (!cs || !cs.planned) return '—';
+    const planned = cs.planned;
+    const active = cs.active || {};
+    if (cs.inBreak) return `Pending (${planned.level != null ? planned.level : active.level || 1})`;
+    if (planned.level != null && active.level != null && planned.level > active.level) return `Pending (${planned.level})`;
+    if (planned.nextInSecs > 0) {
+      const nxt = safe(() => this.mtt.currentLevel(cs.t + planned.nextInSecs + 0.5));
+      return `${fmtCountdown(planned.nextInSecs)} (${nxt ? nxt.level : (planned.level || 1) + 1})`;
+    }
+    return 'Final level';
   }
 
   infoRows() {
@@ -2002,9 +2451,10 @@ export class TableSession {
       const lvl = this.sngLevel || {};
       let next = '';
       const nl = safe(() => this.sng.levelForHand(this.handNo + 8));
-      if (nl) next = this.kind === 'cash' ? fmtStakes(nl.sb, nl.bb) : `${fmtChips(nl.sb)}/${fmtChips(nl.bb)}`;
+      if (nl) next = `${fmtChipsShort(nl.sb)} / ${fmtChipsShort(nl.bb)}${nl.ante > 0 ? ` (+${fmtChipsShort(nl.ante)})` : ''}`;
       return [
         { k: 'Game', v: VARIANT_INFO[this.variant] ? VARIANT_INFO[this.variant].short : this.variant },
+        { k: 'Hand (prev)', v: `${this.handNo} (${this.handNo > 1 ? this.handNo - 1 : '—'})` },
         { k: 'Blinds', v: this.blindsStr(), cls: 'gold' },
         { k: 'Level', v: String(lvl.level || 1) },
         { k: 'Next blinds', v: next || '—' },
@@ -2013,46 +2463,42 @@ export class TableSession {
         { k: 'Avg. Stack', v: fmtChips(this.avgStack()) },
       ];
     }
-    const lvl = this.mttLevel || {};
-    let next = '';
-    try {
-      if (this.mtt && this.mtt.currentLevel) {
-        const t = this.elapsedSecs();
-        const cur = this.mtt.currentLevel(t);
-        if (cur && cur.nextInSecs > 0) {
-          const nxt = this.mtt.currentLevel(t + cur.nextInSecs + 0.5);
-          if (nxt) next = `${fmtChips(nxt.sb)}/${fmtChips(nxt.bb)}`;
-        } else next = 'Final level';
-      }
-    } catch (e) { /* ignore */ }
-    if (!next) next = '—';
+    // MTT — compact panel in the order of the original: Hand (prev), Blinds (+ante), Next Level,
+    // Next Break, Position; G8: the ACTIVE hand level is separate from the clock-planned level.
+    const cs = this.mttClockState();
+    const pos = this.mttPosition();
+    const posTxt = pos ? `${pos.estimate ? 'est. ' : ''}${pos.place}/${pos.of} (${fmtNum(pos.entrants)})` : '—';
+    let nextBreakTxt = '—';
+    if (cs.inBreak) nextBreakTxt = `Break ${fmtCountdown(cs.breakRemainingSecs)}`;
+    else if (cs.nextBreakInSecs != null) nextBreakTxt = fmtCountdown(cs.nextBreakInSecs);
     return [
       { k: 'Game', v: VARIANT_INFO[this.variant] ? VARIANT_INFO[this.variant].short : this.variant },
+      { k: 'Hand (prev)', v: `${this.handNo} (${this.handNo > 1 ? this.handNo - 1 : '—'})` },
       { k: 'Blinds', v: this.blindsStr(), cls: 'gold' },
-      { k: 'Level', v: `${lvl.level || 1}` },
-      { k: 'Next blinds', v: next },
-      { k: 'Place', v: `${this.mttPlace || this.mttField()} / ${fmtNum(this.mttEntry.entrants)}` },
-      { k: 'Entrants', v: fmtNum(this.mttEntry.entrants) },
-      { k: 'Players left', v: fmtNum(this.mttRemaining + this.aliveSeats().length) },
+      { k: 'Next Level', v: this.mttNextLevelText(cs) },
+      { k: 'Next Break', v: nextBreakTxt },
+      { k: 'Position', v: posTxt },
       { k: 'Avg. Stack', v: fmtChips(this.avgStack()) },
     ];
   }
 
-  /** Called by main every ~500 ms (clock / tournament info refresh). */
+  /** Called by main every ~1 s (clock / tournament info refresh). */
   tick() {
     if (this.closed) return;
-    if (this.kind === 'mtt' || this.kind === 'sng') {
-      if (this.kind === 'mtt' && this.mtt && this.mtt.currentLevel) {
-        const lvl = safe(() => this.mtt.currentLevel(this.elapsedSecs()));
-        if (lvl) {
-          const changed = !this.mttLevel || lvl.level !== this.mttLevel.level;
-          this.mttLevel = lvl;
-          if (changed) { this.hud.setInfo(this.infoRows()); this.updateHeader(); }
-        }
-      } else if (this.kind === 'sng') {
-        this.hud.setInfo(this.infoRows());
-        this.updateHeader();
+    if (this.kind === 'mtt' && this.mtt) {
+      if (this.mttBreak.active) {
+        const left = Math.max(0, Math.ceil((this.mttBreak.until - Date.now()) / 1000));
+        this.mttBreak.remainingSecs = left;
+        if (Date.now() >= this.mttBreak.until) { this.endBreak(); return; }
+        this.refreshMttInfo();
+        return;
       }
+      // G18: a break boundary reached on the clock is queued; the running hand finishes first
+      this.mttCheckBreakDue();
+      this.refreshMttInfo();
+    } else if (this.kind === 'sng') {
+      this.hud.setInfo(this.infoRows());
+      this.updateHeader();
     }
   }
 
@@ -2125,7 +2571,9 @@ export class TableSession {
       kind: this.kind, handNo: this.handNo, street: st.street || '', pot: Number(st.pot) || 0,
       board: (st.board || this.board || []).slice(), heroCards: this.heroCards.slice(), heroStack: hero ? hero.stack : null,
       heroTurn: !!this.waitingHero, actorsTurn: this.actorsTurn, finished: this.finished, closed: this.closed,
-      blinds: { ...this.blinds }, level: this.sngLevel ? this.sngLevel.level : (this.mttLevel ? this.mttLevel.level : null),
+      blinds: { ...this.blinds }, ante: Number(this.ante) || 0,
+      level: this.sngLevel ? this.sngLevel.level : (this.mttLevel ? this.mttLevel.level : null),
+      activeLevel: this.mttActiveLevel ? { ...this.mttActiveLevel } : null,
       banner: this.lastBanner, lastHand: this.lastHand, errors: this.qErrors.slice(),
       mttRemaining: this.mttRemaining, players: this.playerRows(-1),
       place: this.mttPlace || this.sngPlace || null, finished: this.finished,
@@ -2138,6 +2586,16 @@ export class TableSession {
       clients: Array.from(this.clientById.values()).map((c) => ({ seat: c.seat, name: c.name, clientId: c.clientId })),
       remoteWaiting: this.remoteWait ? this.remoteWait.seat : -1, lanDropped: this.lanDropped,
       bots: Array.from(this.bots.keys()),
+      // G1/G2/G3/G4/G5/G8/G11/G18 telemetry (debug + harness assertions)
+      heroDeadline: this.heroDeadline || 0, heroTimerOn: !!this.heroTimer,
+      lastWinInfo: this.lastWinInfo, lastRefund: this.lastRefund || 0,
+      position: this.mttFieldModel ? this.mttFieldModel.position(HERO) : null,
+      mttEntrants: this.mttEntrants || 0,
+      field: this.mttFieldModel ? { entrants: this.mttFieldModel.entrants, outsiders: this.mttFieldModel.outsiders, localAlive: this.mttFieldModel.localCount(), totalRemaining: this.mttFieldModel.totalRemaining() } : null,
+      eliminations: this.mttElims.map((e) => ({ origin: e.origin, seat: e.seat != null ? e.seat : null, name: e.name, place: e.place, prize: e.prize })),
+      break: this.mttBreak ? { active: !!this.mttBreak.active, remainingSecs: this.mttBreak.active ? Math.max(0, Math.ceil((this.mttBreak.until - Date.now()) / 1000)) : 0, afterLevel: this.mttBreak.afterLevel || null, pending: this.mttBreakPending ? { ...this.mttBreakPending } : null } : null,
+      nextBreakInSecs: (() => { const c = this.mttClockState(); return c.nextBreakInSecs; })(),
+      publicReveals: this.publicReveals.map((r) => ({ seat: r.seat, n: (r.cards || []).length })),
     };
   }
 }
@@ -2248,7 +2706,11 @@ export async function startTableSession(cfg) {
     mtt = new eng.Tournament({
       name: mttEntry.name, buyIn: mttEntry.buyIn, entrants: mttEntry.entrants, startStack,
       seats: maxSeats, variant, levelSecs: mttEntry.levelSecs || 180,
-      blindSchedule: mttEntry.blindSchedule || makeBlindSchedule(startStack),
+      blindSchedule: mttEntry.blindSchedule || makeBlindSchedule(startStack, mttEntry.structure || 'normal', mttEntry.levelSecs || 180),
+      // G18: break schedule from the tournament config (lobby templates: every 4 levels, 5 min, skipped offline)
+      breaks: mttEntry.breaks || null,
+      breakEveryLevels: mttEntry.breakEveryLevels || 0,
+      breakSecs: mttEntry.breakSecs || 300,
     });
     const lvl = safe(() => mtt.currentLevel(0)) || { level: 1, sb: Math.round(startStack / 150), bb: Math.round(startStack / 75), ante: 0 };
     blinds = { sb: lvl.sb, bb: lvl.bb }; ante = lvl.ante || 0;
@@ -2354,6 +2816,13 @@ export async function startTableSession(cfg) {
     mttRemaining, single, botSkill, lanHost, seatVoices,
   });
   store.session = session;
+  // G7 (session side, forward-compatible): a tournament / Sit & Go table shows chips, not cash. The
+  // world draws its own pot / bet / plate / win-pile labels with formatChips() ("$"); when the world
+  // exposes setChipFormatter(fn|null) we hand it the plain tournament number format, and null (world
+  // default) for cash games. No-op against worlds that do not have the hook yet (see coord-to-world.md).
+  if (store.worldAvailable && store.world && typeof store.world.setChipFormatter === 'function') {
+    try { store.world.setChipFormatter(kind === 'cash' ? null : (v) => fmtNum(Math.round(Number(v) || 0))); } catch (e) { /* ignore */ }
+  }
   session.start();
   log(`session start: ${kind} ${tableName} seats=${maxSeats} buyIn=${buyIn} variant=${variant} skill=${botSkill}${single ? ' single' : ''}${lanHost ? ' clients=' + (lanHost.clients || []).length : ''}`);
   return session;
