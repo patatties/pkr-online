@@ -3095,6 +3095,561 @@ async function runFilm2027(ctx) {
   return meta;
 }
 
+// ── posecheck: avatar/table collision + chip placement proof ─────────────────
+// Debug script (read-only wrt game logic): samples avatar bones (capsules) and every chip stack over
+// scripted normal play and reports clearances vs the table/rail collider and the felt ellipse.
+// Optional state-dir file posecheck.json: {"mode":"idle"} runs only the 6-seat idle scene.
+async function runPoseCheck(ctx) {
+  const { app, shot, errors, pending } = ctx;
+  app.dismissSplash();
+  await delay(120);
+  await ensureProfile(ctx);
+  const ec = await app.engineCheck();
+  if (!ec.ok) { pending.push('posecheck pending — engine not available'); return {}; }
+  const THREE = await import('../vendor/three/three.module.js');
+  const T3 = await import('./world/table3d.js');
+  const CH = await import('./world/chips3d.js');
+  const W = await import('./world/world.js');
+  const TABLE = T3.TABLE;
+  const PC = {
+    aF: TABLE.aFelt, bF: TABLE.bFelt, aR: TABLE.aRail, bR: TABLE.bRail,
+    feltY: TABLE.feltY, railTop: TABLE.railTop,
+    geomTop: 0.882,                       // padded rail + piping + stitch geometry top (TABLE.railTop 0.862 is nominal)
+    stackR: CH.CHIP_R + 0.010,            // chip radius + stack offset/jitter allowance
+    minMargin: 0.035,                     // required stack-edge margin to the rail (felt edge)
+  };
+  let mode = 'full';
+  try {
+    const raw = await window.pkrAPI.read('posecheck.json');
+    if (raw) { const j = JSON.parse(raw); if (j && j.mode) mode = j.mode; }
+  } catch (e) { /* default: full */ }
+  const inside = (x, z, a, b) => (x * x) / (a * a) + (z * z) / (b * b) <= 1;
+  function ellipseDist(x, z, a, b) {        // + inside / - outside distance to the ellipse boundary
+    let best = 1e9, bt = 0; const N = 180;
+    for (let k = 0; k < N; k++) {
+      const t = (k / N) * Math.PI * 2, ex = a * Math.sin(t), ez = b * Math.cos(t);
+      const d = Math.hypot(ex - x, ez - z); if (d < best) { best = d; bt = t; }
+    }
+    let lo = bt - Math.PI / N, hi = bt + Math.PI / N;
+    for (let it = 0; it < 22; it++) {
+      const m1 = lo + (hi - lo) * 0.382, m2 = lo + (hi - lo) * 0.618;
+      const d1 = Math.hypot(a * Math.sin(m1) - x, b * Math.cos(m1) - z);
+      const d2 = Math.hypot(a * Math.sin(m2) - x, b * Math.cos(m2) - z);
+      if (d1 < d2) hi = m2; else lo = m1;
+    }
+    const tm = (lo + hi) / 2, dmin = Math.hypot(a * Math.sin(tm) - x, b * Math.cos(tm) - z);
+    return inside(x, z, a, b) ? dmin : -dmin;
+  }
+  const r4 = (v) => Math.round(v * 10000) / 10000;
+  const V3 = (v) => [+v.x.toFixed(4), +v.y.toFixed(4), +v.z.toFixed(4)];
+
+  const newAcc = () => ({
+    frames: 0, tags: {}, min: { hand: 9, forearm: 9, elbow: 9, upperArm: 9, shoulder: 9, torso: 9, head: 9, leg: 9, legOpen: 9 },
+    feltMin: 9, viol: { hand: 0, forearm: 0, elbow: 0, upperArm: 0, shoulder: 0, torso: 0, head: 0, leg: 0 },
+    worst: {}, seatMin: {}, restPose: {}, minByTag: {}, track: {}, events: [],
+    chips: { samples: 0, stacks: 0, minMargin: 9, worstMargin: null, minBottom: 9, minBottomInfo: null, overlaps: {}, worstOverlap: null, types: {} },
+    reach: { n: 0, maxErr: 0, sumErr: 0, worst: null }, aboveTop: {}, idleWorst: {},
+  });
+  const CLASSES = ['hand', 'forearm', 'elbow', 'upperArm', 'shoulder', 'torso', 'head', 'leg'];
+
+  function pcLegClear(p, r, rimBottom = 0.32) {   // legs: rim ring volume (rimBottom..0.882) + pedestal/base; open under the felt
+    let c = 9;
+    const inR = inside(p.x, p.z, PC.aR, PC.bR), inF = inside(p.x, p.z, PC.aF + 0.01, PC.bF + 0.01);
+    if (inR && !inF) {
+      if (p.y > PC.geomTop) c = Math.min(c, p.y - PC.geomTop - r);
+      else if (p.y >= rimBottom) c = Math.min(c, -Math.min(p.y - rimBottom, PC.geomTop - p.y) - r);
+      else c = Math.min(c, rimBottom - p.y - r);
+    }
+    const d = Math.hypot(p.x, p.z);
+    if (d < 0.50 + r && p.y < 0.62 + r) c = Math.min(c, Math.max(p.y - 0.62, d - 0.50) - r);
+    if (p.y < 0.13 + r && inside(p.x, p.z, 0.94 + r, 0.60 + r)) c = Math.min(c, p.y - 0.13 - r);
+    return c;
+  }
+  function pcPointClear(cls, p, r) {
+    if (cls === 'leg') return pcLegClear(p, r);
+    // real table solids: felt cloth plane inside the felt ellipse, padded rail top (0.882) on the rim, free outside
+    if (inside(p.x, p.z, PC.aF, PC.bF)) return p.y - PC.feltY - r;
+    if (inside(p.x, p.z, PC.aR, PC.bR)) return p.y - PC.geomTop - r;
+    return 9;
+  }
+
+  function pcSample(world, acc, tag) {
+    if (!world || world.mode !== 'table' || !world.table || !world.avatars) return;
+    const n = world.seatCount;
+    acc.frames++; acc.tags[tag] = (acc.tags[tag] || 0) + 1;
+    let tmin = acc.minByTag[tag]; if (!tmin) tmin = acc.minByTag[tag] = { hand: 9, forearm: 9, elbow: 9, upperArm: 9, shoulder: 9, torso: 9, head: 9, leg: 9, legOpen: 9, aboveTop: 9 };
+    for (let i = 0; i < n; i++) {
+      const av = world.avatars[i]; if (!av) continue;
+      av.root.updateMatrixWorld(true);
+      const B = (nm) => { const b = av.actor.bones.get(nm); if (!b) return null; const v = new THREE.Vector3(); b.getWorldPosition(v); return v; };
+      const pel = B('Bip01_Pelvis'), sp0 = B('Bip01_Spine'), sp1 = B('Bip01_Spine1'), sp2 = B('Bip01_Spine2'), nk = B('Bip01_Neck'), hd = B('Bip01_Head');
+      const segs = [];
+      const add = (cls, part, a, b, r) => { if (a && b) segs.push({ cls, part, a, b, r }); };
+      add('torso', 'pelvis-spine', pel, sp0, 0.13); add('torso', 'spine', sp0, sp1, 0.14);
+      add('torso', 'spine1', sp1, sp2, 0.145); add('torso', 'spine2-neck', sp2, nk, 0.115);
+      if (hd && nk) {
+        add('head', 'neck-head', nk, hd, 0.075);
+        const top = hd.clone().sub(nk).normalize().multiplyScalar(0.075).add(hd);
+        add('head', 'head', hd, top, 0.10);
+      }
+      for (const s of ['L', 'R']) {
+        const sh = B(`Bip01_${s}_UpperArm`), el = B(`Bip01_${s}_Forearm`), wr = B(`Bip01_${s}_Hand`), f2 = B(`Bip01_${s}_Finger2`);
+        const th = B(`Bip01_${s}_Thigh`), ca = B(`Bip01_${s}_Calf`), ft = B(`Bip01_${s}_Foot`);
+        add('shoulder', s, sh, sh, 0.05); add('upperArm', s, sh, el, 0.048); add('elbow', s, el, el, 0.04);
+        add('forearm', s, el, wr, 0.036); add('hand', s, wr, f2 || wr, 0.036);
+        if (f2) { const tip = f2.clone().sub(wr).normalize().multiplyScalar(0.045).add(f2); add('hand', s + '-finger', f2, tip, 0.026); }
+        add('leg', s + '-thigh', th, ca, 0.065); add('leg', s + '-calf', ca, ft, 0.045);
+      }
+      const p = new THREE.Vector3();
+      for (const sg of segs) {
+        for (let k = 0; k <= 4; k++) {
+          const t = k / 4;
+          p.set(sg.a.x + (sg.b.x - sg.a.x) * t, sg.a.y + (sg.b.y - sg.a.y) * t, sg.a.z + (sg.b.z - sg.a.z) * t);
+          const c = pcPointClear(sg.cls, p, sg.r);
+          if (c < tmin[sg.cls]) tmin[sg.cls] = r4(c);
+          if (tag === 'idle' && (!acc.idleWorst[sg.cls] || c < acc.idleWorst[sg.cls].clear)) acc.idleWorst[sg.cls] = { seat: i, part: sg.part, t: r4(t), p: V3(p), clear: r4(c), g: av.gestureName || null };
+          if (sg.cls === 'leg') { const cO = pcLegClear(p, sg.r, 0.66); if (cO < tmin.legOpen) tmin.legOpen = r4(cO); if (cO < acc.min.legOpen) acc.min.legOpen = r4(cO); }
+          if (sg.cls !== 'leg' && inside(p.x, p.z, PC.aR, PC.bR)) {
+            const ct = p.y - PC.geomTop - sg.r;
+            if (ct < tmin.aboveTop) tmin.aboveTop = r4(ct);
+            if (acc.aboveTop[tag] === undefined || ct < acc.aboveTop[tag]) acc.aboveTop[tag] = r4(ct);
+          }
+          if (c < acc.min[sg.cls]) {
+            acc.min[sg.cls] = r4(c);
+            acc.worst[sg.cls] = { tag, seat: i, part: sg.part, t: r4(t), p: V3(p), clear: r4(c), g: av.gestureName || null, clip: av.actor?.action || null, gt: av.engine.g ? r4(av.engine.g.t) : null, ctx: av.engine.g ? { pickT: av.engine.ctx.pickT, pushT: av.engine.ctx.pushT, pushMode: av.engine.ctx.pushMode, chipYaw: av.engine.ctx.chipYaw, betYaw: av.engine.ctx.betYaw } : null, wr: sg.cls === 'hand' || sg.cls === 'forearm' ? V3(sg.a) : null, el: V3(sg.b) };
+          }
+          if (c < -0.002) acc.viol[sg.cls] = (acc.viol[sg.cls] || 0) + 1;
+          if (c < -0.0025 && (sg.cls === 'hand' || sg.cls === 'forearm') && acc.events.length < 30) {
+            acc.events.push({ part: sg.part, cls: sg.cls, c: r4(c), seat: i, t: r4(t), p: V3(p), g: av.gestureName || null, gt: av.engine.g ? r4(av.engine.g.t) : null, outT: r4(av.engine.outT || 0), it: av.engine._itLog || null, rest0: !!av.engine.rest });
+          }
+          if (c < -0.12 && sg.cls === 'hand' && acc.events.length < 60 && sg.part.endsWith('-finger')) {
+            acc.events.push({ t: r4(performance.now() / 1000), seat: i, part: sg.part, clear: r4(c), p: V3(p), g: av.gestureName || null, clip: av.actor?.action || null, gt: av.engine.g ? r4(av.engine.g.t) : null, mode: av.engine.ctx.pushMode || null });
+          }
+          if ((sg.cls === 'hand' || sg.cls === 'forearm' || sg.cls === 'elbow') && inside(p.x, p.z, PC.aF, PC.bF)) {
+            const fc = p.y - PC.feltY - sg.r;
+            if (fc < acc.feltMin) acc.feltMin = r4(fc);
+          }
+        }
+      }
+      if (tag === 'idle') {
+        const tr = acc.track[i] || (acc.track[i] = []);
+        if (tr.length < 140) {
+          const q = (v) => { if (!v) return null; const w = v.clone(); av.root.worldToLocal(w); return [+w.x.toFixed(3), +w.y.toFixed(3), +w.z.toFixed(3)]; };
+          tr.push([r4(performance.now() / 1000), q(B('Bip01_L_Hand')), q(B('Bip01_R_Hand')), q(B('Bip01_Head')), q(B('Bip01_Pelvis')), av.gestureName || null]);
+        }
+      }
+      // chip-action reach accuracy: wrist distance to the active pick/push target
+      {
+        const g = av.engine && av.engine.g, ctx0 = av.engine && av.engine.ctx, rest0 = av.engine && av.engine.rest;
+        const inWin = g && ((g.name === 'betPush' && g.t > 0.32 && g.t < 0.55) || ((g.name === 'call' || g.name === 'bet' || g.name === 'raise' || g.name === 'allin') && g.t > 0.36 && g.t < g.def.dur - 0.05));
+        if (inWin && ctx0 && rest0) {
+          const tgt = g.name === 'betPush' ? ctx0.pushT : ctx0.pickT;
+          if (tgt) {
+            const wr = B('Bip01_R_Hand');
+            if (wr) {
+              const w = new THREE.Vector3(tgt[0], tgt[1], tgt[2] + (rest0.bodyOffset || 0)); av.root.localToWorld(w);
+              const err = Math.hypot(wr.x - w.x, wr.y - w.y, wr.z - w.z);
+              const rch = acc.reach; rch.n++; rch.sumErr += err;
+              if (err > rch.maxErr) { rch.maxErr = r4(err); rch.worst = { tag, seat: i, g: g.name, err: r4(err) }; }
+              if (!rch.samples) rch.samples = [];
+              if (rch.samples.length < 40) rch.samples.push({ s: i, g: g.name, gt: r4(g.t), err: r4(err), wr: V3(wr), tg: V3(w), mode: g.name === 'betPush' ? ctx0.pushMode : null, lean: +(av.engine.rest ? av.engine.rest.lean : 0).toFixed(2), lift: av.engine._lastRes && av.engine._lastRes.R ? +(av.engine._lastRes.R.lift || 0).toFixed(3) : null, cl: av.engine._lastRes && av.engine._lastRes.R ? av.engine._lastRes.R.cl : null, post: av.engine._itLog && av.engine._itLog[0] ? av.engine._itLog[0].post : null, itn: av.engine._itLog ? av.engine._itLog.length : 0 });
+            }
+          }
+        }
+      }
+      if (tag === 'idle' && !acc.restPose[i]) {
+        const loc = (v) => { if (!v) return null; const q = v.clone(); av.root.worldToLocal(q); return [+q.x.toFixed(3), +q.y.toFixed(3), +q.z.toFixed(3)]; };
+        let restErr = null;
+        if (av.engine && av.engine.rest) {
+          const rW = B('Bip01_R_Hand'), rL = B('Bip01_L_Hand');
+          restErr = {};
+          if (rW) { const t = av.engine.rest.sides.R.T; const w = new THREE.Vector3(t[0], t[1], t[2] + (av.engine.rest.bodyOffset || 0)); av.root.localToWorld(w); restErr.R = r4(Math.hypot(rW.x - w.x, rW.y - w.y, rW.z - w.z)); const lr = av.engine._lastRes && av.engine._lastRes.R; if (lr) { const pv = new THREE.Vector3(lr.W[0], lr.W[1], lr.W[2]); av.root.localToWorld(pv); restErr.predR = r4(Math.hypot(rW.x - pv.x, rW.y - pv.y, rW.z - pv.z)); restErr.TW = r4(Math.hypot(pv.x - w.x, pv.y - w.y, pv.z - w.z)); restErr.reach = r4(lr.reach); restErr.rawD = r4(lr.rawD); const eB = B('Bip01_R_Forearm'), sB = B('Bip01_R_UpperArm'); if (eB && lr.E) { const pe = new THREE.Vector3(lr.E[0], lr.E[1], lr.E[2]); av.root.localToWorld(pe); restErr.predER = r4(Math.hypot(eB.x - pe.x, eB.y - pe.y, eB.z - pe.z)); } if (sB) { const pS = av.root.worldToLocal(sB.clone()); restErr.shoulder = [+pS.x.toFixed(3), +pS.y.toFixed(3), +pS.z.toFixed(3)]; if (lr.S) { const pv2 = new THREE.Vector3(lr.S[0], lr.S[1], lr.S[2]); av.root.localToWorld(pv2); restErr.shoulderErr = r4(Math.hypot(sB.x - pv2.x, sB.y - pv2.y, sB.z - pv2.z)); restErr.S_pred = lr.S.map(r4); } } } }
+          if (rL) { const t = av.engine.rest.sides.L.T; const w = new THREE.Vector3(t[0], t[1], t[2] + (av.engine.rest.bodyOffset || 0)); av.root.localToWorld(w); restErr.L = r4(Math.hypot(rL.x - w.x, rL.y - w.y, rL.z - w.z)); }
+        }
+        acc.restPose[i] = {
+          wristR: loc(B('Bip01_R_Hand')), wristL: loc(B('Bip01_L_Hand')), elbowR: loc(B('Bip01_R_Forearm')), elbowL: loc(B('Bip01_L_Forearm')),
+          finger2R: loc(B('Bip01_R_Finger2')), finger2L: loc(B('Bip01_L_Finger2')),
+          thighR: loc(B('Bip01_R_Thigh')), calfR: loc(B('Bip01_R_Calf')), footR: loc(B('Bip01_R_Foot')),
+          thighL: loc(B('Bip01_L_Thigh')), calfL: loc(B('Bip01_L_Calf')), footL: loc(B('Bip01_L_Foot')),
+          shoulderR: loc(B('Bip01_R_UpperArm')), head: loc(hd), headWorld: hd ? V3(hd) : null,
+          wristRWorld: B('Bip01_R_Hand') ? V3(B('Bip01_R_Hand')) : null, wristLWorld: B('Bip01_L_Hand') ? V3(B('Bip01_L_Hand')) : null,
+          root: V3(av.root.position), fwd: r4(av.sway.position.z), raise: r4(av.sway.position.y),
+          dbg: av.engine && av.engine._dbgArm ? { L: av.engine._dbgArm('L'), R: av.engine._dbgArm('R'), it: av.engine._itLog || null } : null, rest: av.engine && av.engine.rest ? { forward: r4(av.engine.rest.forward), lean: r4(av.engine.rest.lean), yaw: r4(av.engine.rest.yaw), anchor: av.engine.rest.anchor.map(r4), T_R: av.engine.rest.sides.R.T.map(r4), T_L: av.engine.rest.sides.L.T.map(r4) } : null, restErr,
+        };
+      }
+      // per-seat worst over the whole run
+      let sm = acc.seatMin[i];
+      if (!sm) sm = acc.seatMin[i] = { hand: 9, forearm: 9, elbow: 9, torso: 9, head: 9 };
+      for (const sg of segs) {
+        if (!(sg.cls in sm)) continue;
+        for (let k = 0; k <= 4; k++) {
+          const t = k / 4;
+          p.set(sg.a.x + (sg.b.x - sg.a.x) * t, sg.a.y + (sg.b.y - sg.a.y) * t, sg.a.z + (sg.b.z - sg.a.z) * t);
+          const c = pcPointClear(sg.cls, p, sg.r);
+          if (c < sm[sg.cls]) sm[sg.cls] = r4(c);
+        }
+      }
+    }
+    pcChips(world, acc, tag);
+  }
+
+  function pcChipRectOverlap(x, z, R, cx, cz, hw, hh, yaw = 0) {   // circle (stack) vs oriented card/plaque rect
+    const dx = x - cx, dz = z - cz, c = Math.cos(yaw), s = Math.sin(yaw);
+    const lx = dx * c - dz * s, lz = dx * s + dz * c;
+    const ox = Math.max(0, Math.abs(lx) - hw), oz = Math.max(0, Math.abs(lz) - hh);
+    return R - Math.hypot(ox, oz);
+  }
+  function pcChips(world, acc, tag) {
+    if (!world.table || !world.chips) return;
+    const a = acc.chips; a.samples++;
+    const n = world.seatCount, R = PC.stackR;
+    const stacks = [];
+    const push = (type, seat, g) => {
+      if (!g) return; g.updateWorldMatrix(true, false);
+      const v = new THREE.Vector3(); g.getWorldPosition(v);
+      stacks.push({ type, seat, x: v.x, y: v.y, z: v.z, h: g.userData && g.userData.height ? g.userData.height : 0 });
+    };
+    if (world.reserves) for (let i = 0; i < n; i++) { const r = world.reserves[i]; if (r && r.group) push('reserve', i, r.group); }
+    if (world.bets) for (let i = 0; i < n; i++) { const b = world.bets[i]; if (b && b.stack) push('bet', i, b.stack); }
+    if (world.potStack) for (const c of world.potStack.children) if (c.isGroup) push('pot', -1, c);
+    if (world._winStacks) for (const g of world._winStacks) push('win', -1, g);
+    // exclusion zones
+    const rects = [], circles = [];
+    if (world.table.potLabel && world.table.potLabel.sprite && world.table.potLabel.sprite.visible) {
+      const w = world.table.potLabel.worldW, h = world.table.potLabel.worldH;
+      rects.push({ name: 'potLabel', x: TABLE.pot.x, z: TABLE.potLabelZ, hw: w / 2, hh: h / 2, yaw: 0 });
+    }
+    if (world.table.button && world.table.button.visible) circles.push({ name: 'button', x: world.table.button.position.x, z: world.table.button.position.z, r: 0.052 });
+    for (let k = 0; k < (world.board ? world.board.length : 0); k++) { const bp = world.table.boardPos(k); rects.push({ name: 'board' + k, x: bp.x, z: bp.z, hw: 0.085, hh: 0.119, yaw: 0 }); }
+    if (world.holeCards) for (let i = 0; i < n; i++) {
+      const arr = world.holeCards[i] || [];
+      for (let k = 0; k < arr.length; k++) { const m = arr[k]; if (!m) continue; rects.push({ name: 'hole' + i + '.' + k, x: m.position.x, z: m.position.z, hw: 0.085, hh: 0.119, yaw: m.rotation ? (m.rotation.y || 0) : 0 }); }
+    }
+    // static felt props (same formulas as table3d: two drinks + bottle between the seats left of hero)
+    if (n > 2) {
+      const mid = T3.seatAngle(1, n) / 2, rr = 0.93;
+      circles.push({ name: 'drink+', x: TABLE.aFelt * rr * Math.sin(mid), z: TABLE.bFelt * rr * Math.cos(mid), r: 0.05 });
+      circles.push({ name: 'drink-', x: -TABLE.aFelt * rr * Math.sin(mid), z: TABLE.bFelt * rr * Math.cos(mid), r: 0.05 });
+      const ba = (T3.seatAngle(1, n) + T3.seatAngle(2, n)) / 2;
+      circles.push({ name: 'bottle', x: TABLE.aFelt * 0.86 * Math.sin(ba), z: TABLE.bFelt * 0.86 * Math.cos(ba), r: 0.055 });
+    }
+    for (const st of stacks) {
+      a.stacks++; a.types[st.type] = (a.types[st.type] || 0) + 1;
+      const m = ellipseDist(st.x, st.z, PC.aF, PC.bF) - R;
+      if (m < a.minMarginRaw) a.minMarginRaw = r4(m);
+      if (m < a.minMargin) { a.minMargin = r4(m); a.worstMargin = { type: st.type, seat: st.seat, x: r4(st.x), z: r4(st.z), margin: r4(m) }; }
+      if (m < PC.minMargin) a.marginViol = (a.marginViol || 0) + 1;
+      const bot = st.y - PC.feltY;
+      if (bot < a.minBottom) { a.minBottom = r4(bot); a.minBottomInfo = { type: st.type, seat: st.seat, y: r4(st.y) }; }
+      if (bot < -0.0005) a.bottomViol = (a.bottomViol || 0) + 1;
+      // resting stacks only: piles in flight (bet tween / awardPot arc) are allowed above the table and are checked when landed
+      const resting = (st.y - PC.feltY) < 0.03;
+      const hit = (zone, depth) => {
+        if (depth <= 0.0005) return;
+        a.overlaps[zone] = (a.overlaps[zone] || 0) + 1;
+        if (!a.worstOverlap || depth > a.worstOverlap.depth) a.worstOverlap = { zone, type: st.type, seat: st.seat, depth: r4(depth), p: [r4(st.x), r4(st.z)] };
+      };
+      if (resting) {
+        for (const rc of rects) hit(rc.name, pcChipRectOverlap(st.x, st.z, R, rc.x, rc.z, rc.hw, rc.hh, rc.yaw));
+        for (const ci of circles) hit(ci.name, R + ci.r - Math.hypot(st.x - ci.x, st.z - ci.z));
+      }
+      for (let j = 0; j < stacks.length; j++) {
+        const o = stacks[j]; if (o === st) continue;
+        if (!resting || (o.y - PC.feltY) >= 0.03) continue;
+        if ((st.type === 'reserve' && o.type === 'bet' && st.seat === o.seat) || (o.type === 'reserve' && st.type === 'bet' && st.seat === o.seat)) continue;   // a bet lifting off / landing on its own reserve
+        const dv = Math.min(st.y + st.h, o.y + o.h) - Math.max(st.y, o.y);
+        if (dv <= 0.001) continue;                       // vertically stacked piles (awardPot landY) are not overlapping
+        hit('stack', 2 * R - 0.006 - Math.hypot(st.x - o.x, st.z - o.z));
+      }
+    }
+    // layout check of the resting spots (reserve + bet + pot) even when stacks are absent
+    if (W.reserveSpot && W.betSpot && (tag === 'idle' || (tag || '').startsWith('chips:'))) {
+      const spots = [];
+      for (let i = 0; i < n; i++) {
+        const rs = W.reserveSpot(i, n), bs = W.betSpot(i, n);
+        spots.push({ name: 'reserve' + i, x: rs.x, z: rs.z }); spots.push({ name: 'bet' + i, x: bs.x, z: bs.z });
+      }
+      spots.push({ name: 'pot', x: TABLE.pot.x, z: TABLE.pot.z });
+      a.layout = a.layout || { minMargin: 9, worst: null, bad: {} };
+      for (const sp of spots) {
+        const m = ellipseDist(sp.x, sp.z, PC.aF, PC.bF) - R;
+        if (m < a.layout.minMargin) { a.layout.minMargin = r4(m); a.layout.worst = { name: sp.name, x: r4(sp.x), z: r4(sp.z), margin: r4(m) }; }
+        if (m < PC.minMargin) a.layout.bad[sp.name] = r4(m);
+        for (const rc of rects) { const d = pcChipRectOverlap(sp.x, sp.z, R, rc.x, rc.z, rc.hw, rc.hh, rc.yaw); if (d > 0.0005) { a.layout.bad[sp.name + '/' + rc.name] = r4(d); } }
+        for (const ci of circles) { const d = R + ci.r - Math.hypot(sp.x - ci.x, sp.z - ci.z); if (d > 0.0005) a.layout.bad[sp.name + '/' + ci.name] = r4(d); }
+        for (const o of spots) {
+          if (o === sp) continue;
+          if (sp.name.startsWith('reserve') && o.name.startsWith('reserve')) continue;
+          const d = 2 * R + 0.004 - Math.hypot(sp.x - o.x, sp.z - o.z);
+          if (d > 0.0005) a.layout.bad[sp.name + '/' + o.name] = r4(d);
+        }
+      }
+    }
+  }
+
+  function camLook(world, cp, tg, fov = 42) {
+    if (!world) return;
+    world.setDynamicCamera(false);
+    const dx = cp[0] - tg[0], dy = cp[1] - tg[1], dz = cp[2] - tg[2];
+    const dist = Math.hypot(dx, dy, dz);
+    const goal = { tx: tg[0], ty: tg[1], tz: tg[2], yaw: Math.atan2(dx, dz), pitch: Math.asin(dy / dist), dist, fov };
+    world.camGoal = { ...goal }; world.camState = { ...goal }; world.camK = 9;
+  }
+  async function dismissBust() {
+    for (let k = 0; k < 4; k++) { if (handleBustModal()) await delay(200); else break; }
+    const md = document.querySelector('.modal-wrap, .modal'); if (md) await delay(400);
+  }
+  async function idleShots(tag, seatCount) {
+    let world = app.store.world; if (!world || world.mode !== 'table') return;
+    await dismissBust();
+    // the close-up hides every name plate so the hands/rail are unobstructed
+    world.setCameraPreset('hero'); await delay(750); await shot('idle' + seatCount + '-hero', 140);
+    world.setCameraPreset('top'); await delay(750); await shot('idle' + seatCount + '-top', 140);
+    world.setDynamicCamera(false);
+    camLook(world, [4.3, 1.85, 0.35], [0, 0.93, 0]); await delay(260); await shot('idle' + seatCount + '-side', 140);
+    camLook(world, [-4.0, 1.75, -1.6], [0, 0.92, 0]); await delay(260); await shot('idle' + seatCount + '-side2', 140);
+    // close view on the corner seat 1 (rest hands on the rail)
+    const p = T3.seatPos(1, seatCount), r = Math.hypot(p.x, p.z) || 1, tx = -p.x / r, tz = -p.z / r, rx = -p.z / r, rz = p.x / r;
+    const plHidden = [];
+    if (world.table && world.table.plates) for (const pl of world.table.plates) { if (pl && pl.sprite && pl.sprite.visible) { pl.sprite.visible = false; plHidden.push(pl); } }
+    camLook(world, [p.x - tx * 0.10 + rx * 0.72, 1.42, p.z - tz * 0.10 + rz * 0.72], [p.x + tx * 0.58, 0.90, p.z + tz * 0.58], 40);
+    await delay(260); await shot('idle' + seatCount + '-seat1close', 110);
+    for (const pl of plHidden) pl.sprite.visible = true;
+    world.setCameraPreset('hero'); await delay(650);
+  }
+  async function startCash(kind) {
+    await app.navigate('lobby', { tab: 'cash' }, { force: true });
+    await delay(300);
+    const rows = Array.from(document.querySelectorAll('#cash-list .trow'));
+    let row = null;
+    for (const r of rows) {
+      const g = (r.querySelector('.c-game') || {}).textContent || '', s = (r.querySelector('.c-stakes') || {}).textContent || '', cs = (r.querySelector('.c-seats') || {}).textContent || '';
+      if (s !== '$0.02/$0.05') continue;
+      if (kind === '10' && cs === '10' && /Hold/.test(g)) { row = r; break; }
+      if (kind === 'plo' && cs === '6' && /Omaha/.test(g)) { row = r; break; }
+      if (kind === '6' && cs === '6' && /Hold/.test(g)) { row = r; break; }
+    }
+    if (!row) throw new Error('posecheck: table row not found for ' + kind + ' (' + rows.map((r) => [r.querySelector('.c-stakes').textContent, r.querySelector('.c-game').textContent, r.querySelector('.c-seats').textContent].join(' ')).join(' | ') + ')');
+    row.click(); await delay(160);
+    const join = document.getElementById('cash-join');
+    if (!join || join.disabled) throw new Error('posecheck: join disabled');
+    join.click();
+    await ctx.waitFor(() => { const s = app.getState().session; return s && !s.closed; }, 25000, 'table session');
+    const sess = app.store.session;
+    sess.setTurbo && sess.setTurbo(true);
+    return sess;
+  }
+  async function waitAvatars(world, n, timeout = 20000) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeout) {
+      if (world && world.mode === 'table' && world.avatars && world.avatars.filter(Boolean).length >= n && world._avatarAssetsReady) return true;
+      await delay(80);
+    }
+    return false;
+  }
+
+  const out = { mode, scenes: {}, errors: [] };
+  const acc6 = newAcc();
+  let samplerOn = false, samplerTag = 'idle', samplerP = null;
+  const startSampler = (acc) => {
+    { const w0 = app.store.world; if (w0 && w0.avatars) for (const av of w0.avatars) if (av && av.engine) av.engine.debugLog = true; }
+    samplerOn = true;
+    samplerP = (async () => {
+      while (samplerOn) {
+        const t0 = performance.now();
+        try { pcSample(app.store.world, acc, samplerTag); } catch (e) { errors.push('posecheck sample: ' + ((e && e.message) || e)); }
+        const used = performance.now() - t0;
+        await delay(Math.max(20, 70 - used));
+      }
+    })();
+  };
+  const stopSampler = async () => { samplerOn = false; if (samplerP) { try { await samplerP; } catch (e) { /* ignore */ } samplerP = null; } };
+
+  try {
+    // ---- Scene 1: 6-seat NLHE, one full auto hand + clean idle ----
+    const sess6 = await startCash('6');
+    const world = app.store.world;
+    if (!(await waitAvatars(world, 6))) errors.push('posecheck: 6-seat avatars not ready');
+    sess6.heroAuto = makeHeroPolicy(app.info.seed); sess6.heroAutoDelay = 60;
+    startSampler(acc6);
+    samplerTag = 'hand';
+    // wait for the first hand to finish (or 100 s)
+    const tH0 = Date.now();
+    while (Date.now() - tH0 < 100000) {
+      const s = app.getState().session;
+      if (!s || s.closed) break;
+      if (s.handNo >= 1 && s.handOver && !s.pumping && s.queue === 0) break;
+      handleBustModal();
+      await delay(120);
+    }
+    try { clearTimeout(sess6.nextHandTimer); sess6.nextHandTimer = null; } catch (e) { /* ignore */ }
+    await delay(500);
+    await dismissBust();
+    samplerTag = 'idle'; await delay(mode === 'idle' ? 6600 : 1800);
+    await stopSampler();
+    out.scenes.sixSeats = { frames: acc6.frames, tags: acc6.tags, min: acc6.min, minByTag: acc6.minByTag, feltMin: acc6.feltMin, viol: acc6.viol, worst: acc6.worst, restPose: acc6.restPose, chips: acc6.chips, reach: acc6.reach, aboveTop: acc6.aboveTop, idleWorst: acc6.idleWorst, track: mode === 'idle' ? acc6.track : undefined, events: acc6.events };
+    await idleShots('6', 6);
+
+    if (mode !== 'idle') {
+      // ---- Scene 2: scripted actions + emotes on the idle 6-seat table (collision sweep of every track) ----
+      const accA = newAcc();
+      startSampler(accA);
+      const w = app.store.world;
+      const act = async (seat, name) => { samplerTag = 'act:' + name; try { await w.act(seat, name); } catch (e) { errors.push('posecheck act ' + name + ': ' + ((e && e.message) || e)); } };
+      samplerTag = 'act:raise'; const pRaise = w.act(1, 'raise'); await delay(300); await shot('act-raise-pick', 20); await pRaise; await delay(120);
+      samplerTag = 'act:betpush'; const pBet = w.bet(1, Math.max(0.2, Math.min(1, (w.stacks[1] || 2) * 0.25))); await delay(260); await shot('act-betpush', 10); await pBet; await delay(150);
+      samplerTag = 'act:fold'; const pFold = w.act(2, 'fold'); await delay(430); await shot('act-fold', 10); await pFold;
+      samplerTag = 'act:win'; const pWin = w.act(3, 'win'); await delay(480); await shot('act-win', 10); await pWin;
+      await act(4, 'lose'); await act(5, 'check'); await act(1, 'think'); await act(2, 'show'); await act(3, 'trick'); await act(4, 'push'); await act(5, 'pull'); await act(1, 'deal');
+      for (const nm of ['nod', 'nod2', 'lookdown', 'shake', 'tiltm', 'wave', 'leanback', 'sleep']) { samplerTag = 'act:' + nm; try { w.avatars[2].playAction(nm); } catch (e) { /* ignore */ } await delay(650); }
+      // all 16 social emotes (and the two big clap / thanks gestures), sampled non-blocking
+      const EM = ['applaud', 'goodhand', 'goodcall', 'goodfold', 'goodluck', 'badluck', 'laugh', 'cry', 'cool', 'tilt', 'zzz', 'thanks', 'oops', 'grr', 'party', 'shipit'];
+      for (const id of EM) {
+        samplerTag = 'emote:' + id;
+        try { w.avatars[3].emote(id, { yaw: 0.1, pitch: 0.1 }); } catch (e) { errors.push('posecheck emote ' + id + ': ' + ((e && e.message) || e)); }
+        await delay(id === 'applaud' ? 1050 : 820);
+        if (id === 'applaud') { await w.emote(3, 'applaud'); }
+      }
+      await delay(300);
+      // explicit chip-placement sweep: all seats' bets + big pot clusters + dealer button
+      try {
+        w.clearHand();
+        for (let i = 1; i < 6; i++) { await w.bet(i, 0.05 * (i + 1) * 2); }
+        w.setPot(950); await delay(250);
+        samplerTag = 'chips:bets+pot'; await delay(400);
+        await shot('chips-bets-pot', 80);
+        w.setPot(120); await delay(150); samplerTag = 'chips:pot120'; await delay(200);
+        w.clearHand(); w.setPot(0); await delay(120);
+      } catch (e) { errors.push('posecheck chips: ' + ((e && e.message) || e)); }
+      await stopSampler();
+      out.scenes.actions = { frames: accA.frames, tags: accA.tags, min: accA.min, minByTag: accA.minByTag, feltMin: accA.feltMin, viol: accA.viol, worst: accA.worst, chips: accA.chips, reach: accA.reach, aboveTop: accA.aboveTop };
+      await leaveTableFully(ctx);
+      await delay(350);
+
+      // ---- Scene 3: PLO 6 seats (4 hole cards) ----
+      const accP = newAcc();
+      try {
+        const sessP = await startCash('plo');
+        const wp = app.store.world;
+        await waitAvatars(wp, 6);
+        sessP.heroAuto = makeHeroPolicy(app.info.seed); sessP.heroAutoDelay = 60;
+        startSampler(accP); samplerTag = 'hand';
+        const t0 = Date.now();
+        while (Date.now() - t0 < 45000) {
+          const s = app.getState().session; if (!s || s.closed) break;
+          if (s.handNo >= 1 && s.heroTurn) break;
+          handleBustModal(); await delay(110);
+        }
+        await delay(700);
+        try { clearTimeout(sessP.nextHandTimer); sessP.nextHandTimer = null; } catch (e) { /* ignore */ }
+        samplerTag = 'idle'; await delay(1100);
+        await stopSampler();
+        out.scenes.plo = { frames: accP.frames, tags: accP.tags, min: accP.min, minByTag: accP.minByTag, feltMin: accP.feltMin, viol: accP.viol, worst: accP.worst, chips: accP.chips, reach: accP.reach, aboveTop: accP.aboveTop };
+        await shot('plo-idle', 150);
+        await leaveTableFully(ctx); await delay(350);
+      } catch (e) { errors.push('posecheck PLO: ' + ((e && e.message) || e)); await stopSampler(); }
+
+      // ---- Scene 4: 10 seats NLHE ----
+      const accT = newAcc();
+      try {
+        const sessT = await startCash('10');
+        const wt = app.store.world;
+        await waitAvatars(wt, 10);
+        sessT.heroAuto = makeHeroPolicy(app.info.seed); sessT.heroAutoDelay = 60;
+        startSampler(accT); samplerTag = 'hand';
+        const t0 = Date.now();
+        while (Date.now() - t0 < 75000) {
+          const s = app.getState().session; if (!s || s.closed) break;
+          if (s.handNo >= 1 && s.handOver && !s.pumping && s.queue === 0) break;
+          handleBustModal(); await delay(120);
+        }
+        try { clearTimeout(sessT.nextHandTimer); sessT.nextHandTimer = null; } catch (e) { /* ignore */ }
+        await delay(500);
+        samplerTag = 'idle'; await delay(1600);
+        await stopSampler();
+        out.scenes.tenSeats = { frames: accT.frames, tags: accT.tags, min: accT.min, minByTag: accT.minByTag, feltMin: accT.feltMin, viol: accT.viol, worst: accT.worst, restPose: accT.restPose, chips: accT.chips, reach: accT.reach, aboveTop: accT.aboveTop, events: accT.events };
+        await idleShots('10', 10);
+        await leaveTableFully(ctx); await delay(350);
+      } catch (e) { errors.push('posecheck 10 seats: ' + ((e && e.message) || e)); await stopSampler(); }
+
+      // ---- Scene 5: store / standing avatar (stand transition + reactions) ----
+      try {
+        await app.navigate('avatar', {}, { force: true });
+        await delay(1300);
+        const accS = { frames: 0, minY: 9, worst: null, maxXZ: 0 };
+        let on = true; const sp = (async () => {
+          while (on) {
+            const ww = app.store.world;
+            const av = ww && ww.wardrobe && ww.wardrobe.avatar;
+            if (av) {
+              av.root.updateMatrixWorld(true);
+              for (const nm of ['Bip01_Head', 'Bip01_Neck', 'Bip01_Pelvis', 'Bip01_L_Foot', 'Bip01_R_Foot', 'Bip01_L_Hand', 'Bip01_R_Hand', 'Bip01_L_Forearm', 'Bip01_R_Forearm']) {
+                const b = av.actor.bones.get(nm); if (!b) continue;
+                const v = new THREE.Vector3(); b.getWorldPosition(v);
+                if (nm === 'Bip01_L_Foot' || nm === 'Bip01_R_Foot') { if (v.y < accS.minY) { accS.minY = r4(v.y); accS.worst = { b: nm, p: V3(v) }; } }
+              }
+              accS.frames++;
+            }
+            await delay(70);
+          }
+        })();
+        await delay(1000);
+        try { app.store.world.presentLook('hair'); } catch (e) { /* ignore */ }
+        await delay(1200);
+        await shot('store-idle', 120);
+        try { app.store.world.presentLook('glasses'); } catch (e) { /* ignore */ }
+        await delay(1500);
+        on = false; await sp;
+        out.scenes.store = accS;
+      } catch (e) { errors.push('posecheck store: ' + ((e && e.message) || e)); }
+    }
+  } catch (e) {
+    try { await stopSampler(); } catch (e2) { /* ignore */ }
+    errors.push('posecheck: ' + ((e && e.stack) || e));
+  }
+  try { await stopSampler(); } catch (e) { /* ignore */ }
+  // pure layout sweep for 6 / 9 / 10 seats (corner seats included)
+  if (W.reserveSpot && W.betSpot) {
+    out.layout = {};
+    for (const n of [6, 9, 10]) {
+      const L = { minMargin: 9, worst: null, bad: {}, spots: [] };
+      const spots = [];
+      for (let i = 0; i < n; i++) {
+        const rs = W.reserveSpot(i, n), bs = W.betSpot(i, n);
+        spots.push({ name: 'reserve' + i, x: rs.x, z: rs.z, kind: 'reserve' }); spots.push({ name: 'bet' + i, x: bs.x, z: bs.z, kind: 'bet' });
+      }
+      spots.push({ name: 'pot', x: TABLE.pot.x, z: TABLE.pot.z, kind: 'pot' });
+      const rects = [{ name: 'potLabel', x: TABLE.pot.x, z: TABLE.potLabelZ, hw: TABLE.potLabelW / 2, hh: TABLE.potLabelW * (100 / 360) / 2 }];
+      for (let k = 0; k < 5; k++) { const bp = T3 ? { x: (k - 2) * TABLE.boardSpacing, z: TABLE.boardZ } : null; rects.push({ name: 'board' + k, x: bp.x, z: bp.z, hw: 0.085, hh: 0.119 }); }
+      const circles = [];
+      const mid = T3.seatAngle(1, n) / 2, rr = 0.93;
+      circles.push({ name: 'drink+', x: TABLE.aFelt * rr * Math.sin(mid), z: TABLE.bFelt * rr * Math.cos(mid), r: 0.05 });
+      circles.push({ name: 'drink-', x: -TABLE.aFelt * rr * Math.sin(mid), z: TABLE.bFelt * rr * Math.cos(mid), r: 0.05 });
+      const ba = (T3.seatAngle(1, n) + T3.seatAngle(2, n)) / 2;
+      circles.push({ name: 'bottle', x: TABLE.aFelt * 0.86 * Math.sin(ba), z: TABLE.bFelt * 0.86 * Math.cos(ba), r: 0.055 });
+      for (let ds = 0; ds < n; ds++) { const th = T3.seatAngle(ds, n) - 0.32; circles.push({ name: 'button' + ds, x: 1.36 * Math.sin(th), z: 0.64 * Math.cos(th), r: 0.052 }); }
+      for (const sp of spots) {
+        const m = ellipseDist(sp.x, sp.z, PC.aF, PC.bF) - PC.stackR;
+        sp.margin = r4(m);
+        if (m < L.minMargin) { L.minMargin = r4(m); L.worst = { name: sp.name, x: r4(sp.x), z: r4(sp.z), margin: r4(m) }; }
+        if (m < PC.minMargin) L.bad[sp.name] = r4(m);
+        for (const rc of rects) { const d = pcChipRectOverlap(sp.x, sp.z, PC.stackR, rc.x, rc.z, rc.hw, rc.hh, 0); if (d > 0.0005) L.bad[sp.name + '/' + rc.name] = r4(d); }
+        for (const ci of circles) { const d = PC.stackR + ci.r - Math.hypot(sp.x - ci.x, sp.z - ci.z); if (d > 0.0005) L.bad[sp.name + '/' + ci.name] = r4(d); }
+        for (const o of spots) {
+          if (o === sp) continue;
+          if (sp.kind === 'reserve' && o.kind === 'reserve') continue;
+          const d = 2 * PC.stackR + 0.004 - Math.hypot(sp.x - o.x, sp.z - o.z);
+          if (d > 0.0005) L.bad[sp.name + '/' + o.name] = r4(d);
+        }
+      }
+      L.spots = spots.map((s) => ({ name: s.name, x: r4(s.x), z: r4(s.z), margin: s.margin }));
+      out.layout[n] = L;
+    }
+  }
+  out.pc = PC;
+  return out;
+}
+
 export async function runTest(app) {
   const info = app.info || {};
   const script = info.script || 'smoke';
@@ -3167,6 +3722,7 @@ export async function runTest(app) {
     else if (script === 'handresetnormal') extra = await runHandReset2(ctx, { normal: true });
     else if (script === 'rngsplit') extra = await runRngSplit(ctx);
     else if (script === 'film2027') extra = await runFilm2027(ctx);
+    else if (script === 'posecheck') extra = await runPoseCheck(ctx);
     else {
       // unknown script → fall back to smoke
       pending.push('unknown script "' + script + '" — ran smoke instead');

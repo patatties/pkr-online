@@ -9,6 +9,7 @@ import { Chips3D, chipBreakdown, CHIP_H } from './chips3d.js';
 import { Avatar } from './avatar.js';
 import { validateAvatarConfig, defaultAvatarConfig, EMOTE_BY_ID } from './avatarData.js';
 import { ensureAvatarAssets, avatarAssets } from './seat/avatarAssets.js';
+import { reserveSpot, betSpot, holeCardSpot } from './anim/tablefit.js';
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const easeInOut = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
@@ -713,9 +714,10 @@ export class PKRWorld {
     if (!this._dealerAvatar || this._dealerSeatCount !== n) {
       if (this._dealerAvatar) { this.scene.remove(this._dealerAvatar.root); this._dealerAvatar.dispose(); }
       const cfg = dealerConfig(n);
-      const av = new Avatar(cfg, { pose: 'sit', dealer: true, seatIndex: -1, phase: 0.29, bubbleRoot: this.bubbleLayer });
+      const av = new Avatar(cfg, { pose: 'sit', dealer: true, seatIndex: -1, seatCount: n, phase: 0.29, bubbleRoot: this.bubbleLayer });
       av.onCue = (name) => this._sfx(name);
       av.root.position.set(sp.x, 0, sp.z); av.root.rotation.y = facing;
+      av.layoutSeat();
       try { av.setExpression('smile'); } catch (_) {}
       this.scene.add(av.root);
       this._dealerAvatar = av; this._dealerSeatCount = n;
@@ -839,6 +841,9 @@ export class PKRWorld {
     this.cards = new Cards3D();
     this.cards.setFourColor(this.fourColor);
     this.table = new Table3D({ roomId, seatCount: n, quality: this.quality, chips: this.chips });
+    // bet spots on the felt (collision-checked layout in anim/tablefit.js; table3d.js stays untouched). The active
+    // ring and bet-labels read table.betPos(), so wrapping it keeps ring, labels and chip stacks on the same spot.
+    this.table.betPos = (i) => betSpot(i, n);
     this.scene.add(this.table.group);
     this.table.fx.add(this.chips.group);
     this.table.fx.add(this.cards.group);
@@ -966,11 +971,12 @@ export class PKRWorld {
       this.seats[i] = info;
       if (!this.avatars[i] || key !== prevKey) {
         if (this.avatars[i]) this._removeAvatar(i);
-        const av = new Avatar(cfg, { pose: 'sit', seatIndex: i, bubbleRoot: this.bubbleLayer });
+        const av = new Avatar(cfg, { pose: 'sit', seatIndex: i, seatCount: n, bubbleRoot: this.bubbleLayer });
         av.onCue = (name) => this._sfx(name);
         const p = seatPos(i, n);
         av.root.position.set(p.x, 0, p.z);
         av.root.rotation.y = seatFacing(i, n);
+        av.layoutSeat();
         this.scene.add(av.root);
         this.avatars[i] = av;
       }
@@ -1001,11 +1007,20 @@ export class PKRWorld {
   setActive(seatIndex) {
     this.activeSeat = Number.isFinite(+seatIndex) ? +seatIndex : -1;
     if (this.table) this.table.setActive(this.activeSeat);
+    const act = this.activeSeat >= 0 && this.avatars[this.activeSeat] ? this.avatars[this.activeSeat] : null;
+    const actHead = act && act.getHeadWorldPos ? act.getHeadWorldPos(new THREE.Vector3()) : null;
     for (let i = 0; i < this.seatCount; i++) {
       const av = this.avatars[i];
       if (!av) continue;
       if (i === this.activeSeat) av.setExpression('neutral');
       else if (av.autoExpr === 'neutral' && !av.action) av.setExpression('neutral');
+      // natural head behaviour: look at the player who is acting; the acting player looks at their chips / the pot
+      if (av.engine && av.engine.lookAtWorld) {
+        if (i === this.activeSeat) {
+          const bp = this.table.betPos(i), cp = this._chipOrigin(i);
+          av.engine.lookAtWorld(bp.x, TABLE.feltY, bp.z, 1.8);
+        } else if (actHead) av.engine.lookAtWorld(actHead.x, actHead.y, actHead.z, 1.9);
+      }
     }
     // the hero's turn (from showAction until confirm): the director is PINNED to the hero table view,
     // so the hole cards, board, pot and bet labels stay readable the whole time (QA issue 2).
@@ -1097,7 +1112,7 @@ export class PKRWorld {
       // PRIVACY: a face-down deal never receives a card texture — the mesh is an anonymous back with no card value.
       const mesh = reveal ? this.cards.createCard(cards[k]) : this.cards.createBack();
       this.cards.group.add(mesh);
-      const dst = this.table.holeCardPos(i, k, count, i === 0);
+      const dst = holeCardSpot(i, k, count, this.seatCount);
       const dy = fy + CARD_T * 0.5 + 0.0035 + k * 0.0006;
       this._setCardTilt(mesh, Math.PI / 2, dst.yaw, dst.x, dy, dst.z);
       meshes.push(mesh);
@@ -1130,7 +1145,7 @@ export class PKRWorld {
     for (let k = 0; k < count; k++) {
       const mesh = reveal ? this.cards.createCard(cards[k]) : this.cards.createBack();
       this.cards.group.add(mesh);
-      const dst = this.table.holeCardPos(i, k, count, i === 0);
+      const dst = holeCardSpot(i, k, count, this.seatCount);
       const dy = fy + CARD_T * 0.5 + 0.0035 + k * 0.0006;
       this._setCardTilt(mesh, Math.PI / 2, dst.yaw + 0.4, deck.x, deck.y, deck.z);
       mesh.scale.setScalar(0.85);
@@ -1154,6 +1169,7 @@ export class PKRWorld {
     }
     // register immediately so clearHand() can release these meshes; a stale continuation below is a no-op
     this.holeCards[i] = meshes; this.holeCount[i] = count; this.holeFaceUp[i] = false;
+    if (i === 0) { const hp = holeCardSpot(0, (count - 1) / 2, count, this.seatCount); try { this.avatars[0] && this.avatars[0].engine.lookAtWorld(hp.x, TABLE.feltY, hp.z, 1.3); } catch (_) {} }
     for (let k = 1; k < count; k++) this.tw.add({ dur: 1, delay: k * 110, onComplete: () => { if (!this._stale(token)) this._sfx('deal'); } });
     await this._gate('dealHole');
     await Promise.all(jobs);
@@ -1177,7 +1193,7 @@ export class PKRWorld {
       if (this.cards.isUnknown(mesh)) { if (cards && cards[k] != null) this.cards.revealCard(mesh, cards[k]); }
       if (this.cards.isUnknown(mesh)) continue;
       flipped++;
-      const dst = this.table.holeCardPos(i, k, meshes.length, i === 0);
+      const dst = holeCardSpot(i, k, meshes.length, this.seatCount);
       const fy = TABLE.feltY + CARD_T * 0.5 + 0.0035 + k * 0.0006;
       const yaw = dst.yaw;
       const delay = k * stagger;
@@ -1358,14 +1374,8 @@ export class PKRWorld {
     return [v.x, v.y, v.z];
   }
 
-  // the player's own (reserve) stack spot: on the felt just inside the rail, slightly to the player's right — within reach
-  _chipOrigin(i) {
-    const n = this.seatCount, th = seatAngle(i, n);
-    if (i === 0) return { x: 0.34, z: 0.630 };
-    // on the felt just inside the nearest edge, nudged to the player's right
-    const sp = feltSpotFor(i, this.seatCount, 0.03);
-    return { x: sp.x + Math.cos(th) * 0.09, z: sp.z - Math.sin(th) * 0.09 };
-  }
+  // the player's own (reserve) stack spot: on the felt inside the rail, collision-checked and reachable from the seat
+  _chipOrigin(i) { return reserveSpot(i, this.seatCount); }
 
   _syncPot() {
     if (!this.table || !this.chips) return;
@@ -1377,7 +1387,7 @@ export class PKRWorld {
       if (amt >= 90) {
         // big pot: a cluster of stacks like a real pot (largest at the back, change in front)
         const parts = amt >= 600 ? [0.5, 0.3, 0.2] : [0.6, 0.4];
-        const offs = parts.length === 3 ? [[-0.115, 0.02], [0.115, 0.035], [0.0, -0.105]] : [[-0.075, 0.0], [0.08, 0.02]];
+        const offs = parts.length === 3 ? [[-0.105, 0.015], [0.105, 0.03], [0.0, -0.095]] : [[-0.075, 0.0], [0.08, 0.015]];
         parts.forEach((fr, k) => {
           const st = this.chips.createStack(Math.max(1, Math.round(amt * fr)), { seed: 7 + k * 3, maxChips: 16 });
           st.position.set(pp.x + offs[k][0], TABLE.feltY + 0.002, pp.z + offs[k][1]);
@@ -1590,7 +1600,7 @@ export class PKRWorld {
     if (T.piles === 1) flight = Math.max(0.34, D * 0.93);
     flight = Math.min(flight, D * 0.92);
     const step = T.piles > 1 ? Math.max(0.03, Math.min(0.34, (D - flight) / (T.piles - 1))) : 0;   // per-pile stagger (s)
-    const landY = new Map();
+    const landY = new Map(), landBase = new Map();
     const flights = []; let order = 0, lastLand = flight;
     const maxParts = Math.max(1, ...partsList.map((p) => p.length));
     for (let pi = 0; pi < maxParts; pi++) {
@@ -1599,8 +1609,10 @@ export class PKRWorld {
         if (!part || !part.count) continue;
         const og = this._chipOrigin(w);
         const g = this.chips._denomStack(part.denom, part.count, 11 + wi * 5 + pi * 3);
-        const yOff = landY.get(w) || 0;
-        landY.set(w, yOff + part.count * CHIP_H + 0.0006);
+        // the flying pile lands ON TOP of the winner's current reserve stack (never inside it); next piles stack above
+        if (!landBase.has(w)) { const rr = this.reserves[w], rg = rr && rr.group; landBase.set(w, rg && rg.userData && rg.userData.height ? rg.userData.height + 0.001 : 0); }
+        const yOff = landBase.get(w) + (landY.get(w) || 0);
+        landY.set(w, (landY.get(w) || 0) + part.count * CHIP_H + 0.0006);
         const lx = og.x + Math.sin(pi * 2.1 + wi * 3.3) * 0.004, lz = og.z + Math.cos(pi * 1.7 + wi * 2.9) * 0.004;
         const sx = pp.x + (wi - (winners.length - 1) / 2) * 0.03, sz = pp.z + (pi % 2 ? 0.02 : -0.02);
         const delay = order * step;
@@ -1853,4 +1865,4 @@ export class PKRWorld {
   }
 }
 
-export { TABLE, formatChips };
+export { TABLE, formatChips, reserveSpot, betSpot };

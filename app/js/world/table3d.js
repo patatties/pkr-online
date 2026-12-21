@@ -1,9 +1,14 @@
-// PKR world — oval racetrack poker table, chairs, name plates, dealer puck, layout helpers.
+// PKR world — high-poly oval racetrack poker table, sculpted club chairs, name plates, dealer puck,
+// dealer station and layout helpers. Static geometry of table + chairs is merged per material (Builder).
 import * as THREE from '../../vendor/three/three.module.js';
 import {
-  makeTex, feltTexture, drawPlate, drawPill, dealerButtonTexture, leatherTexture, normalFromCanvas,
-  contactShadowTexture, cardBackTexture, mkCanvas,
+  makeTex, feltTexture, drawPlate, drawPill, dealerButtonTexture, cardBackTexture, mkCanvas, contactShadowTexture, normalFromCanvas,
 } from './textures.js';
+import {
+  MatStore, Builder, bevelBox, lathe, tube, ellipseBand, ellipseTube, ellipsePoints, ellipseShape, ellipseHole,
+  instanced, TAU,
+} from './env/kit.js';
+import { addClubChair, addBottle, addGlass, pipingLoop } from './env/props.js';
 
 export const TABLE = {
   feltY: 0.76,
@@ -20,9 +25,9 @@ export const TABLE = {
 };
 
 const ROOM_STYLE = {
-  apartment: { rail: '#4e3322', railTop: '#5d3e29', wood: '#6b4527', woodD: '#4b2f1a', cushion: '#5b3c28', chairWood: '#6d4728', chairSeat: '#5a3b27', pip: '#c9a46a' },
-  lounge: { rail: '#1f2c38', railTop: '#273748', wood: '#1a232d', woodD: '#10171e', cushion: '#2c3e50', chairWood: '#22303d', chairSeat: '#33485c', pip: '#c9a24a' },
-  casino: { rail: '#3a171a', railTop: '#4a1e22', wood: '#3a1e16', woodD: '#24110c', cushion: '#521c22', chairWood: '#44241a', chairSeat: '#5e1e25', pip: '#d6a94a' },
+  apartment: { rail: '#503423', railTop: '#61412c', wood: '#6b4527', woodD: '#4b2f1a', woodL: '#8b5e37', cushion: '#5b3c28', chairWood: '#6d4728', chairSeat: '#5c3d29', chairD: '#3a2518', pip: '#c9a46a' },
+  lounge: { rail: '#1f2c38', railTop: '#283a4c', wood: '#1a232d', woodD: '#10171e', woodL: '#2b3c4e', cushion: '#2c3e50', chairWood: '#22303d', chairSeat: '#33485c', chairD: '#1b2938', pip: '#c9a24a' },
+  casino: { rail: '#3d181b', railTop: '#4f2025', wood: '#3a1e16', woodD: '#24110c', woodL: '#5c2e1f', cushion: '#521c22', chairWood: '#44241a', chairSeat: '#611f26', chairD: '#34121a', pip: '#d6a94a' },
 };
 
 function seatEllipse(n) {
@@ -67,17 +72,6 @@ export function seatFacing(i, n) {
   return Math.atan2(-p.x, -p.z);
 }
 
-function ellipseShape(a, b) {
-  const s = new THREE.Shape();
-  s.absellipse(0, 0, a, b, 0, Math.PI * 2, false, 0);
-  return s;
-}
-function ellipseHole(a, b) {
-  const p = new THREE.Path();
-  p.absellipse(0, 0, a, b, 0, Math.PI * 2, true, 0);
-  return p;
-}
-
 export function formatChips(n) {
   const v = Math.abs(Number(n) || 0);
   if (Math.abs(v - Math.round(v)) > 0.004) {
@@ -97,57 +91,53 @@ export class Table3D {
     this.plates = []; this.betLabels = []; this.statuses = [];
     this.active = -1; this.dealer = -1; this.positions = [];
     this._platesData = [];
+    this.M = new MatStore();
+    this._b = new Builder();
+    this._mats();
     this._buildTable();
     this._buildDealerButton();
     this._buildActiveRing();
     this._buildChairs();
+    this._finalizeStatic();
     for (let i = 0; i < seatCount; i++) this._buildPlate(i);
     this._buildBetLabels();
     this._buildPotLabel();
     this._buildHoverLabels();
   }
 
+  _mats() {
+    const S = this.style, M = this.M;
+    this.mat = {
+      rail: M.leather('t-rail', S.rail, { seed: 5, repeat: [2.4, 2.4], rough: 0.56, normal: 2.4 }),
+      railTop: M.leather('t-railTop', S.railTop, { seed: 9, repeat: [2.4, 2.4], rough: 0.44, normal: 2.2 }),
+      wood: M.wood('t-wood', S.wood, { seed: 13, repeat: [1.2, 1.2], rough: 0.4, normal: 1.2 }),
+      woodD: M.wood('t-woodD', S.woodD, { seed: 17, repeat: [1.2, 1.2], rough: 0.46, normal: 1.2 }),
+      woodL: M.wood('t-woodL', S.woodL, { seed: 19, repeat: [1.2, 1.2], rough: 0.4, normal: 1.2 }),
+      pip: M.metal('t-pip', S.pip, { rough: 0.24, metal: 0.96 }),
+      stitch: M.paint('t-stitch', '#efe3c8', { rough: 0.72 }),
+      cupDark: M.paint('t-cup', '#0b0b0c', { rough: 0.42, metal: 0.3 }),
+      dark: M.paint('t-dark', '#090c10', { rough: 0.5, metal: 0.3 }),
+      glass: M.glass('t-glass', '#e2f1f5', 0.3),
+      whisky: M.plain('t-whisky', '#b25f1c', { rough: 0.1, transparent: true, opacity: 0.86, depthWrite: false }),
+      bottle: M.paint('t-bottle', '#1f4a2c', { rough: 0.08, metal: 0.05, transparent: true, opacity: 0.9, depthWrite: false }),
+      label: M.paint('t-label', '#e8dcc0', { rough: 0.8 }),
+      // chair leather (pebbled, full PBR maps)
+      chairWood: M.wood('t-chairWood', S.chairWood, { seed: 23, repeat: [1.6, 1.6], rough: 0.46, normal: 1.2 }),
+      chairSeat: M.leather('t-chairSeat', S.chairSeat, { seed: 33, repeat: [2.2, 2.2], rough: 0.5, normal: 2.2 }),
+      chairD: M.leather('t-chairD', S.chairD, { seed: 37, repeat: [2.2, 2.2], rough: 0.48, normal: 2.2 }),
+    };
+  }
+
+  _finalizeStatic() {
+    const meshes = this._b.finalize(this.static);
+    for (const m of meshes) if (m.material.transparent) m.renderOrder = 1;
+  }
+
   // --------------------------------------------------------------- static ----
   _buildTable() {
-    const S = this.style, T = TABLE;
-    // pebbled leather for the padded rail (extrude UVs are in metres -> repeat scales the grain)
-    const mkLeather = (col, seed, rough) => {
-      const cv = leatherTexture(col, seed);
-      const t = makeTex(cv, { repeat: [2.4, 2.4] });
-      const m = new THREE.MeshStandardMaterial({ map: t, roughness: rough, metalness: 0.04 });
-      m.normalMap = new THREE.CanvasTexture(normalFromCanvas(cv, 2.6)); m.normalMap.colorSpace = THREE.NoColorSpace;
-      m.normalMap.wrapS = m.normalMap.wrapT = THREE.RepeatWrapping; m.normalMap.repeat.set(2.4, 2.4);
-      m.normalScale = new THREE.Vector2(0.55, 0.55);
-      return m;
-    };
-    const railMat = mkLeather(S.rail, 5, 0.56);
-    const railTopMat = mkLeather(S.railTop, 9, 0.46);
-    const woodMat = new THREE.MeshStandardMaterial({ color: S.wood, roughness: 0.42, metalness: 0.06 });
-    const woodDMat = new THREE.MeshStandardMaterial({ color: S.woodD, roughness: 0.5, metalness: 0.06 });
-    const pipMat = new THREE.MeshStandardMaterial({ color: S.pip, roughness: 0.3, metalness: 0.82 });
+    const S = this.style, T = TABLE, b = this._b, mm = this.mat;
 
-    // rail (padded leather ring)
-    const railShape = ellipseShape(T.aRail - 0.03, T.bRail - 0.03);
-    railShape.holes.push(ellipseHole(T.aFelt + 0.005, T.bFelt + 0.005));
-    const railGeo = new THREE.ExtrudeGeometry(railShape, { depth: 0.055, bevelEnabled: true, bevelThickness: 0.03, bevelSize: 0.028, bevelSegments: 5, curveSegments: 72 });
-    railGeo.rotateX(-Math.PI / 2);
-    const rail = new THREE.Mesh(railGeo, railMat);
-    rail.position.y = 0.775; rail.castShadow = true; rail.receiveShadow = true; this.static.add(rail);
-    // soft top pad
-    const padShape = ellipseShape(T.aRail - 0.085, T.bRail - 0.085);
-    padShape.holes.push(ellipseHole(T.aFelt + 0.055, T.bFelt + 0.055));
-    const padGeo = new THREE.ExtrudeGeometry(padShape, { depth: 0.018, bevelEnabled: true, bevelThickness: 0.018, bevelSize: 0.018, bevelSegments: 4, curveSegments: 72 });
-    padGeo.rotateX(-Math.PI / 2);
-    const pad = new THREE.Mesh(padGeo, railTopMat);
-    pad.position.y = 0.842; pad.castShadow = true; pad.receiveShadow = true; this.static.add(pad);
-    // gold piping ring on the rail
-    const pipShape = ellipseShape(T.aRail - 0.155, T.bRail - 0.15);
-    pipShape.holes.push(ellipseHole(T.aRail - 0.172, T.bRail - 0.167));
-    const pipGeo = new THREE.ExtrudeGeometry(pipShape, { depth: 0.006, bevelEnabled: false, curveSegments: 64 });
-    pipGeo.rotateX(-Math.PI / 2);
-    const pip = new THREE.Mesh(pipGeo, pipMat); pip.position.y = 0.876; pip.castShadow = false; this.static.add(pip);
-
-    // felt (cloth weave normal map derived from a downscaled copy of the printed cloth)
+    // ---- felt (cloth with weave normal map; exact same radius / height as before)
     const feltCanvas = feltTexture(this.roomId);
     const feltTex = makeTex(feltCanvas);
     feltTex.anisotropy = 16;
@@ -158,95 +148,139 @@ export class Table3D {
       nt.colorSpace = THREE.NoColorSpace; nt.wrapS = nt.wrapT = THREE.ClampToEdgeWrapping;
       feltMat.normalMap = nt; feltMat.normalScale = new THREE.Vector2(0.38, 0.38);
     }
-    const feltGeo = new THREE.CircleGeometry(1, 96); feltGeo.rotateX(-Math.PI / 2);
+    const feltGeo = new THREE.CircleGeometry(1, 112); feltGeo.rotateX(-Math.PI / 2);
     const felt = new THREE.Mesh(feltGeo, feltMat);
     felt.scale.set(T.aFelt, 1, T.bFelt); felt.position.y = T.feltY; felt.receiveShadow = true; this.static.add(felt);
     this.felt = felt;
 
+    // ---- padded leather rail (multi-layer: wooden trim, main rail, soft top pad, pipings, stitches)
     // wooden outer trim ring under the rail
-    const trimShape = ellipseShape(T.aRail - 0.005, T.bRail - 0.005);
-    trimShape.holes.push(ellipseHole(T.aRail - 0.085, T.bRail - 0.085));
-    const trimGeo = new THREE.ExtrudeGeometry(trimShape, { depth: 0.075, bevelEnabled: true, bevelThickness: 0.012, bevelSize: 0.014, bevelSegments: 3, curveSegments: 72 });
-    trimGeo.rotateX(-Math.PI / 2);
-    const trim = new THREE.Mesh(trimGeo, woodMat);
-    trim.position.y = 0.652; trim.castShadow = true; trim.receiveShadow = true; this.static.add(trim);
+    b.add(ellipseBand(T.aRail - 0.005, T.bRail - 0.005, T.aRail - 0.085, T.bRail - 0.085, 0.075, 0.012, 3, 104), mm.wood, { y: 0.652 });
+    // brass bead under the wooden trim
+    b.add(ellipseTube(T.aRail - 0.035, T.bRail - 0.035, 0.662, 0.011, 120, 6), mm.pip, { });
+    // main padded rail
+    b.add(ellipseBand(T.aRail - 0.03, T.bRail - 0.03, T.aFelt + 0.005, T.bFelt + 0.005, 0.055, 0.03, 5, 104), mm.rail, { y: 0.775 });
+    // soft top pad
+    b.add(ellipseBand(T.aRail - 0.085, T.bRail - 0.085, T.aFelt + 0.055, T.bFelt + 0.055, 0.018, 0.018, 4, 104), mm.railTop, { y: 0.842 });
+    // inner leather bead where the felt meets the rail
+    b.add(ellipseTube(T.aFelt + 0.022, T.bFelt + 0.022, T.feltY + 0.012, 0.017, 112, 8), mm.chairD, {});
+    // gold piping rings on the pad
+    b.add(ellipseTube(T.aRail - 0.155, T.bRail - 0.15, 0.8775, 0.012, 130, 8), mm.pip, {});
+    b.add(ellipseTube(T.aFelt + 0.052, T.bFelt + 0.052, 0.8765, 0.0075, 120, 6), mm.pip, {});
+    // cream rolled-leather seam between pad and rail
+    b.add(ellipseTube(T.aRail - 0.118, T.bRail - 0.118, 0.872, 0.006, 120, 5), mm.stitch, { cast: false });
 
-    // apron (table skirt)
-    const apronShape = ellipseShape(T.aRail - 0.075, T.bRail - 0.075);
-    apronShape.holes.push(ellipseHole(T.aRail - 0.14, T.bRail - 0.14));
-    const apronGeo = new THREE.ExtrudeGeometry(apronShape, { depth: 0.34, bevelEnabled: false, curveSegments: 72 });
-    apronGeo.rotateX(-Math.PI / 2);
-    const apron = new THREE.Mesh(apronGeo, woodDMat);
-    apron.position.y = 0.32; apron.castShadow = true; apron.receiveShadow = true; this.static.add(apron);
-
-    // stitched seams along the padded rail (two rows of cream stitches, one instanced draw call)
+    // saddle-stitch rows (instanced: 2 rows on top + 1 vertical row on the rail flank)
     {
-      const stitchMat = new THREE.MeshStandardMaterial({ color: '#efe3c8', roughness: 0.72 });
-      const seams = [[T.aFelt + 0.024, T.bFelt + 0.024, 0.8805], [T.aRail - 0.105, T.bRail - 0.105, 0.8805]];
-      const per = 150;
-      const inst = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), stitchMat, per * seams.length);
-      const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), sc = new THREE.Vector3(), pos = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
+      const topGeo = new THREE.BoxGeometry(0.0075, 0.0045, 0.034);
+      const sideGeo = new THREE.BoxGeometry(0.006, 0.032, 0.0075);
+      const rows = [
+        { a: T.aFelt + 0.045, b: T.bFelt + 0.045, y: 0.8792, n: 170 },
+        { a: T.aRail - 0.10, b: T.bRail - 0.10, y: 0.8792, n: 170 },
+      ];
+      let count = 0; for (const r of rows) count += r.n;
+      const inst = new THREE.InstancedMesh(topGeo, mm.stitch, count);
+      const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), sc = new THREE.Vector3(1, 1, 1), pos = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
       let si = 0;
-      for (const [ea, eb, ey] of seams) {
-        for (let k = 0; k < per; k++) {
-          const t = (k / per) * Math.PI * 2;
-          q.setFromAxisAngle(up, Math.atan2(ea * Math.cos(t), -eb * Math.sin(t)));
-          pos.set(ea * Math.sin(t), ey, eb * Math.cos(t)); sc.set(0.0075, 0.005, 0.038);
-          m4.compose(pos, q, sc); inst.setMatrixAt(si++, m4);
-        }
+      for (const r of rows) for (let k = 0; k < r.n; k++) {
+        const t = (k / r.n) * TAU;
+        q.setFromAxisAngle(up, Math.atan2(r.a * Math.cos(t), -r.b * Math.sin(t)));
+        pos.set(r.a * Math.sin(t), r.y, r.b * Math.cos(t));
+        m4.compose(pos, q, sc); inst.setMatrixAt(si++, m4);
       }
-      inst.instanceMatrix.needsUpdate = true; inst.castShadow = false; inst.receiveShadow = false;
+      inst.instanceMatrix.needsUpdate = true; inst.castShadow = false; inst.receiveShadow = false; inst.name = 't-stitch-top';
       this.static.add(inst);
-    }
-    // cup holders on the rail beside every seat + drinks on the felt
-    {
-      const cupDark = new THREE.MeshStandardMaterial({ color: '#0b0b0c', roughness: 0.45, metalness: 0.25 });
-      const rimGeo = new THREE.TorusGeometry(0.056, 0.0075, 6, 22), cupGeo = new THREE.CylinderGeometry(0.055, 0.05, 0.014, 22);
-      for (let i = 0; i < this.seatCount; i++) {
-        const th = seatAngle(i, this.seatCount) + 0.11;
-        const cx = (T.aRail - 0.102) * Math.sin(th), cz = (T.bRail - 0.102) * Math.cos(th);
-        const cup = new THREE.Mesh(cupGeo, cupDark); cup.position.set(cx, 0.882, cz); cup.receiveShadow = true; this.static.add(cup);
-        const rim = new THREE.Mesh(rimGeo, pipMat); rim.rotation.x = Math.PI / 2; rim.position.set(cx, 0.889, cz); this.static.add(rim);
+      // vertical flank stitches
+      const nS = 190; const instS = new THREE.InstancedMesh(sideGeo, mm.stitch, nS);
+      const ea = T.aRail - 0.004, eb = T.bRail - 0.004;
+      for (let k = 0; k < nS; k++) {
+        const t = (k / nS) * TAU;
+        q.setFromAxisAngle(up, Math.atan2(ea * Math.cos(t), -eb * Math.sin(t)));
+        pos.set(ea * Math.sin(t), 0.812, eb * Math.cos(t));
+        m4.compose(pos, q, sc); instS.setMatrixAt(k, m4);
       }
-      const glassMat = new THREE.MeshStandardMaterial({ color: '#e2f1f5', roughness: 0.04, metalness: 0.0, transparent: true, opacity: 0.3, depthWrite: false });
-      const whiskyMat = new THREE.MeshStandardMaterial({ color: '#b25f1c', roughness: 0.1, metalness: 0.0, transparent: true, opacity: 0.86 });
-      const glassGeo = new THREE.CylinderGeometry(0.046, 0.038, 0.105, 20, 1, true);
-      const liqGeo = new THREE.CylinderGeometry(0.039, 0.034, 0.045, 18);
-      const baseGeo = new THREE.CylinderGeometry(0.038, 0.038, 0.014, 18);
+      instS.instanceMatrix.needsUpdate = true; instS.castShadow = false; instS.receiveShadow = false; instS.name = 't-stitch-side';
+      this.static.add(instS);
+    }
+
+    // ---- apron (table skirt) with raised panels, brass inlay lines and medallions
+    b.add(ellipseBand(T.aRail - 0.06, T.bRail - 0.06, T.aRail - 0.15, T.bRail - 0.15, 0.30, 0.012, 2, 104), mm.woodD, { y: 0.34 });
+    {
+      const nP = 26, pa = T.aRail - 0.05, pb = T.bRail - 0.05;
+      for (let k = 0; k < nP; k++) {
+        const t = (k / nP) * TAU + 0.06;
+        const x = pa * Math.sin(t), z = pb * Math.cos(t);
+        // outward normal of the ellipse at t
+        const nx = Math.sin(t) / pa, nz = Math.cos(t) / pb, l = Math.hypot(nx, nz) || 1;
+        const ry = Math.atan2(nx / l, nz / l);
+        b.add(bevelBox(0.27, 0.2, 0.024, 0.02, 0.012, 2, 2), mm.woodL, { x, y: 0.494, z, ry });
+        b.add(new THREE.BoxGeometry(0.32, 0.025, 0.018), mm.woodD, { x: x + (nx / l) * 0.008, y: 0.607, z: z + (nz / l) * 0.008, ry, cast: false });
+        b.add(new THREE.BoxGeometry(0.32, 0.025, 0.018), mm.woodD, { x: x + (nx / l) * 0.008, y: 0.381, z: z + (nz / l) * 0.008, ry, cast: false });
+      }
+      // brass inlay lines along the apron
+      b.add(ellipseTube(T.aRail - 0.044, T.bRail - 0.044, 0.638, 0.0085, 130, 6), mm.pip, {});
+      b.add(ellipseTube(T.aRail - 0.044, T.bRail - 0.044, 0.348, 0.0085, 130, 6), mm.pip, {});
+      // 4 brass medallions (front/back/left/right)
+      for (const [mx, mz, ry] of [[0, T.bRail - 0.04, 0], [0, -(T.bRail - 0.04), Math.PI], [T.aRail - 0.04, 0, Math.PI / 2], [-(T.aRail - 0.04), 0, -Math.PI / 2]]) {
+        b.add(new THREE.CylinderGeometry(0.072, 0.072, 0.022, 26), mm.pip, { x: mx, y: 0.494, z: mz, rx: Math.PI / 2, ry });
+        b.add(new THREE.CylinderGeometry(0.052, 0.052, 0.026, 24), mm.woodD, { x: mx, y: 0.494, z: mz, rx: Math.PI / 2, ry, cast: false });
+        b.add(new THREE.TorusGeometry(0.06, 0.008, 6, 24), mm.pip, { x: mx, y: 0.494, z: mz + (mz > 0 ? 0.012 : mz < 0 ? -0.012 : 0), rx: Math.PI / 2, ry: ry + Math.PI / 2, cast: false });
+      }
+    }
+
+    // ---- cup holders beside every seat (dark recess + brass rim + leather coaster)
+    for (let i = 0; i < this.seatCount; i++) {
+      const th = seatAngle(i, this.seatCount) + 0.11;
+      const cx = (T.aRail - 0.102) * Math.sin(th), cz = (T.bRail - 0.102) * Math.cos(th);
+      b.add(new THREE.CylinderGeometry(0.058, 0.052, 0.018, 20), mm.cupDark, { x: cx, y: 0.879, z: cz, cast: false });
+      b.add(new THREE.TorusGeometry(0.057, 0.008, 6, 24), mm.pip, { x: cx, y: 0.889, z: cz, rx: Math.PI / 2, cast: false });
+      b.add(new THREE.CylinderGeometry(0.05, 0.05, 0.004, 20), mm.chairD, { x: cx, y: 0.8895, z: cz, cast: false });
+    }
+
+    // ---- drinks & bottle on the felt (kept between the betting positions, same spots as before)
+    {
       const drink = (x, z, filled) => {
-        const gl = new THREE.Mesh(glassGeo, glassMat); gl.position.set(x, T.feltY + 0.0555, z); this.static.add(gl);
-        const bs = new THREE.Mesh(baseGeo, glassMat); bs.position.set(x, T.feltY + 0.007, z); this.static.add(bs);
-        if (filled) { const lq = new THREE.Mesh(liqGeo, whiskyMat); lq.position.set(x, T.feltY + 0.035, z); this.static.add(lq); }
+        addGlass(b, this.M, { kind: 'tumbler', x, y: T.feltY + 0.002, z, mat: mm.glass, liquidMat: filled ? mm.whisky : null });
       };
       const mid = seatAngle(1, this.seatCount) / 2, r = 0.93;
       drink(T.aFelt * r * Math.sin(mid), T.bFelt * r * Math.cos(mid), 1);
       drink(-T.aFelt * r * Math.sin(mid), T.bFelt * r * Math.cos(mid), 1);
-      // bottle between the two seats left of hero
       const ba = (seatAngle(1, this.seatCount) + seatAngle(2, this.seatCount)) / 2;
       const bx = T.aFelt * 0.86 * Math.sin(ba), bz = T.bFelt * 0.86 * Math.cos(ba);
-      const bottleMat = new THREE.MeshStandardMaterial({ color: '#1f4a2c', roughness: 0.08, metalness: 0.05, transparent: true, opacity: 0.9 });
-      const bb = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.044, 0.21, 18), bottleMat); bb.position.set(bx, T.feltY + 0.105, bz); bb.castShadow = true; this.static.add(bb);
-      const nb = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.022, 0.095, 12), bottleMat); nb.position.set(bx, T.feltY + 0.255, bz); this.static.add(nb);
-      const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.016, 0.02, 12), pipMat); cap.position.set(bx, T.feltY + 0.31, bz); this.static.add(cap);
-      const lbl = new THREE.Mesh(new THREE.CylinderGeometry(0.0455, 0.0455, 0.075, 18, 1, true), new THREE.MeshStandardMaterial({ color: '#e8dcc0', roughness: 0.8 })); lbl.position.set(bx, T.feltY + 0.1, bz); this.static.add(lbl);
+      addBottle(b, this.M, { x: bx, y: T.feltY + 0.004, z: bz, h: 0.31, mat: mm.bottle, labelMat: mm.label, capMat: mm.pip });
     }
 
-    // pedestal + feet
-    const ped = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.46, 0.5, 28), woodMat);
-    ped.position.y = 0.3; ped.castShadow = true; ped.receiveShadow = true; this.static.add(ped);
-    const collar = new THREE.Mesh(new THREE.CylinderGeometry(0.62, 0.5, 0.1, 28), woodMat);
-    collar.position.y = 0.56; collar.scale.z = 0.62; collar.castShadow = true; this.static.add(collar);
-    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.86, 0.94, 0.1, 36), woodDMat);
-    base.position.y = 0.06; base.scale.z = 0.6; base.castShadow = true; base.receiveShadow = true; this.static.add(base);
-    const baseTrim = new THREE.Mesh(new THREE.CylinderGeometry(0.9, 0.9, 0.025, 36), pipMat);
-    baseTrim.position.y = 0.115; baseTrim.scale.z = 0.6; this.static.add(baseTrim);
+    // ---- pedestal: moulded plinth, turned & fluted column, under-table collar, brass trim, padded footrest ring
+    b.add(lathe([[0.0, 0.0], [0.95, 0.0], [0.97, 0.02], [0.93, 0.055], [0.86, 0.08], [0.78, 0.088]], 44), mm.woodD, { y: 0.012, sz: 0.6 });
+    b.add(ellipseBand(0.975, 0.585, 0.90, 0.54, 0.022, 0.008, 2, 64), mm.pip, { y: 0.078 });
+    // turned column
+    b.add(lathe([[0.40, 0.0], [0.43, 0.025], [0.36, 0.06], [0.28, 0.11], [0.255, 0.16], [0.29, 0.22], [0.36, 0.27], [0.46, 0.3], [0.52, 0.31]], 36), mm.wood, { y: 0.095 });
+    // fluting ribs around the column
+    for (let k = 0; k < 18; k++) {
+      const a = (k / 18) * TAU;
+      b.add(new THREE.CylinderGeometry(0.024, 0.024, 0.19, 8), mm.woodD, { x: Math.cos(a) * 0.278, y: 0.185, z: Math.sin(a) * 0.278 });
+    }
+    b.add(new THREE.TorusGeometry(0.30, 0.018, 8, 30), mm.pip, { x: 0, y: 0.118, z: 0, rx: Math.PI / 2 });
+    b.add(new THREE.TorusGeometry(0.30, 0.016, 8, 30), mm.pip, { x: 0, y: 0.262, z: 0, rx: Math.PI / 2 });
+    // under-table collar (flattened dome)
+    b.add(lathe([[0.0, 0.0], [0.99, 0.0], [0.94, 0.028], [0.64, 0.072], [0.46, 0.086]], 40), mm.woodD, { y: 0.252, sz: 0.56 });
+    // padded footrest ring around the pedestal, brass core + spokes
+    b.add(ellipseTube(0.95, 0.60, 0.168, 0.036, 84, 10), mm.railTop, {});
+    b.add(ellipseTube(0.985, 0.625, 0.168, 0.012, 84, 6), mm.pip, {});
+    b.add(ellipseTube(0.915, 0.575, 0.168, 0.012, 84, 6), mm.pip, {});
+    for (const a of [0.7, Math.PI - 0.7, Math.PI + 0.7, -0.7]) {
+      b.add(new THREE.BoxGeometry(0.56, 0.045, 0.05), mm.woodD, { x: Math.cos(a) * 0.52, y: 0.168, z: Math.sin(a) * 0.34, ry: -a + Math.PI / 2 });
+    }
+    // soft contact shadow under the table
+    const blobMat = new THREE.MeshBasicMaterial({ map: makeTex(contactShadowTexture()), transparent: true, opacity: 0.55, depthWrite: false, color: '#000000' });
+    b.add(new THREE.PlaneGeometry(1, 1), blobMat, { y: 0.019, rx: -Math.PI / 2, sx: 4.4, sy: 2.9, cast: false, recv: false });
   }
 
   _buildDealerButton() {
     const tex = dealerButtonTexture();
     const side = new THREE.MeshStandardMaterial({ color: '#f2efe4', roughness: 0.45 });
     const top = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.45 });
-    const geo = new THREE.CylinderGeometry(0.052, 0.052, 0.018, 28);
+    const geo = new THREE.CylinderGeometry(0.052, 0.052, 0.018, 32);
     const m = new THREE.Mesh(geo, [side, top, side]);
     m.castShadow = true; m.receiveShadow = true; m.visible = false;
     this.group.add(m);
@@ -254,118 +288,82 @@ export class Table3D {
   }
 
   _buildActiveRing() {
-    const g = new THREE.TorusGeometry(0.15, 0.010, 8, 40); g.rotateX(-Math.PI / 2);
+    const g = new THREE.TorusGeometry(0.15, 0.010, 8, 44); g.rotateX(-Math.PI / 2);
     const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: '#ffd76a', roughness: 0.3, metalness: 0.4, emissive: '#ffb733', emissiveIntensity: 1.4 }));
     m.visible = false; m.position.y = TABLE.feltY + 0.004; this.group.add(m);
     this.activeRing = m;
   }
 
   _buildChairs() {
-    const S = this.style, n = this.seatCount;
-    const chairWood = new THREE.MeshStandardMaterial({ color: S.chairWood, roughness: 0.5, metalness: 0.05 });
-    const chairSeatCv = leatherTexture(S.chairSeat, 13);
-    const chairSeat = new THREE.MeshStandardMaterial({ map: makeTex(chairSeatCv, { repeat: [1.5, 1.5] }), roughness: 0.55 });
-    chairSeat.normalMap = new THREE.CanvasTexture(normalFromCanvas(chairSeatCv, 2.4)); chairSeat.normalMap.colorSpace = THREE.NoColorSpace;
-    chairSeat.normalMap.wrapS = chairSeat.normalMap.wrapT = THREE.RepeatWrapping; chairSeat.normalMap.repeat.set(1.5, 1.5);
-    chairSeat.normalScale = new THREE.Vector2(0.5, 0.5);
-    const chairSeatD = new THREE.MeshStandardMaterial({ color: S.chairSeat, roughness: 0.62 });
-    const brass = new THREE.MeshStandardMaterial({ color: S.pip, roughness: 0.32, metalness: 0.8 });
-    const legs = new THREE.BoxGeometry(0.06, 0.42, 0.06);
-    const seatBase = new THREE.BoxGeometry(0.6, 0.07, 0.56);
-    const cushion = new THREE.BoxGeometry(0.55, 0.09, 0.52);
-    const post = new THREE.BoxGeometry(0.065, 0.7, 0.065);
-    const topRail = new THREE.BoxGeometry(0.64, 0.1, 0.075);
-    const crest = new THREE.CylinderGeometry(0.058, 0.058, 0.6, 10);
-    const backPad = new THREE.BoxGeometry(0.5, 0.62, 0.085);
-    const backPad2 = new THREE.BoxGeometry(0.44, 0.34, 0.05);
-    const button = new THREE.SphereGeometry(0.02, 8, 6);
-    const armPad = new THREE.BoxGeometry(0.065, 0.05, 0.5);
-    const armPost = new THREE.BoxGeometry(0.05, 0.24, 0.05);
-    const blobTex = contactShadowTexture();
-    const blobGeoTex = makeTex(blobTex);
-    const mk = (geo, mat, x, y, z, rx = 0, rz = 0) => {
-      const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.rotation.x = rx; m.rotation.z = rz;
-      m.castShadow = true; m.receiveShadow = true; return m;
-    };
+    const S = this.style, n = this.seatCount, b = this._b, mm = this.mat;
+    const chairM = { wood: mm.chairWood, leather: mm.chairSeat, leatherD: mm.chairD, stitch: mm.stitch, brass: mm.pip, dark: mm.dark };
+    const blobMat = new THREE.MeshBasicMaterial({ map: makeTex(contactShadowTexture()), transparent: true, opacity: 0.55, depthWrite: false, color: '#000000' });
     for (let i = 0; i < n; i++) {
       const p = seatPos(i, n);
-      const ch = new THREE.Group();
-      ch.position.set(p.x, 0, p.z); ch.rotation.y = seatFacing(i, n);
-      for (const [lx, lz] of [[-0.26, 0.23], [0.26, 0.23], [-0.26, -0.2], [0.26, -0.2]]) ch.add(mk(legs, chairWood, lx, 0.21, lz));
-      ch.add(mk(seatBase, chairWood, 0, 0.43, 0));
-      ch.add(mk(cushion, chairSeat, 0, 0.49, 0.02));
-      // piped seat edge
-      const piping = new THREE.Mesh(new THREE.BoxGeometry(0.57, 0.018, 0.54), brass); piping.position.set(0, 0.447, 0.02); piping.castShadow = false; ch.add(piping);
-      // tall tufted back (slightly reclined), crest rail, brass nail heads
-      const back = new THREE.Group(); back.position.set(0, 0.46, -0.28); back.rotation.x = -0.11; ch.add(back);
-      back.add(mk(post, chairWood, -0.28, 0.37, 0));
-      back.add(mk(post, chairWood, 0.28, 0.37, 0));
-      back.add(mk(topRail, chairWood, 0, 0.73, 0));
-      const cr = mk(crest, chairWood, 0, 0.77, -0.005, 0, Math.PI / 2); cr.scale.set(1, 1, 1); back.add(cr);
-      back.add(mk(backPad, chairSeat, 0, 0.39, 0.03));
-      back.add(mk(backPad2, chairSeatD, 0, 0.45, 0.082));
-      for (const [bx, by] of [[-0.13, 0.58], [0, 0.58], [0.13, 0.58], [-0.13, 0.3], [0, 0.3], [0.13, 0.3]]) { const b = mk(button, chairWood, bx, by, 0.112); b.castShadow = false; back.add(b); }
-      for (let k = 0; k < 5; k++) { const nh = mk(button, brass, -0.24 + k * 0.12, 0.708, 0.045); nh.castShadow = false; nh.scale.setScalar(0.6); back.add(nh); }
-      // slim wooden armrests
-      for (const sx of [-1, 1]) {
-        back.add(mk(armPad, chairWood, sx * 0.315, 0.25, 0.22));
-        back.add(mk(armPost, chairWood, sx * 0.315, 0.13, 0.42));
-      }
-      this.static.add(ch);
-      // soft contact shadow blob under the chair / sitter
-      const blob = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: blobGeoTex, transparent: true, opacity: 0.55, depthWrite: false, color: '#000000' }));
-      blob.rotation.x = -Math.PI / 2; blob.scale.set(1.25, 1.25, 1); blob.position.set(p.x, 0.019, p.z + 0.02); blob.renderOrder = 1; this.static.add(blob);
+      addClubChair(b, chairM, { x: p.x, z: p.z, ry: seatFacing(i, n), scale: 1.02, wide: 1.0 });
+      b.add(new THREE.PlaneGeometry(1, 1), blobMat, { x: p.x, y: 0.019, z: p.z + 0.02, rx: -Math.PI / 2, sx: 1.28, sy: 1.28, cast: false, recv: false });
     }
+    void S;
   }
 
   // ------------------------------------------------------- dealer station -----
   _buildDealerStation() {
     const S = this.style, T = TABLE;
     const g = new THREE.Group(); g.name = 'dealer-station'; g.visible = false; this.group.add(g); this.dealerStation = g;
-    const wood = new THREE.MeshStandardMaterial({ color: S.wood, roughness: 0.46, metalness: 0.06 });
-    const woodD = new THREE.MeshStandardMaterial({ color: S.woodD, roughness: 0.55, metalness: 0.06 });
-    const pipM = new THREE.MeshStandardMaterial({ color: S.pip, roughness: 0.3, metalness: 0.82 });
-    const cSeat = new THREE.MeshStandardMaterial({ color: S.chairSeat, roughness: 0.55 });
-    const cWood = new THREE.MeshStandardMaterial({ color: S.chairWood, roughness: 0.5 });
-    const mkBox = (parent, w, h, d, mat, x, y, z) => { const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat); m.position.set(x, y, z); m.castShadow = true; m.receiveShadow = true; parent.add(m); return m; };
-    // dealer chair (same family as the player chairs; local +z faces the table)
-    const chair = new THREE.Group(); g.add(chair);
-    mkBox(chair, 0.6, 0.07, 0.56, cWood, 0, 0.43, 0); mkBox(chair, 0.55, 0.09, 0.52, cSeat, 0, 0.49, 0.02);
-    for (const [lx, lz] of [[-0.26, 0.23], [0.26, 0.23], [-0.26, -0.2], [0.26, -0.2]]) mkBox(chair, 0.06, 0.42, 0.06, cWood, lx, 0.21, lz);
-    const back = new THREE.Group(); back.position.set(0, 0.46, -0.28); back.rotation.x = -0.11; chair.add(back);
-    mkBox(back, 0.065, 0.7, 0.065, cWood, -0.28, 0.35, 0); mkBox(back, 0.065, 0.7, 0.065, cWood, 0.28, 0.35, 0);
-    mkBox(back, 0.64, 0.1, 0.075, cWood, 0, 0.7, 0); mkBox(back, 0.5, 0.6, 0.085, cSeat, 0, 0.37, 0.03);
-    mkBox(back, 0.58, 0.1, 0.08, cWood, 0, 0.74, 0);
-    // Card-only dealer station (a dealer deals cards, he has NO chip tray / chip stacks):
-    // card shoe on the dealer's side + a small discard rack on the other side, both on the padded rail
-    // well outside the dealer's forearms (hands rest at |x| <= 0.25, z_local 0.49..0.62).
-    const PAD_Y = 0.878;                                  // padded rail top
-    const mkRiser = (parent, w, d) => mkBox(parent, w, 0.022, d, woodD, 0, PAD_Y - 0.007, 0);
-    // card shoe (dealer's side): wooden body with a sloped card-back deck and the dealt-card lip
-    const shoe = new THREE.Group(); shoe.position.set(0.52, PAD_Y + 0.004, 0.305); shoe.rotation.y = -0.30; g.add(shoe);
-    mkRiser(shoe, 0.21, 0.30);
-    mkBox(shoe, 0.17, 0.085, 0.24, woodD, 0, 0.044, 0);
+    const M = new MatStore();
+    const wood = M.wood('d-wood', S.wood, { seed: 13, repeat: [1.2, 1.2], rough: 0.42, normal: 1.2 });
+    const woodD = M.wood('d-woodD', S.woodD, { seed: 17, repeat: [1.2, 1.2], rough: 0.48, normal: 1.2 });
+    const pipM = M.metal('d-pip', S.pip, { rough: 0.26, metal: 0.95 });
+    const cSeat = M.leather('d-seat', S.chairSeat, { seed: 33, repeat: [2.2, 2.2], rough: 0.5, normal: 2.2 });
+    const cLeaD = M.leather('d-leaD', S.chairD, { seed: 37, repeat: [2.2, 2.2], rough: 0.48, normal: 2.2 });
+    const cWood = M.wood('d-chairWood', S.chairWood, { seed: 23, repeat: [1.6, 1.6], rough: 0.46, normal: 1.2 });
+    const stitch = M.paint('d-stitch', '#efe3c8', { rough: 0.72 });
+    const dark = M.paint('d-dark', '#090c10', { rough: 0.5, metal: 0.3 });
+    const b = new Builder();
+    addClubChair(b, { wood: cWood, leather: cSeat, leatherD: cLeaD, stitch, brass: pipM, dark }, { x: 0, z: 0, ry: 0, scale: 1.0 });
+    // card shoe (dealer's right) — bevelled wooden body, brass fittings, sloped card-back deck
+    const PAD_Y = 0.878;
+    const shoe = (px, pz, ry) => {
+      const cs = Math.cos(ry), sn = Math.sin(ry);
+      const A = (geo, mat, lx, ly, lz, extra = {}) => b.add(geo, mat, { x: px + lx * cs + lz * sn, y: ly, z: pz - lx * sn + lz * cs, ry: ry + (extra.ry || 0), rx: extra.rx || 0, rz: extra.rz || 0, cast: extra.cast });
+      A(bevelBox(0.23, 0.024, 0.33, 0.03, 0.01, 2, 1), woodD, 0, PAD_Y - 0.004, 0);
+      A(bevelBox(0.18, 0.09, 0.25, 0.025, 0.014, 3, 2), wood, 0, PAD_Y + 0.05, 0);
+      A(bevelBox(0.15, 0.016, 0.2, 0.02, 0.008, 2, 1), woodD, 0, PAD_Y + 0.092, -0.01, { rx: -0.16 });
+      A(bevelBox(0.15, 0.02, 0.03, 0.01, 0.008, 2, 1), pipM, 0, PAD_Y + 0.086, 0.12);
+      A(new THREE.CylinderGeometry(0.01, 0.01, 0.12, 8), pipM, 0.095, PAD_Y + 0.05, 0, { rx: Math.PI / 2 });
+    };
+    shoe(0.52, 0.305, -0.30);
+    // discard rack (dealer's left): shallow tray, felt liner, mucked cards + cut card
+    const drop = (px, pz, ry) => {
+      const cs = Math.cos(ry), sn = Math.sin(ry);
+      const A = (geo, mat, lx, ly, lz, extra = {}) => b.add(geo, mat, { x: px + lx * cs + lz * sn, y: ly, z: pz - lx * sn + lz * cs, ry: ry + (extra.ry || 0), rx: extra.rx || 0, rz: extra.rz || 0, cast: extra.cast });
+      A(bevelBox(0.21, 0.024, 0.28, 0.03, 0.01, 2, 1), woodD, 0, PAD_Y - 0.004, 0);
+      A(bevelBox(0.17, 0.03, 0.24, 0.02, 0.01, 2, 1), wood, 0, PAD_Y + 0.02, 0);
+      A(bevelBox(0.14, 0.008, 0.2, 0.02, 0.004, 2, 1), M.plain('d-liner', S.railTop, { rough: 0.95 }), 0, PAD_Y + 0.038, 0, { cast: false });
+      A(new THREE.BoxGeometry(0.15, 0.022, 0.014), woodD, 0, PAD_Y + 0.048, 0.11);
+      A(new THREE.BoxGeometry(0.15, 0.022, 0.014), woodD, 0, PAD_Y + 0.048, -0.11);
+      A(new THREE.BoxGeometry(0.014, 0.022, 0.23), woodD, 0.072, PAD_Y + 0.048, 0);
+      A(new THREE.BoxGeometry(0.014, 0.022, 0.23), woodD, -0.072, PAD_Y + 0.048, 0);
+    };
+    drop(-0.52, 0.305, 0.28);
+    b.finalize(g);
+    // card-back props (unique textures -> separate meshes)
     const backTex = cardBackTexture();
     const cardMat = new THREE.MeshStandardMaterial({ map: backTex, roughness: 0.42 });
-    const ct = new THREE.Mesh(new THREE.PlaneGeometry(0.13, 0.2), cardMat); ct.rotation.x = -Math.PI / 2 - 0.16; ct.position.set(0, 0.094, -0.005); shoe.add(ct);
-    const cf = new THREE.Mesh(new THREE.PlaneGeometry(0.13, 0.06), cardMat); cf.position.set(0, 0.060, 0.122); cf.rotation.x = -0.12; shoe.add(cf);
-    const shoeEdge = mkBox(shoe, 0.14, 0.018, 0.03, new THREE.MeshStandardMaterial({ color: S.pip, roughness: 0.3, metalness: 0.82 }), 0, 0.093, 0.115); shoeEdge.castShadow = false;
-    // discard rack (other side): shallow wooden tray with a few face-down mucked cards and a cut card
-    const drop = new THREE.Group(); drop.position.set(-0.52, PAD_Y + 0.004, 0.305); drop.rotation.y = 0.28; g.add(drop);
-    mkRiser(drop, 0.19, 0.26);
-    mkBox(drop, 0.16, 0.016, 0.22, woodD, 0, 0.008, 0);
-    mkBox(drop, 0.16, 0.026, 0.014, woodD, 0, 0.026, 0.103); mkBox(drop, 0.16, 0.026, 0.014, woodD, 0, 0.026, -0.103);
-    mkBox(drop, 0.014, 0.026, 0.22, woodD, 0.073, 0.026, 0); mkBox(drop, 0.014, 0.026, 0.22, woodD, -0.073, 0.026, 0);
-    const liner2 = new THREE.Mesh(new THREE.PlaneGeometry(0.132, 0.192), new THREE.MeshStandardMaterial({ color: S.railTop, roughness: 0.95 }));
-    liner2.rotation.x = -Math.PI / 2; liner2.position.set(0, 0.017, 0); drop.add(liner2);
+    const deck = new THREE.Group(); deck.position.set(0.52, PAD_Y + 0.098, 0.305); deck.rotation.y = -0.30; g.add(deck);
+    const dt = new THREE.Mesh(new THREE.PlaneGeometry(0.13, 0.2), cardMat); dt.rotation.x = -Math.PI / 2 - 0.16; dt.position.set(0, 0.0, -0.01); deck.add(dt);
+    const cf = new THREE.Mesh(new THREE.PlaneGeometry(0.13, 0.055), cardMat); cf.position.set(0, -0.035, 0.12); cf.rotation.x = -0.12; deck.add(cf);
     const discMat = new THREE.MeshStandardMaterial({ map: backTex, roughness: 0.42, color: '#d9d6cf' });
-    for (let k = 0; k < 4; k++) {
+    const cutMat = new THREE.MeshStandardMaterial({ color: '#f1e2a8', roughness: 0.7 });
+    for (let k = 0; k < 5; k++) {
       const card = new THREE.Mesh(new THREE.PlaneGeometry(0.105, 0.152), discMat);
-      card.rotation.x = -Math.PI / 2 + (k % 2 ? 0.035 : -0.02); card.rotation.z = (k - 1.5) * 0.16;
-      card.position.set((k - 1.5) * 0.008, 0.021 + k * 0.0022, (k - 1.5) * 0.006); drop.add(card);
+      card.rotation.x = -Math.PI / 2 + (k % 2 ? 0.035 : -0.02); card.rotation.z = (k - 2) * 0.15;
+      card.position.set(-0.52 + (k - 1.5) * 0.007 * Math.cos(0.28) + 0.003, PAD_Y + 0.043 + k * 0.0022, 0.305 + (k - 2) * 0.007 * Math.sin(0.28));
+      card.rotation.y = 0.28 - Math.PI / 2 + Math.PI / 2;
+      g.add(card);
     }
-    const cut = new THREE.Mesh(new THREE.PlaneGeometry(0.105, 0.036), new THREE.MeshStandardMaterial({ color: '#f1e2a8', roughness: 0.7 }));
-    cut.rotation.x = -Math.PI / 2; cut.rotation.z = 0.5; cut.position.set(0.012, 0.0335, -0.004); drop.add(cut);
+    const cut = new THREE.Mesh(new THREE.PlaneGeometry(0.105, 0.034), cutMat);
+    cut.rotation.x = -Math.PI / 2; cut.rotation.z = 0.5; cut.position.set(-0.51, PAD_Y + 0.056, 0.302); g.add(cut);
     // contact shadow under the dealer chair
     const blob = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: makeTex(contactShadowTexture()), transparent: true, opacity: 0.55, depthWrite: false, color: '#000000' }));
     blob.rotation.x = -Math.PI / 2; blob.scale.set(1.3, 1.3, 1); blob.position.set(0, 0.019, 0.02); blob.renderOrder = 1; g.add(blob);

@@ -80,7 +80,7 @@ export class IK {
     this._torso(P, side);
     _D.sub(_sa).applyQuaternion(_qi.copy(_qt).invert()).add(s.S0);
     _D.sub(s.S0);
-    let d = _D.length(); const dmin = Math.abs(s.L1 - s.L2) + 0.03, dmax = s.L1 + s.L2 - 0.015;
+    let d = _D.length(); const dmin = Math.abs(s.L1 - s.L2) + 0.03, dmax = s.L1 + s.L2 - 0.015, rawD = d;
     if (this.dbg) this.dbg.push([side, +d.toFixed(3), +dmax.toFixed(3), [+_sa.x.toFixed(3), +_sa.y.toFixed(3), +_sa.z.toFixed(3)], [+s.S0.x.toFixed(3), +s.S0.y.toFixed(3), +s.S0.z.toFixed(3)]]);
     if (d < 1e-5) { _D.set(0, -1, 0); d = 1; }
     d = Math.max(dmin, Math.min(dmax, d)); _n.copy(_D).normalize();
@@ -105,6 +105,13 @@ export class IK {
       _qv.copy(_q1).multiply(_q2).invert().multiply(_qi);     // into the forearm frame
       this._put(P, s.hd, _qv);
     }
+    // solved joint positions in root-local (for the collider pass in engine.js)
+    _cv.copy(_E).sub(s.S0).applyQuaternion(_qt).add(_sa);        // elbow (actor space)
+    _df.copy(_n).multiplyScalar(d).applyQuaternion(_qt).add(_sa); // wrist (actor space)
+    const eL = this.map ? this.map.toRoot(_cv, _pv) : [-_cv.x, _cv.y, -_cv.z];
+    const wL = this.map ? this.map.toRoot(_df, _pv) : [-_df.x, _df.y, -_df.z];
+    const sL = this.map ? this.map.toRoot(_sa, _pv) : [-_sa.x, _sa.y, -_sa.z];
+    return { E: [eL[0], eL[1], eL[2]], W: [wL[0], wL[1], wL[2]], S: [sL[0], sL[1], sL[2]], d, rawD, reach: s.L1 + s.L2 };
   }
   _put(P, info, q) {
     let { x, y, z, w } = q; if (w < 0) { x = -x; y = -y; z = -z; w = -w; }
