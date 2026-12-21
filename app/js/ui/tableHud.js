@@ -49,9 +49,34 @@ export class TableHud {
     this.prevActive = -1;
     this.players = [];
     this.emoteTarget = '';
+    this.result = null;            // G13: current result panel model
+    this.resultChoice = null;      // G10: { pending: true } while Show / Don't show waits for the hero
+    this.preAction = null;         // G15: { kind, amount } preselected by the hero
+    this.seatPanels = new Map();   // G14: seat → { el, action, kind, eq, cards, timers }
+    this.overlayDirty = true;
     this.root.innerHTML = '';
     this.build();
     this.bindGlobal();
+  }
+
+  // G14: same seat angles as the 3D layout (world/table3d seatAngle), so the 2D overlay panels sit
+  // around the seats on the same ellipse when the world offers no seat→screen projection.
+  static seatAngle(i, n) {
+    if (i <= 0) return 0;
+    const cfg = n > 6 ? { phiMin: 30, h: 24 } : { phiMin: 52, h: 28 };
+    const a = Math.ceil((n - 1) / 2), b = (n - 1) - a;
+    const span = 180 - cfg.h - cfg.phiMin;
+    let phi;
+    if (i <= a) { const k = i - 1; phi = a > 1 ? cfg.phiMin + k * span / (a - 1) : 180 - cfg.h; }
+    else { const k = i - a - 1; phi = b > 1 ? 180 + cfg.h + k * span / (b - 1) : 180 + cfg.h; }
+    return -(phi * Math.PI) / 180;
+  }
+  /** Fixed fallback seat screen position (fractions of the table-root box) for an elliptical table view. */
+  static seatFrac(i, n) {
+    if (i <= 0) return { x: 0.415, y: 0.70 };
+    const th = TableHud.seatAngle(i, n);
+    const cx = 0.415, cy = 0.455, rx = 0.275, ry = 0.225;
+    return { x: cx + rx * Math.sin(th), y: cy - ry * Math.cos(th) };
   }
 
   // ── callbacks the session assigns ──────────────────────────────────────────
@@ -93,12 +118,20 @@ export class TableHud {
 
       <div class="hud-action glass" id="hud-action"></div>
 
+      <!-- G13: PKR-style hand result panel in the action slot (calm stacked lines + the cards) -->
+      <div class="hud-result hidden" id="hud-result"></div>
+
+      <!-- G14: temporary per-seat presentation panels (SB/BB, Check, Call X, Raise to X, All-in, Wins X, Win%) -->
+      <div class="seat-overlay" id="seat-overlay"></div>
+
       <div class="hud-chat" id="hud-chat">
         <div class="chat-tabs">
           <button class="chat-tab on" data-ct="chat">Chat</button>
-          <button class="chat-tab" data-ct="history">Hand History</button>
+          <button class="chat-tab" data-ct="last">Last hand</button>
+          <button class="chat-tab" data-ct="actions">Actions</button>
         </div>
         <div class="chat-log" id="chat-log"></div>
+        <div class="last-log hidden" id="last-log"></div>
         <div class="hh-log hidden" id="hh-log"></div>
         <div class="emote-pop hidden" id="emote-grid">
           <div class="emote-to" id="emote-to"></div>
@@ -173,6 +206,8 @@ export class TableHud {
       if (!e.target.closest('#emote-grid') && !e.target.closest('#chat-emote')) this.closeEmotes();
     };
     document.addEventListener('mousedown', this._onDocClick);
+    this._onResize = () => { this.layoutSeatPanels(); };
+    window.addEventListener('resize', this._onResize);
   }
 
   destroy() {
@@ -181,6 +216,8 @@ export class TableHud {
     document.removeEventListener('mousedown', this._onDocClick);
     clearTimeout(this.bannerTimer);
     cancelAnimationFrame(this.timerRaf);
+    for (const sp of this.seatPanels.values()) { clearTimeout(sp.fadeTimer); clearTimeout(sp.eqTimer); }
+    try { window.removeEventListener('resize', this._onResize); } catch (e) { /* ignore */ }
     this.root.innerHTML = '';
   }
 
@@ -189,6 +226,34 @@ export class TableHud {
     this.kind = kind;
     const add = $('#hud-addchips', this.root);
     if (add) add.classList.toggle('hidden', kind !== 'cash');
+    // G19: calm, slightly narrower HUD profile for tournament tables (more room for the table)
+    this.compact = (kind === 'mtt' || kind === 'sng');
+    this.root.classList.toggle('hud-compact', this.compact);
+  }
+
+  /** Recompute every visible seat panel's position (after a resize / camera preset change). */
+  layoutSeatPanels() {
+    for (const [seat, sp] of this.seatPanels) this.positionSeatPanel(seat, sp);
+  }
+  positionSeatPanel(seat, sp) {
+    const el = sp && sp.el; if (!el) return;
+    const rect = this.root.getBoundingClientRect ? this.root.getBoundingClientRect() : { width: 1280, height: 800, left: 0, top: 0 };
+    const w = rect.width || 1280, h2 = rect.height || 800;
+    let x, y;
+    const ext = (this.session && typeof this.session.seatScreenPos === 'function') ? this.session.seatScreenPos(seat) : null;
+    if (ext && Number.isFinite(ext.x) && Number.isFinite(ext.y)) { x = ext.x - (rect.left || 0); y = ext.y - (rect.top || 0); }
+    else if (seat === 0) {
+      // the hero's own panel sits right above the hero hole-card panel (bottom left)
+      const heroEl = $('#hud-hero', this.root);
+      const hr = heroEl && heroEl.getBoundingClientRect ? heroEl.getBoundingClientRect() : null;
+      if (hr && hr.width) { x = hr.left - (rect.left || 0) + hr.width / 2; y = hr.top - (rect.top || 0) - 8; }
+      else { x = 0.12 * w; y = h2 - 150; }
+    } else {
+      const f = TableHud.seatFrac(seat, (this.session && this.session.maxSeats) || 6);
+      x = f.x * w; y = f.y * h2;
+    }
+    el.style.left = Math.round(x) + 'px';
+    el.style.top = Math.round(y) + 'px';
   }
 
   setHeader(html, sub) {
@@ -259,12 +324,46 @@ export class TableHud {
   }
 
   // ── action panel ───────────────────────────────────────────────────────────
-  showWaiting(nameHtml) {
+  showWaiting(nameHtml, pre = null) {
     const el = $('#hud-action', this.root);
     if (!el) return;
     this.actionState = null;
     this._heroTurn = false;
-    el.innerHTML = `<div class="act-wait"><span class="spinner"></span><span>Waiting for <b>${nameHtml}</b>…</span></div>`;
+    this.waitInfo = (pre && typeof pre === 'object') ? pre : null;
+    el.innerHTML = `<div class="act-wait"><span class="spinner"></span><span>Waiting for <b>${esc(nameHtml)}</b>…</span></div>`;
+    if (this.waitInfo && this.waitInfo.canPre !== false) el.append(this.preRowEl());
+  }
+
+  /** G15: preselection row under the waiting spinner (Check/Fold · Call any · Call X). */
+  preRowEl() {
+    const info = this.waitInfo || {};
+    const callAmt = Number(info.callAmount) || 0;
+    const row = h('div', { class: 'pre-row', id: 'pre-row' });
+    row.append(h('span', { class: 'pre-lbl', text: 'Pre-select' }));
+    const opts = [['checkfold', 'Check/Fold'], ['callany', 'Call any']];
+    if (callAmt > 0) opts.push(['call', `Call ${this.money(callAmt)}`]);
+    const cur = this.preAction ? this.preAction.kind : null;
+    for (const [kind] of opts) {
+      const on = cur === kind;
+      const lab = h('label', { class: 'pre-chk' + (on ? ' on' : '') });
+      const cb = h('input', { type: 'checkbox', dataset: { pre: kind } });
+      cb.checked = on;
+      cb.addEventListener('change', () => {
+        let next = null;
+        if (cb.checked) next = { kind, amount: kind === 'call' ? callAmt : undefined };
+        this.preAction = next;
+        for (const o of opts) {
+          const c = row.querySelector(`input[data-pre="${o[0]}"]`);
+          if (c) c.checked = !!next && next.kind === o[0];
+          const l = c && c.closest ? c.closest('label') : null;
+          if (l) l.classList.toggle('on', !!next && next.kind === o[0]);
+        }
+        if (this.onPreAction) this.onPreAction(next);
+      });
+      lab.append(cb, document.createTextNode(opts.find((o) => o[0] === kind)[1]));
+      row.append(lab);
+    }
+    return row;
   }
 
   showBetween({ sitOut = false, text = 'Waiting for next hand…' } = {}) {
@@ -272,6 +371,7 @@ export class TableHud {
     if (!el) return;
     this.actionState = null;
     this._heroTurn = false;
+    this.waitInfo = null;
     el.innerHTML = '';
     const wrap = h('div', { class: 'act-between' });
     wrap.append(h('div', { class: 'ab-txt', html: sitOut ? `<b>You are sitting out.</b> The game goes on without you.` : esc(text) }));
@@ -301,9 +401,12 @@ export class TableHud {
     const callAmt = Number(legal.callAmount) || 0;
     const curBet = Number(state && state.currentBet) || 0;
     const pot = Number(state && state.pot) || 0;
+    const street = String((state && state.street) || 'preflop');
     const canRaiseUsable = canRaise && Number.isFinite(minTo) && Number.isFinite(maxTo) && maxTo >= minTo && maxTo > 0;
-    this.actionState = { legal, state, minTo: canRaiseUsable ? minTo : 0, maxTo: canRaiseUsable ? maxTo : 0, step, canRaiseUsable, canFold, canCheck, canCall, canCallAmt: callAmt, curBet, pot };
+    this.actionState = { legal, state, minTo: canRaiseUsable ? minTo : 0, maxTo: canRaiseUsable ? maxTo : 0, step, canRaiseUsable, canFold, canCheck, canCall, canCallAmt: callAmt, curBet, pot, street, bb };
     this._heroTurn = true;
+    this.waitInfo = null;
+    this.preAction = null;          // G15: consumed by the session when the turn started
 
     el.innerHTML = '';
     const buttons = h('div', { class: 'act-buttons' });
@@ -324,12 +427,16 @@ export class TableHud {
       sliderVal = h('div', { class: 'act-slider-val', id: 'act-slider-val', text: this.money(init) });
       row.append(slider, sliderVal);
       presetsEl = h('div', { class: 'act-presets' });
-      const presets = [
-        ['min', 'Min', () => minTo],
-        ['half', '½ Pot', () => this.halfPotRaise()],
-        ['pot', 'Pot', () => this.potRaise()],
-        ['max', 'Max', () => maxTo],
-      ];
+      // G15: context-sensitive presets — preflop 2.5× / 3× / 4× / Pot, postflop ½ / ⅔ / ¾ Pot; Min, Max, All in
+      const bettingLimit = !!(this.session && this.session.table && this.session.table.v && this.session.table.v.betting === 'limit');
+      const presets = [['min', 'Min', () => minTo]];
+      if (street === 'preflop') {
+        presets.push(['x25', '2.5×', () => 2.5 * bb], ['x3', '3×', () => 3 * bb], ['x4', '4×', () => 4 * bb], ['pot', 'Pot', () => this.potRaise()]);
+      } else {
+        presets.push(['half', '½ Pot', () => this.fracPotRaise(0.5)], ['two3', '⅔ Pot', () => this.fracPotRaise(2 / 3)], ['three4', '¾ Pot', () => this.fracPotRaise(0.75)], ['pot', 'Pot', () => this.potRaise()]);
+      }
+      presets.push(['max', 'Max', () => maxTo]);
+      if (!bettingLimit) presets.push(['allin', 'All in', () => maxTo]);
       for (const [key, label, fn] of presets) {
         const b = h('button', { dataset: { preset: key }, text: label });
         b.addEventListener('click', () => {
@@ -365,10 +472,15 @@ export class TableHud {
     return clamp(x, minTo, maxTo);
   }
 
-  halfPotRaise() {
+  fracPotRaise(frac) {
     const a = this.actionState; if (!a) return a ? a.minTo : 0;
     const call = a.canCall ? a.canCallAmt : 0;
     // raise-to = current bet + fraction × (pot after calling); the call amount must not be counted twice
+    return a.curBet + frac * (a.pot + call);
+  }
+  halfPotRaise() {
+    const a = this.actionState; if (!a) return a ? a.minTo : 0;
+    const call = a.canCall ? a.canCallAmt : 0;
     return a.curBet + 0.5 * (a.pot + call);
   }
   potRaise() {
@@ -414,6 +526,9 @@ export class TableHud {
       bar.style.transform = `scaleX(${clamp(frac, 0, 1)})`;
       bar.classList.toggle('low', !!low);
     }
+    // G14: the hero's seat panel carries the same timer bar (the original shows it at the seat)
+    const sb = this.root.querySelector ? this.root.querySelector('.sp[data-seat="0"] .sp-bar i') : null;
+    if (sb) { sb.style.transform = `scaleX(${clamp(frac, 0, 1)})`; sb.classList.toggle('low', !!low); }
     if (secs != null) {
       const el = $('#act-time', this.root);
       if (el) el.textContent = `Time (${Math.max(0, Math.round(Number(secs) || 0))})`;
@@ -433,11 +548,17 @@ export class TableHud {
 
   handleKey(e) {
     if (this.destroyed) return;
-    if (!this._heroTurn || !this.actionState) return;
     const ae = document.activeElement;
     if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT')) return;
     if (document.querySelector('.modal-backdrop')) return;
     if (e.ctrlKey || e.altKey || e.metaKey) return;
+    // G10: Show / Don't show — S shows, D / N / Esc keeps the cards hidden (never captured when not offered)
+    if (this.resultChoice && this.resultChoice.pending) {
+      const k0 = String(e.key || '').toLowerCase();
+      if (k0 === 's') { e.preventDefault(); this.answerShow(true); return; }
+      if (k0 === 'd' || k0 === 'n' || e.key === 'Escape') { e.preventDefault(); this.answerShow(false); return; }
+    }
+    if (!this._heroTurn || !this.actionState) return;
     const k = e.key.toLowerCase();
     if (k === 'f') { e.preventDefault(); this.fireAction('fold'); }
     else if (k === 'c') { e.preventDefault(); this.fireAction(this.actionState.canCheck ? 'check' : 'call'); }
@@ -452,6 +573,193 @@ export class TableHud {
       else if (this.actionState.canCheck) this.fireAction('check');
       else if (this.actionState.canCall) this.fireAction('call');
     } else if (e.key === 'Escape') { this.closeEmotes(); this.closePop(); }
+  }
+
+  // ── G13: hand result panel (bottom centre, where the action buttons were) ──
+  /**
+   * model: { kind:'win'|'lose'|'folded'|'info', title, lines:[{key?, cls?, text}], winCards?, winBoard?,
+   *          board?, hero:{cards, faceDown}, summary?, showChoice? }
+   */
+  showResult(model) {
+    this.result = model || null;
+    this.lastHandModel = model || null;
+    this.resultChoice = null;
+    const el = $('#hud-result', this.root);
+    if (!el) return;
+    this.root.classList.add('showing-result');
+    el.innerHTML = '';
+    el.className = 'hud-result ' + ((model && model.kind) || 'info');
+    const m = model || {};
+    el.append(h('div', { class: 'rs-title', id: 'rs-title', text: m.title || '' }));
+    const body = h('div', { class: 'rs-body' });
+    const lines = h('div', { class: 'rs-lines', id: 'rs-lines' });
+    for (const ln of m.lines || []) lines.append(h('div', { class: 'rs-line ' + (ln.cls || ''), 'data-line': ln.key || '', text: ln.text }));
+    if (m.lines && m.lines.length) body.append(lines);
+    const cards = h('div', { class: 'rs-cards' });
+    if (m.winCards && m.winCards.length) {
+      const row = h('div', { class: 'rs-row win5' });
+      row.append(h('span', { class: 'rs-lbl', text: 'Winning five' }));
+      for (const c of m.winCards) row.append(cardEl(c, 'sm'));
+      cards.append(row);
+    }
+    if (m.hero && m.hero.cards && m.hero.cards.length) {
+      const row = h('div', { class: 'rs-row own' });
+      row.append(h('span', { class: 'rs-lbl', text: 'Your hand' }));
+      for (const c of m.hero.cards) row.append(m.hero.faceDown ? cardEl(null, 'sm') : cardEl(c, 'sm'));
+      cards.append(row);
+    }
+    if (m.board && m.board.length) {
+      const row = h('div', { class: 'rs-row board' });
+      row.append(h('span', { class: 'rs-lbl', text: 'Board' }));
+      const hl = new Set(m.winBoard || []);
+      for (const c of m.board) { const ce = cardEl(c, 'sm'); if (hl.has(c)) ce.classList.add('win'); row.append(ce); }
+      cards.append(row);
+    }
+    if (cards.children.length) body.append(cards);
+    el.append(body);
+    if (m.showChoice) {
+      const ch = h('div', { class: 'rs-choice', id: 'rs-choice' });
+      const bShow = h('button', { class: 'rs-btn show', id: 'rs-show' }, 'Show', h('small', { text: 'S' }));
+      const bHide = h('button', { class: 'rs-btn hide', id: 'rs-hide' }, "Don't show", h('small', { text: 'D' }));
+      bShow.addEventListener('click', () => this.answerShow(true));
+      bHide.addEventListener('click', () => this.answerShow(false));
+      ch.append(bShow, bHide);
+      el.append(ch);
+      this.resultChoice = { pending: true };
+    }
+    el.classList.remove('hidden');
+  }
+
+  hideResult() {
+    this.result = null;
+    this.resultChoice = null;
+    const el = $('#hud-result', this.root);
+    if (el) { el.classList.add('hidden'); el.innerHTML = ''; }
+    this.root.classList.remove('showing-result');
+  }
+
+  /** Update one result line in place (the show line after the Show / Don't show decision). */
+  setResultLine(key, text, cards = null) {
+    const el = $('#hud-result', this.root);
+    if (!el) return;
+    const line = el.querySelector(`.rs-line[data-line="${key}"]`);
+    if (!line) return;
+    line.textContent = text;
+    if (cards && cards.length) {
+      const wrap = h('span', { class: 'cl-cards' });
+      for (const c of cards) wrap.append(cardEl(c, 'sm'));
+      line.append(wrap);
+    }
+  }
+
+  /** The hero clicked Show / Don't show (or pressed S / D). */
+  answerShow(show) {
+    if (!this.resultChoice || !this.resultChoice.pending) return;
+    this.resultChoice.pending = false;
+    if (this.onShowChoice) this.onShowChoice(!!show);
+  }
+
+  /** Drop the choice buttons, rewrite the show line and turn the own cards face-up when shown. */
+  resolveShowChoice(shown, cards = null) {
+    this.resultChoice = null;
+    const el = $('#hud-result', this.root);
+    const ch = el && el.querySelector ? el.querySelector('#rs-choice') : null;
+    if (ch) ch.remove();
+    this.setResultLine('show', shown ? 'You show' : "You didn't show", shown ? cards : null);
+    if (shown && cards && cards.length && el) {
+      const row = el.querySelector ? el.querySelector('.rs-row.own') : null;
+      if (row) {
+        row.innerHTML = '';
+        row.append(h('span', { class: 'rs-lbl', text: 'Your hand' }));
+        for (const c of cards) row.append(cardEl(c, 'sm'));
+      }
+      if (this.result && this.result.hero) this.result.hero.faceDown = false;
+    }
+  }
+
+  // ── G14: per-seat overlay panels ───────────────────────────────────────────
+  seatPanelEl(seat) {
+    let sp = this.seatPanels.get(seat);
+    if (sp && sp.el && sp.el.parentNode) return sp;
+    const overlay = $('#seat-overlay', this.root);
+    if (!overlay) return null;
+    const el = h('div', { class: 'sp', dataset: { seat: String(seat) } });
+    el.append(h('div', { class: 'sp-bar' }, h('i')));
+    el.append(h('div', { class: 'sp-cards hidden' }));
+    el.append(h('div', { class: 'sp-eq' }));
+    el.append(h('div', { class: 'sp-action' }));
+    overlay.append(el);
+    sp = { el, seat, action: '', kind: '', eq: '', cards: null, timer: false, fadeTimer: null };
+    this.seatPanels.set(seat, sp);
+    this.positionSeatPanel(seat, sp);
+    return sp;
+  }
+
+  refreshSeatPanel(sp) {
+    const el = sp.el;
+    const act = el.querySelector('.sp-action');
+    if (act) { act.textContent = sp.action || ''; act.className = 'sp-action ' + (sp.kind || ''); }
+    const eq = el.querySelector('.sp-eq');
+    if (eq) eq.textContent = sp.eq || '';
+    const cards = el.querySelector('.sp-cards');
+    if (cards) {
+      const sig = sp.cards ? sp.cards.join(',') : '';
+      if (cards.dataset.sig !== sig) { cards.dataset.sig = sig; cards.innerHTML = ''; for (const c of (sp.cards || [])) cards.append(cardEl(c, 'xs')); }
+      cards.classList.toggle('hidden', !(sp.cards && sp.cards.length));
+    }
+    el.classList.toggle('show', !!(sp.action || sp.eq || (sp.cards && sp.cards.length) || sp.timer));
+    el.classList.toggle('winner', sp.kind === 'win');
+    el.classList.toggle('folded', sp.kind === 'fold');
+  }
+
+  /** G14: temporary action word at a seat. sticky=true stays until replaced / cleared at the next deal. */
+  seatAction(seat, text, { kind = 'act', sticky = true, ms = 0 } = {}) {
+    const sp = this.seatPanelEl(Number(seat));
+    if (!sp) return;
+    sp.action = String(text || '');
+    sp.kind = kind;
+    clearTimeout(sp.fadeTimer);
+    if (!sticky) {
+      const txt = sp.action, kd = kind;
+      sp.fadeTimer = setTimeout(() => { try { if (sp.action === txt && sp.kind === kd) { sp.action = ''; sp.kind = ''; this.refreshSeatPanel(sp); } } catch (e) { /* ignore */ } }, Math.max(200, ms || 2400));
+    }
+    this.refreshSeatPanel(sp);
+  }
+
+  /** G12: public win% per revealed seat ({seat: winPct}); sticky until the hand is over. */
+  seatEquity(map) {
+    const have = map || {};
+    for (const [seat, sp] of this.seatPanels) {
+      if (!(seat in have) && sp.eq) { sp.eq = ''; this.refreshSeatPanel(sp); }
+    }
+    for (const k of Object.keys(have)) {
+      const sp = this.seatPanelEl(Number(k));
+      if (!sp) continue;
+      sp.eq = have[k] == null ? '' : `Win ${Math.round(Number(have[k]) || 0)}%`;
+      this.refreshSeatPanel(sp);
+    }
+  }
+
+  seatCards(seat, cards) {
+    const sp = this.seatPanelEl(Number(seat));
+    if (!sp) return;
+    sp.cards = cards ? cards.slice() : null;
+    this.refreshSeatPanel(sp);
+  }
+
+  seatTimer(seat, on) {
+    const sp = this.seatPanelEl(Number(seat));
+    if (!sp) return;
+    sp.timer = !!on;
+    this.refreshSeatPanel(sp);
+  }
+
+  clearSeatPanels() {
+    for (const [, sp] of this.seatPanels) {
+      clearTimeout(sp.fadeTimer);
+      sp.action = ''; sp.kind = ''; sp.eq = ''; sp.cards = null; sp.timer = false;
+      this.refreshSeatPanel(sp);
+    }
   }
 
   // ── banner ────────────────────────────────────────────────────────────────
@@ -490,24 +798,65 @@ export class TableHud {
 
   // ── chat / hand history ───────────────────────────────────────────────────
   switchChatTab(tab) {
+    if (tab === 'history') tab = 'actions';              // older callers/tests
+    if (!['chat', 'last', 'actions'].includes(tab)) tab = 'chat';
     $$('.chat-tab', this.root).forEach((b) => b.classList.toggle('on', b.dataset.ct === tab));
-    const cl = $('#chat-log', this.root); const hl = $('#hh-log', this.root);
+    const cl = $('#chat-log', this.root); const ll = $('#last-log', this.root); const hl = $('#hh-log', this.root);
     if (cl) cl.classList.toggle('hidden', tab !== 'chat');
-    if (hl) hl.classList.toggle('hidden', tab !== 'history');
-    const log = tab === 'chat' ? cl : hl;
-    if (log) log.scrollTop = log.scrollHeight;
+    if (ll) ll.classList.toggle('hidden', tab !== 'last');
+    if (hl) hl.classList.toggle('hidden', tab !== 'actions');
+    if (tab === 'last') this.renderLastHand();
+    const log = tab === 'chat' ? cl : tab === 'last' ? ll : hl;
+    if (log) log.scrollTop = tab === 'last' ? 0 : log.scrollHeight;   // last hand reads from the top
     this.chatTab = tab;
   }
 
-  chatLine(kind, who, text) {
+  /** G16: chat line; optional `cards` renders compact mini cards after the text (e.g. Dealing Flop [3 cards]). */
+  chatLine(kind, who, text, cards = null) {
     const log = $('#chat-log', this.root);
     if (!log) return;
     const line = h('div', { class: 'cl-line ' + (kind || 'sys') });
     if (who) line.append(h('span', { class: 'who', text: kind === 'act' ? who : who + ':' }));
-    line.append(document.createTextNode((kind === 'act' ? ' ' : ' ') + text));
+    line.append(document.createTextNode((kind === 'act' ? ' ' : ' ') + String(text == null ? '' : text)));
+    if (cards && cards.length) {
+      const wrap = h('span', { class: 'cl-cards' });
+      for (const c of cards) wrap.append(cardEl(c, 'xs'));
+      line.append(wrap);
+    }
     log.append(line);
     while (log.children.length > 120) log.firstChild.remove();
     log.scrollTop = log.scrollHeight;
+  }
+
+  /** G16: "Last hand" tab — rendered from the same result model as the result panel. */
+  setLastHand(model) {
+    this.lastHandModel = model || null;
+    if (this.chatTab === 'last') this.renderLastHand();
+  }
+
+  renderLastHand() {
+    const el = $('#last-log', this.root);
+    if (!el) return;
+    el.innerHTML = '';
+    const m = this.lastHandModel;
+    if (!m) { el.append(h('div', { class: 'hl-empty', text: 'No hand yet.' })); return; }
+    const box = h('div', { class: 'hl-card' });
+    box.append(h('div', { class: 'hl-title ' + (m.kind || ''), text: m.title || '' }));
+    for (const ln of m.lines || []) box.append(h('div', { class: 'hl-line ' + (ln.cls || ''), text: ln.text }));
+    if (m.board && m.board.length) {
+      const row = h('div', { class: 'hl-row' });
+      row.append(h('span', { class: 'hl-lbl', text: 'Board' }));
+      for (const c of m.board) row.append(cardEl(c, 'sm'));
+      box.append(row);
+    }
+    if (m.hero && m.hero.cards && m.hero.cards.length) {
+      const row = h('div', { class: 'hl-row' });
+      row.append(h('span', { class: 'hl-lbl', text: 'Your cards' }));
+      for (const c of m.hero.cards) row.append(m.hero.faceDown ? cardEl(null, 'sm') : cardEl(c, 'sm'));
+      box.append(row);
+    }
+    if (m.summary) box.append(h('div', { class: 'hl-sum', text: m.summary }));
+    el.append(box);
   }
 
   clearChat() {
